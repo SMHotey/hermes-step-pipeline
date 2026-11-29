@@ -3454,6 +3454,10 @@ function configError(text) {
 // Ответ проверки применяется, только если версия не изменилась, пока он шёл, — иначе
 // на экране оказался бы дифф уже не тех значений (C3, §6.6).
 let configVersion = 0;
+// Версия файла, которую видела проверка (`base_sha256`): сохранение обязано сверять её
+// с текущим файлом. Пока проверки не было, сверять нечего — кнопка «Сохранить» и так
+// погашена (`clearConfigDiff`).
+let configBaseSha = "";
 
 function clearConfigDiff() {
   // Дифф относится к прежним значениям: любая правка поля его обнуляет и гасит
@@ -3551,6 +3555,7 @@ async function loadConfigForm() {
   form.path_prompts.value = paths.prompts || "";
   form.path_state.value = paths.state || "";
   configVersion += 1;   // форма перерисована: ответы прежних проверок уже не про неё
+  configBaseSha = String(data.sha256 || "");   // версия файла, которую видит форма
   clearConfigDiff();
   // Ошибок файла на форме не скрываем: пользователь должен понимать, что правка
   // не пройдёт и почему (D7).
@@ -3735,6 +3740,7 @@ $("config-check").onclick = async () => {
       return;
     }
     renderConfigDiff(data);
+    configBaseSha = String(data.base_sha256 || "");   // версия, против которой проверен дифф
     $("save-config").disabled = false;
   } catch (err) {
     if (version !== configVersion) return;   // ответ устарел — и ошибка тоже
@@ -3750,7 +3756,8 @@ $("save-config").onclick = async () => {
   configError("");
   let data;
   try {
-    data = await configAction("save_config", {config: configPatch()});
+    data = await configAction("save_config", {config: configPatch(),
+                                              base_sha256: configBaseSha});
   } catch (err) {
     configError(String(err));
     button.disabled = false;
@@ -3759,8 +3766,16 @@ $("save-config").onclick = async () => {
   const who = data.project && data.project.name ? " · " + data.project.name : "";
   if (!data.ok) {
     // Форма не менялась, проверка ещё верна — кнопку возвращаем, причину оставляем.
+    // Устаревшая проверка — исключение: файл уже другой, дифф к нему не относится,
+    // и «Сохранить» зажигать нельзя, пока не нажата «Проверить» (§3.5 анализа).
     configError(data.error || "не удалось сохранить");
-    button.disabled = false;
+    if (data.stale) {
+      configBaseSha = "";
+      button.disabled = true;
+      $("save-config").disabled = true;
+    } else {
+      button.disabled = false;
+    }
     return;
   }
   toast((data.noop ? "Изменений нет" : "Сохранено") + who);

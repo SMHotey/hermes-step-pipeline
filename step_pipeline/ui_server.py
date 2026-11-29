@@ -548,6 +548,15 @@ def _backup_info(root: Path) -> dict:
     return info
 
 
+def _config_sha(raw: bytes) -> str:
+    """sha256 байтов `pipeline.json` — по нему форма сверяет, что читала тот же файл.
+
+    Пустые байты (файла нет) дают пустую строку, а не sha256 пустоты: у отсутствующего
+    файла нет версии, и сверять форму не с чем.
+    """
+    return hashlib.sha256(raw).hexdigest() if raw else ""
+
+
 def _read_config_file(path: Path) -> tuple[dict | None, bytes, tuple[str, str] | None]:
     """Прочитать `pipeline.json` байтами: (словарь, байты, беда или None).
 
@@ -848,8 +857,11 @@ def act_preview_config(state: State, payload: dict) -> dict:
         return {"ok": False, "error": "\n".join(errors)}
     content = json.dumps(candidate, ensure_ascii=False, indent=2) + "\n"
     diff = _config_diff(raw.decode("utf-8"), content)
+    # Версия файла на момент проверки: сохранение сверит её с файлом и откажет, если
+    # между проверкой и записью файл правили (чужое сохранение, `config --set`, владелец
+    # руками). Иначе форма молча затирала бы правку, которой не видела (§3.5 анализа).
     return {"ok": True, "changed": list(patch), "diff": diff, "content": content,
-            "notes": notes}
+            "notes": notes, "base_sha256": _config_sha(raw)}
 
 
 def act_save_config(state: State, payload: dict) -> dict:
@@ -858,10 +870,13 @@ def act_save_config(state: State, payload: dict) -> dict:
     Копия (D5) делается до записи: кнопка «вернуть как была» обязана возвращать
     прежний файл побайтово, вместе с отсутствующим переводом строки и кириллицей.
     Чтение, проверка и запись — под `state.lock`; журнал пополняется уже после.
+    `base_sha256` — версия файла из предпросмотра: не совпала с текущей, сохранение
+    отказывает (`stale`), иначе форма затирает правку, которой не видела.
     """
     patch = payload.get("config")
     if not isinstance(patch, dict):
         return {"ok": False, "error": "config должен быть объектом"}
+    base_sha = str(payload.get("base_sha256") or "").strip()
     root = Path(state.project)
     path = root / proj.MARKER
     error = ""
@@ -871,6 +886,13 @@ def act_save_config(state: State, payload: dict) -> dict:
         cfg, current_bytes, problem = _read_config_file(path)
         if cfg is None:
             return {"ok": False, "error": _refusal(problem or ("missing", ""))}
+        # Сверка версии: форма проверяла одно содержимое, а записала бы поверх другого.
+        # Отказ, а не «сохраню как вижу»: чужая правка (владелец, `config --set`, вторая
+        # вкладка) не должна исчезнуть молча, а пользователь обязан перечитать файл.
+        if base_sha and base_sha != _config_sha(current_bytes):
+            return {"ok": False, "stale": True,
+                    "error": "файл изменился после проверки — нажмите «Проверить» "
+                             "ещё раз и подтвердите новое содержимое"}
         candidate, errors, _notes = _validate_patch(cfg, patch, root)
         if errors:
             return {"ok": False, "error": "\n".join(errors)}
@@ -944,10 +966,15 @@ def act_save_telegram(state: State, payload: dict) -> dict:
         return {"ok": False, "error": str(exc)}
     setup_flow.write_env(driver, {setup_flow.TOKEN_ENV: token, setup_flow.CHAT_ENV: chat,
                                   owner_env: owner})
-    notify.update({"enabled": True, "skipped": False, "token_env": setup_flow.TOKEN_ENV,
-                   "chat_env": setup_flow.CHAT_ENV, "owner_env": owner_env})
-    cfg["notify"] = notify
-    proj.write_config(state.project, cfg)
+    with state.lock:
+        # Перечитываем конфиг под тем же замком, что и форма: пока шла проверка канала,
+        # владелец мог сохранить настройки — тогда писали бы поверх их чтения, а не их.
+        cfg = proj.read_config(state.project)
+        notify = dict(cfg.get("notify") or {})
+        notify.update({"enabled": True, "skipped": False, "token_env": setup_flow.TOKEN_ENV,
+                       "chat_env": setup_flow.CHAT_ENV, "owner_env": owner_env})
+        cfg["notify"] = notify
+        proj.write_config(state.project, cfg)
     os.environ[setup_flow.TOKEN_ENV] = token
     os.environ[setup_flow.CHAT_ENV] = chat
     # Иначе `gate.owner_ids` в процессе панели не увидит нового владельца.
@@ -2620,11 +2647,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         root = Path(state.project)
         path = root / proj.MARKER
-        cfg, _raw, problem = _read_config_file(path)
+        cfg, raw, problem = _read_config_file(path)
         self._json(200, {"ok": True,
                          "project": {"id": state.id, "name": state.name},
                          "preview": bool(state.preview),
                          "path": str(path),
+                         "sha256": _config_sha(raw),
                          "config": cfg if cfg is not None else {},
                          "errors": _view_errors(problem),
                          "backup": _backup_info(root)})

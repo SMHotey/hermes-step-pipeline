@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,11 @@ TEMPLATES_SRC = PLUGIN_DIR / "templates"
 DEFAULTS_FILE = TEMPLATES_SRC / "pipeline.json.example"
 
 MARKER = "pipeline.json"
+
+# Замена файла на Windows: 40 попыток по 50 мс (2 с) — читатель держит `pipeline.json`
+# миллисекунды, но при двух вкладках и тике окна бывают чаще, чем кажется.
+_REPLACE_ATTEMPTS = 40
+_REPLACE_PAUSE = 0.05
 
 DEBUG_ENV = "STEP_PIPELINE_DEBUG"
 
@@ -245,24 +251,7 @@ def _write_registry(container: dict[str, Any] | None, entries: list,
     path = Path(path).expanduser() if path is not None else projects_file()
     payload = entries if container is None else {**container, "projects": entries}
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=str(path.parent),
-                                         prefix=".projects-", suffix=".tmp",
-                                         delete=False) as handle:
-            temp = Path(handle.name)
-            json.dump(payload, handle, ensure_ascii=False, indent=2)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temp, path)
-        temp = None
-    finally:
-        if temp is not None:
-            try:
-                temp.unlink()
-            except OSError:
-                pass
+    _atomic_write(path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
 
 
 # ─── уведомления панели (план 3 S10): настройки в реестре, а не в pipeline.json ───
@@ -556,19 +545,76 @@ def configured_project_root() -> Path | None:
     return path.resolve() if path.is_dir() else None
 
 
+def _read_text(path: Path, attempts: int = 10, pause: float = 0.02) -> str:
+    """Прочитать файл, пережив короткий замок замены на Windows (0.46.0).
+
+    `os.replace` на Windows держит имя файла, пока читатель не отпустит прежний: без
+    повтора чтение конфига падало бы `PermissionError` ровно в момент сохранения из
+    панели. Повтор короткий (200 мс в сумме) и только на этот код ошибки.
+    """
+    for attempt in range(attempts):
+        try:
+            return path.read_text(encoding="utf-8")
+        except PermissionError:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(pause)
+    raise AssertionError("недостижимо")
+
+
 def read_config(project: Path) -> dict[str, Any]:
     """`pipeline.json` проекта как словарь (пустой, если файл битый)."""
     path = Path(project) / MARKER
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(_read_text(path))
         return data if isinstance(data, dict) else {}
     except (OSError, json.JSONDecodeError):
         return {}
 
 
+def _atomic_write(path: Path, text: str) -> None:
+    """Записать файл атомарно: временный рядом, fsync, `os.replace` (0.46.0).
+
+    Читатели (`gate.py`, сторожа, панель) видят либо прежний файл, либо новый целиком.
+    `write_text` оставлял окно, в котором `pipeline.json` не разбирался, — и движок на
+    таком окне ставил инцидентный стоп всему проекту. Замена в том же каталоге, поэтому
+    она атомарна и на Windows (`os.replace`), и переживает сбой посреди записи.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile("wb", dir=str(path.parent),
+                                         prefix=f".{path.name}.", suffix=".tmp",
+                                         delete=False) as handle:
+            temp = Path(handle.name)
+            handle.write(text.encode("utf-8"))
+            handle.flush()
+            os.fsync(handle.fileno())
+        # Windows не заменяет файл, который прямо сейчас открыт читателем (у Python
+        # `open` без FILE_SHARE_DELETE): движок в этот момент читает `pipeline.json`
+        # каждые 10 минут. Короткий повтор вместо отказа — читатель держит файл
+        # миллисекунды, а сохранение не должно падать «на пустом месте».
+        for attempt in range(_REPLACE_ATTEMPTS):
+            try:
+                os.replace(temp, path)
+                temp = None
+                break
+            except PermissionError:
+                if attempt == _REPLACE_ATTEMPTS - 1:
+                    raise
+                time.sleep(_REPLACE_PAUSE)
+    finally:
+        if temp is not None:
+            try:
+                temp.unlink()
+            except OSError:
+                pass
+
+
 def write_config(project: Path, data: dict[str, Any]) -> None:
+    """Записать `pipeline.json` атомарно: недописанный файл не должен быть виден движку."""
     path = Path(project) / MARKER
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    _atomic_write(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
 
 
 def engine(project: Path, name: str, engine_dir: Path | None = None) -> Path:

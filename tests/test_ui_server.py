@@ -1987,6 +1987,59 @@ def test_save_config_noop_keeps_file(server):
     assert path.read_bytes() == before and path.stat().st_mtime_ns == stamp
 
 
+def test_config_reports_file_version(server):
+    """`GET /api/config` и предпросмотр отдают одну версию файла (0.46.0).
+
+    По этой версии сохранение понимает, что проверяло ровно то содержимое, которое пишет.
+    """
+    path = config_file(server)
+    raw = path.read_bytes()
+    status, data = get(server["url"] + "/api/config")
+    assert status == 200 and data["sha256"] == hashlib.sha256(raw).hexdigest()
+    ok, preview = post(server["url"], {"action": "preview_config",
+                                       "config": {"board": "newboard"}})
+    assert ok == 200 and preview["ok"] and preview["base_sha256"] == data["sha256"]
+
+
+def test_save_config_refuses_stale_preview(server):
+    """Файл изменили после проверки — сохранение отказывает и чужую правку не затирает."""
+    path = config_file(server)
+    ok, preview = post(server["url"], {"action": "preview_config",
+                                       "config": {"board": "newboard"}})
+    assert ok == 200 and preview["ok"] and preview["base_sha256"]
+    cfg = json.loads(path.read_text(encoding="utf-8"))
+    cfg["require_prompt"] = False
+    path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    changed = path.read_bytes()
+    status, saved = post(server["url"], {"action": "save_config",
+                                         "config": {"board": "newboard"},
+                                         "base_sha256": preview["base_sha256"]})
+    assert status == 400 and not saved["ok"] and saved["stale"] is True, saved
+    assert "изменился" in saved["error"], saved["error"]
+    assert path.read_bytes() == changed, "чужая правка не затёрта"
+    assert not (server["root"] / ".pipeline" / "state" / "pipeline.json.bak").is_file(), \
+        "отказ не пишет резервную копию"
+
+
+def test_save_config_accepts_check_version(server):
+    """Совпавшая версия — обычное сохранение: проверенный дифф и запись об одном файле."""
+    ok, preview = post(server["url"], {"action": "preview_config",
+                                       "config": {"board": "newboard"}})
+    assert ok == 200 and preview["ok"]
+    status, saved = post(server["url"], {"action": "save_config",
+                                         "config": {"board": "newboard"},
+                                         "base_sha256": preview["base_sha256"]})
+    assert status == 200 and saved["ok"] and "stale" not in saved
+    assert json.loads(config_file(server).read_text(encoding="utf-8"))["board"] == "newboard"
+
+
+def test_save_config_without_version_is_unchanged(server):
+    """Без `base_sha256` (CLI, старые клиенты) — прежнее поведение, без сверки."""
+    status, saved = post(server["url"], {"action": "save_config",
+                                         "config": {"board": "newboard"}})
+    assert status == 200 and saved["ok"]
+
+
 def test_config_endpoint_serves_config_and_backup(server):
     """`GET /api/config`: конфигурация формы и состояние резервной копии (§6.5)."""
     path = config_file(server)

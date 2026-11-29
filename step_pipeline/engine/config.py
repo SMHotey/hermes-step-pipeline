@@ -26,6 +26,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 CONFIG_NAME = "pipeline.json"
+# Чтение конфига: 10 попыток по 20 мс (0.46.0). См. `_read_text`.
+_READ_ATTEMPTS = 10
+_READ_PAUSE = 0.02
 
 
 class ConfigError(RuntimeError):
@@ -870,6 +873,23 @@ def _kanban_db(board: str) -> Path:
     return Path(local) / "hermes" / "kanban" / "boards" / board / "kanban.db"
 
 
+def _read_text(path: Path) -> str:
+    """Прочитать файл, пережив короткий замок замены на Windows (0.46.0).
+
+    Панель пишет `pipeline.json` через `os.replace`: на Windows имя файла на миг
+    занято, и без повтора тик падал бы `PermissionError` ровно в момент, когда
+    владелец сохраняет настройки. Повтор короткий (200 мс) и только на этот код.
+    """
+    for attempt in range(_READ_ATTEMPTS):
+        try:
+            return path.read_text(encoding="utf-8")
+        except PermissionError:
+            if attempt == _READ_ATTEMPTS - 1:
+                raise
+            time.sleep(_READ_PAUSE)
+    raise AssertionError("недостижимо")
+
+
 def load(repo: Path | str | None = None) -> Config:
     """Прочитать `pipeline.json` проекта. Нет файла — ошибка, а не молчаливые умолчания."""
     root = Path(repo or os.environ.get("PIPELINE_REPO")
@@ -885,7 +905,7 @@ def load(repo: Path | str | None = None) -> Config:
                 f"Скопируй шаблон (templates/pipeline.json.example) или запусти install.py")
     else:
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            data = json.loads(_read_text(path))
         except json.JSONDecodeError as exc:
             raise ConfigError(f"pipeline.json не разбирается как JSON: {exc}") from exc
     if not isinstance(data, dict):
