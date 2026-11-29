@@ -101,7 +101,8 @@
     "13",
     "14",
     "15",
-    "17"
+    "17",
+    "19"
   ],
   "require_prompt": true,
   "runtimes": {
@@ -126,15 +127,6 @@
   },
   "quiet_hours": {
     "enabled": true,
-    "windows": [
-      {
-        "from": "04:00",
-        "to": "07:00"
-      },
-      {
-        "from": "09:00",
-        "to": "13:00"
-      }
-    ]
+    "windows": []
   }
 }
