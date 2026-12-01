@@ -776,7 +776,8 @@ def digest_file_summary(cfg, plan_id: str | None, step_id: str) -> dict[str, Any
     Пересборка (`_digest_build`) на этом входе дала бы числа другого дерева, и карточка
     ревьюера разошлась бы с файлом, на который ссылается. Инвариант §S5 «пакет одинаков для
     исполнителя и ревьюера» держится файлом, поэтому карточка читает шапку, а не дерево.
-    Файл без шапки чисел — ошибка, а не повод молча подставить пересборку.
+    Файл без шапки чисел или без строки окна — ошибка, а не повод молча подставить
+    пересборку или конфиг: числа карточки обязаны быть числами одного источника.
     """
     plan_id = registry.normalize(plan_id or registry.default_plan_id(cfg))
     path = digest_path(cfg, plan_id, step_id)
@@ -784,18 +785,20 @@ def digest_file_summary(cfg, plan_id: str | None, step_id: str) -> dict[str, Any
     counts = DIGEST_COUNTS_RE.search(text)
     if counts is None:
         raise ValueError(f"файл пакета без шапки чисел: {path}")
-    window, source = window_tokens(cfg)
-    budget = digest_budget(window)
     window_line = DIGEST_WINDOW_RE.search(text)
-    if window_line is not None:
-        window = _digest_int(window_line.group(1))
-        budget = _digest_int(window_line.group(2))
+    if window_line is None:
+        # Окно и бюджет — тоже из шапки (F14): молчаливый откат на конфиг смешал бы два
+        # источника (объём из файла, бюджет из конфига) и назвал бы бюджет, по которому пакет
+        # не собирался. Как и с шапкой чисел, это ошибка, а не повод подставить своё.
+        raise ValueError(f"файл пакета без строки окна: {path}")
+    window = _digest_int(window_line.group(1))
+    budget = _digest_int(window_line.group(2))
     return {
         "path": str(path),
         "chars": len(text),
         "budget": budget,
         "window": window,
-        "window_source": source,
+        "window_source": f"из шапки файла пакета: {Path(path).name}",
         "mode": counts.group(2).strip(),
         "whole_count": int(counts.group(3)),
         "fragment_count": int(counts.group(4)),

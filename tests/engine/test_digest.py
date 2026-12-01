@@ -297,6 +297,33 @@ def test_package_for_card_reads_existing_file_numbers(tmp_path):
         "без файла карточка собирает пакет как раньше"
 
 
+def test_file_summary_without_window_line_is_an_error(tmp_path):
+    """Шапка без строки окна — ошибка, а не бюджет из конфига (F14/F16).
+
+    Ветвь достижима только на файле с правленой руками шапкой, но молчаливый откат на конфиг
+    смешал бы два источника: объём из файла, бюджет из конфига — и назвал бы бюджет, по
+    которому пакет никогда не собирался. Карточка в этом случае обязана сказать причину.
+    """
+    root = stand(tmp_path, window=1_000_000)
+    p = paths(root)
+    cfg = config_mod.load(root)
+    step = {**STEP, "files": [BIG_A]}
+    built = next_step.build_digest(cfg, step, "1")
+    text = Path(built["path"]).read_bytes().decode("utf-8")
+    assert "Окно профиля: " in text, "стенд: шапка собранного пакета несёт строку окна"
+    stripped = "\n".join(line for line in text.splitlines()
+                         if not line.startswith("Окно профиля: "))
+    Path(built["path"]).write_bytes(stripped.encode("utf-8"))
+    with pytest.raises(ValueError, match="без строки окна"):
+        next_step.digest_file_summary(cfg, "1", "S5")
+    summary = gate.package_for_card(p, step)
+    assert "без строки окна" in str(summary.get("error") or ""), \
+        "карточка называет причину, а не числа конфига"
+    body = gate.step_card_body(p, step, None, package=summary)
+    assert "пакет не собран" in body and "бюджет пакета" not in body.lower(), \
+        "блок карточки не печатает бюджет, по которому пакет не собирался"
+
+
 def test_card_mode_matches_file_header_when_files_omitted(tmp_path):
     """Часть файлов не вошла: шапка говорит «фрагменты», карточка — то же слово (F04).
 
