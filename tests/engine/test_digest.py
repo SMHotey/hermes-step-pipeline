@@ -21,6 +21,7 @@
 """
 from __future__ import annotations
 
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -165,8 +166,9 @@ def test_window_128k_fragments_and_f09(tmp_path):
     assert pkg["fragments"] == [BIG_B, PLAIN_C]
     assert pkg["f09"].startswith("F09"), "перебор обязан дать находку F09"
     assert "2 из 3" in pkg["f09"], "в находке — числа «файлов фрагментами M из K»"
-    assert f"бюджете {next_step.digest_budget(128_000)}" in pkg["f09"].replace("\u202f", " ") \
-        or "бюджете" in pkg["f09"]
+    budget = f"{next_step.digest_budget(128_000):,}".replace(",", " ")
+    assert f"при бюджете {budget};" in pkg["f09"], \
+        "бюджет в F09 — то число, что печатает пакет (разряды через пробел)"
 
 
 def test_cut_marks_present(tmp_path):
@@ -241,7 +243,11 @@ def test_package_is_idempotent(tmp_path):
 
 
 def test_reviewer_package_equals_executor_package(tmp_path):
-    """Ревьюер судит по тому же файлу: карточка ревью не пересобирает пакет под выросшее дерево."""
+    """Ревьюер судит по тому же файлу: карточка ревью не пересобирает пакет под выросшее дерево.
+
+    Числа карточки — числа шапки файла пакета (F04): объём равен длине файла, «фрагментами» —
+    счётчику из шапки, а не пересборке, которая на выросшем дереве дала бы другие значения.
+    """
     root = stand(tmp_path, window=1_000_000, repo=True)
     p = paths(root)
     cfg = config_mod.load(root)
@@ -255,10 +261,60 @@ def test_reviewer_package_equals_executor_package(tmp_path):
     review_body = gate.review_card_body(p, step, 1, REPORT_REL, None)
     fix_body = gate.fix_card_body(p, step, 1, REPORT_REL)
     assert Path(pkg["path"]).read_bytes() == before, "пакет ревью не перезаписывается"
+    on_disk = before.decode("utf-8")
+    head = re.search(r"Объём пакета: (\d+) символов; режим: ([^;]+); файлов целиком: (\d+), "
+                     r"фрагментами: (\d+)", on_disk)
+    assert head, "шапка пакета обязана нести объём и числа «целиком/фрагментами»"
+    fresh = next_step.digest_summary(cfg, step, "1")
+    assert fresh["chars"] != len(on_disk), "дерево выросло: пересборка дала бы другие числа"
     for body in (step_body, review_body, fix_body):
         assert pkg["path"] in body, "карточка обязана назвать файл пакета"
         assert "файлов целиком" in body.lower()
+        assert f"объём {len(on_disk)} символов" in body, "объём карточки — длина файла пакета"
+        assert re.search(fr"файлов целиком: {head.group(3)}, фрагментами: {head.group(4)}",
+                         body, re.IGNORECASE), "числа карточки — числа шапки файла пакета"
+        assert f"режим: {head.group(2).strip()}" in body, "слово режима — слово шапки пакета"
     assert "ПАКЕТ ШАГА" in step_body and "ПАКЕТ ШАГА (тот же вход)" in review_body
+
+
+def test_package_for_card_reads_existing_file_numbers(tmp_path):
+    """`package_for_card` читает шапку файла и не трогает его; файла нет — собирает (Д5)."""
+    root = stand(tmp_path, window=1_000_000)
+    p = paths(root)
+    cfg = config_mod.load(root)
+    step = {**STEP, "files": [BIG_A]}
+    built = next_step.build_digest(cfg, step, "1")
+    text = Path(built["path"]).read_bytes().decode("utf-8")
+    head = next_step.DIGEST_COUNTS_RE.search(text)
+    summary = gate.package_for_card(p, step)
+    assert summary.get("from_file") is True, "существующий пакет читается, а не пересобирается"
+    assert summary["chars"] == len(text) and summary["path"] == built["path"]
+    assert gate.package_counts(summary) == (int(head.group(3)), int(head.group(4)))
+    assert summary["mode"] == head.group(2).strip()
+    Path(built["path"]).unlink()
+    rebuilt = gate.package_for_card(p, step)
+    assert "from_file" not in rebuilt and Path(rebuilt["path"]).is_file(), \
+        "без файла карточка собирает пакет как раньше"
+
+
+def test_card_mode_matches_file_header_when_files_omitted(tmp_path):
+    """Часть файлов не вошла: шапка говорит «фрагменты», карточка — то же слово (F04).
+
+    Считать режим по числу фрагментов нельзя: файл, не влезший вовсе, оставляет «фрагментами: 0»,
+    и карточка сказала бы «целиком» про пакет, где объявленного файла нет.
+    """
+    root = stand(tmp_path, window=20_000)
+    p = paths(root)
+    cfg = config_mod.load(root)
+    step = {**STEP, "files": [BIG_A]}
+    built = next_step.build_digest(cfg, step, "1")
+    text = Path(built["path"]).read_text(encoding="utf-8")
+    head = next_step.DIGEST_COUNTS_RE.search(text)
+    assert head and head.group(2).strip() == "фрагменты" and head.group(4) == "0", \
+        "стенд: файл не влез ни целиком, ни фрагментом"
+    body = gate.step_card_body(p, step, None, package=gate.package_for_card(p, step))
+    assert "Файлов целиком: 0, фрагментами: 0; режим: фрагменты" in body, \
+        "карточка повторяет шапку, а не пересчитывает режим по фрагментам"
 
 
 def test_collection_time_under_two_seconds(tmp_path):

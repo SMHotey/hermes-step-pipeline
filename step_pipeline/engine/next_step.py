@@ -707,6 +707,7 @@ def _digest_build(cfg, step: dict, plan_id: str | None = None) -> dict[str, Any]
         "whole": whole,
         "fragments": fragments,
         "missing": missing,
+        "mode": mode,
         "f09": finding_f09,
         "f01": finding_f01,
     }
@@ -751,6 +752,55 @@ def build_digest(cfg, step: dict, plan_id: str | None = None) -> dict[str, Any]:
 def digest_summary(cfg, step: dict, plan_id: str | None = None) -> dict[str, Any]:
     """Тот же пакет, но без записи: файл уже есть, и пересобирать его поверх нельзя (Д5)."""
     return _digest_build(cfg, step, plan_id)
+
+
+# Шапка пакета — единственный источник чисел для карточек (F04): файл собирается на тике
+# `create_step`, а карточки ревью и правок строятся позже, когда дерево уже другое.
+DIGEST_COUNTS_RE = re.compile(
+    r"^Объём пакета: (\d+) символов; режим: ([^;]+); файлов целиком: (\d+), фрагментами: (\d+)$",
+    re.MULTILINE)
+DIGEST_WINDOW_RE = re.compile(
+    r"^Окно профиля: ([\d\s]+) токенов \([^)]*\); бюджет пакета ([\d\s]+) символов",
+    re.MULTILINE)
+
+
+def _digest_int(text: str) -> int:
+    """Число из шапки: разряды разделены пробелами, поэтому цифры вынимаются по одной."""
+    digits = re.sub(r"\D", "", str(text or ""))
+    return int(digits) if digits else 0
+
+
+def digest_file_summary(cfg, plan_id: str | None, step_id: str) -> dict[str, Any]:
+    """Сводка существующего файла пакета: объём и числа «целиком/фрагментами» — из него самого.
+
+    Пересборка (`_digest_build`) на этом входе дала бы числа другого дерева, и карточка
+    ревьюера разошлась бы с файлом, на который ссылается. Инвариант §S5 «пакет одинаков для
+    исполнителя и ревьюера» держится файлом, поэтому карточка читает шапку, а не дерево.
+    Файл без шапки чисел — ошибка, а не повод молча подставить пересборку.
+    """
+    plan_id = registry.normalize(plan_id or registry.default_plan_id(cfg))
+    path = digest_path(cfg, plan_id, step_id)
+    text = Path(path).read_bytes().decode("utf-8")
+    counts = DIGEST_COUNTS_RE.search(text)
+    if counts is None:
+        raise ValueError(f"файл пакета без шапки чисел: {path}")
+    window, source = window_tokens(cfg)
+    budget = digest_budget(window)
+    window_line = DIGEST_WINDOW_RE.search(text)
+    if window_line is not None:
+        window = _digest_int(window_line.group(1))
+        budget = _digest_int(window_line.group(2))
+    return {
+        "path": str(path),
+        "chars": len(text),
+        "budget": budget,
+        "window": window,
+        "window_source": source,
+        "mode": counts.group(2).strip(),
+        "whole_count": int(counts.group(3)),
+        "fragment_count": int(counts.group(4)),
+        "from_file": True,
+    }
 
 
 def render(pkg: dict[str, Any], brief: bool) -> str:

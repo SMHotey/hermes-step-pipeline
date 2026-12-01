@@ -3541,17 +3541,44 @@ def continuation_block_lines(p: Paths, step: dict) -> list[str]:
 def package_for_card(p: Paths, step: dict) -> dict:
     """Сводка пакета шага для карточки: файл собирается, только если его ещё нет (Д5).
 
-    Пересборки поверх существующего файла нет: вход исполнителя и ревьюера должен быть одним
-    и тем же. Сбой сборки шаг не останавливает: карточка несёт строку с причиной, чтобы
-    исполнитель знал, что файлы целиком не приложены.
+    Существующий файл читается, а не пересобирается: вход исполнителя и ревьюера должен быть
+    одним и тем же, а дерево к моменту карточки ревью уже другое (коммит исполнителя), поэтому
+    числа берутся из шапки файла (`next_step.digest_file_summary`). Сбой чтения шаг не
+    останавливает: карточка несёт строку с причиной, чтобы исполнитель знал, что пакет не
+    приложен.
     """
     try:
-        path = next_step.digest_path(p.cfg, p.plan_id, str(step.get("id") or ""))
+        step_id = str(step.get("id") or "")
+        path = next_step.digest_path(p.cfg, p.plan_id, step_id)
         if path.is_file():
-            return next_step.digest_summary(p.cfg, step, p.plan_id)
+            return next_step.digest_file_summary(p.cfg, p.plan_id, step_id)
         return next_step.build_digest(p.cfg, step, p.plan_id)
     except (OSError, ValueError, KeyError, AttributeError) as exc:
         return {"error": str(exc)[:200]}
+
+
+def package_counts(package: dict) -> tuple[int, int]:
+    """Числа «файлов целиком / фрагментами»: из шапки файла, если сводка прочитана из него."""
+    whole = package.get("whole_count")
+    fragments = package.get("fragment_count")
+    if whole is None:
+        whole = len(package.get("whole") or [])
+    if fragments is None:
+        fragments = len(package.get("fragments") or [])
+    return int(whole), int(fragments)
+
+
+def package_mode(package: dict) -> str:
+    """Режим — из сводки, а не пересчитанный: шапка файла или сборка (F04).
+
+    Карточка называет файл пакета, поэтому слово режима обязано быть словом его шапки: иначе
+    на выросшем дереве карточка говорила бы «целиком» про файл, где часть объявленных файлов
+    не вошла вовсе. Сводка строителя несёт режим своей сборки (там учтены `omitted`).
+    """
+    mode = str(package.get("mode") or "").strip()
+    if mode:
+        return mode
+    return "фрагменты" if package.get("fragments") or package.get("omitted") else "целиком"
 
 
 def package_block_lines(package: dict | None, header: str = "ПАКЕТ ШАГА") -> list[str]:
@@ -3560,12 +3587,11 @@ def package_block_lines(package: dict | None, header: str = "ПАКЕТ ШАГА
         return []
     if package.get("error"):
         return [header, f"- пакет не собран: {package['error']}"]
-    mode = "фрагменты" if package.get("fragments") or package.get("missing") else "целиком"
+    whole, fragments = package_counts(package)
     return [
         header,
         f"- Файл: `{package.get('path')}` — читать до кода, тихой обрезки нет.",
-        f"- Файлов целиком: {len(package.get('whole') or [])}, фрагментами: "
-        f"{len(package.get('fragments') or [])}; режим: {mode}.",
+        f"- Файлов целиком: {whole}, фрагментами: {fragments}; режим: {package_mode(package)}.",
         f"- Бюджет пакета {package.get('budget')} символов (окно {package.get('window')}), "
         f"объём {package.get('chars')} символов.",
     ]
@@ -3575,9 +3601,9 @@ def package_comment(package: dict | None) -> str:
     """Один комментарий карточке шага: тот же путь и те же числа, что в теле карточки (Д5)."""
     if not package or package.get("error"):
         return ""
-    return (f"ПАКЕТ ШАГА: файл `{package.get('path')}`; файлов целиком: "
-            f"{len(package.get('whole') or [])}, фрагментами: "
-            f"{len(package.get('fragments') or [])}; бюджет {package.get('budget')} символов, "
+    whole, fragments = package_counts(package)
+    return (f"ПАКЕТ ШАГА: файл `{package.get('path')}`; файлов целиком: {whole}, "
+            f"фрагментами: {fragments}; бюджет {package.get('budget')} символов, "
             f"объём {package.get('chars')} символов")
 
 
@@ -9894,7 +9920,10 @@ def run_gate(p: Paths, execute: bool = True, create_card=_create_card,
             if assignee is None:
                 return result
             title = f"[план {plan_id} {step_id} попытка {attempt}] {step.get('title', '')}"
-            body = step_card_body(p, step, prompt_rel(p, step_id))
+            # Повтор шага несёт тот же пакет, что и первая карточка (F04/F6): файл уже лежит
+            # в каталоге состояния, сводка читается из него и не пересобирается.
+            body = step_card_body(p, step, prompt_rel(p, step_id),
+                                  package=package_for_card(p, step))
             skills = p.cfg.step_skills
         else:
             assignee = p.cfg.prompter
