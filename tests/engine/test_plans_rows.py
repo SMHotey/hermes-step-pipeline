@@ -191,3 +191,135 @@ def test_plan_row_marks_changed_plan(stand):
     row = plan_row(root)
     assert row["approval"]["state"] == "changed", row["approval"]
     assert row["approval"]["label"] == "изменён после утверждения"
+
+
+# ─────────────── план 19, S1: закрытая строка без полной сборки решения ───────────────
+
+#: Журнал целиком закрыт: план закрыт дешёвым разбором (`plan_steps` + `closed_steps`).
+CLOSED_PLAN = PLAN.replace("| открыт |", "| закрыт |")
+#: План без раздела «Шаги»: закрытость им не считается (Д6), причина — «раздел шагов
+#: не распознан», то есть план идёт полным путём.
+NO_STEPS_PLAN = (PLAN.split("## Шаги")[0] + "## Журнал выполнения"
+                 + PLAN.split("## Журнал выполнения")[1]).replace("| открыт |", "| закрыт |")
+
+
+def add_plan(root: Path, number: int, text: str = PLAN) -> Path:
+    """Второй (третий) план стенда: копия шаблона с другим номером и записью утверждения."""
+    path = Path(root) / "docs" / "plans" / f"{number}-demo.md"
+    path.write_text(text.replace("# 1.", f"# {number}."), encoding="utf-8")
+    write_approval(root, path)
+    return path
+
+
+def close_plan(root: Path, number: int = 1) -> Path:
+    """Закрыть план стенда в журнале (все строки «закрыт») и переутвердить версию."""
+    path = Path(root) / "docs" / "plans" / f"{number}-demo.md"
+    path.write_text(CLOSED_PLAN.replace("# 1.", f"# {number}."), encoding="utf-8")
+    write_approval(root, path)
+    return path
+
+
+def test_closed_plan_skips_collector_open_plan_calls_it_once(tmp_path: Path,
+                                                             hermes_stub: Path, monkeypatch):
+    """Закрытый план строку не собирает: сборщик зовётся только для открытого (19-S1)."""
+    root = make_project(tmp_path / "counted", require_prompt=False)
+    monkeypatch.setenv("PIPELINE_REPO", str(root))
+    add_plan(root, 1)                                   # план 1 — закрыт в журнале
+    close_plan(root, 1)
+    add_plan(root, 2)                                   # план 2 — открыт
+    calls: list[str] = []
+    real = gate.collector
+
+    def counted(p):
+        calls.append(p.plan_id)
+        return real(p)
+
+    monkeypatch.setattr(gate, "collector", counted)
+    rows = gate.plans_rows(config_mod.load(root))
+    assert calls == ["2"], calls                          # закрытый план сборщик не звал
+    by_id = {str(row["id"]): row for row in rows}
+    assert by_id["1"]["state"] == "closed"
+    assert by_id["2"]["state"] != "closed"
+
+
+def test_closed_plan_row_equals_full_view_except_reason(tmp_path: Path, hermes_stub: Path,
+                                                        monkeypatch):
+    """Дешёвая строка закрытого плана равна полной: расходится только причина (Д3)."""
+    root = make_project(tmp_path / "parity", require_prompt=False)
+    monkeypatch.setenv("PIPELINE_REPO", str(root))
+    close_plan(root, 1)
+    cfg = config_mod.load(root)
+    row = next(item for item in gate.plans_rows(cfg) if str(item["id"]) == "1")
+    view = gate.plan_view(cfg, gate.resolve_paths(cfg, "1"),
+                          set(gate.registry.driven_ids(cfg)), True)
+    common = set(view) - {"reason"}
+    assert common <= set(row), sorted(set(view) - set(row))
+    for key in sorted(common):
+        assert row[key] == view[key], key
+    assert row["reason"] == gate.CLOSED_REASON
+    assert row["reason"] != view["reason"]               # прежний текст причины — другой
+
+
+def test_plan_without_steps_section_takes_full_path(tmp_path: Path, hermes_stub: Path,
+                                                    monkeypatch):
+    """Журнал закрыт, а раздел шагов не распознан: это не закрытость (Д6)."""
+    root = make_project(tmp_path / "no-steps", require_prompt=False)
+    monkeypatch.setenv("PIPELINE_REPO", str(root))
+    plan = Path(root) / "docs" / "plans" / "1-demo.md"
+    plan.write_text(NO_STEPS_PLAN, encoding="utf-8")
+    write_approval(root, plan)
+    calls: list[str] = []
+    real = gate.collector
+    monkeypatch.setattr(gate, "collector", lambda p: (calls.append(p.plan_id), real(p))[1])
+    row = plan_row(root)
+    assert calls == ["1"]                                # дешёвая ветка не сработала
+    assert row["state"] == "closed"
+    assert "не распознан раздел шагов" in row["reason"]
+
+
+def test_broken_plan_state_does_not_break_table(tmp_path: Path, hermes_stub: Path,
+                                                monkeypatch):
+    """Сбой одного плана не роняет таблицу: строка `stopped` с причиной (живой `KeyError`)."""
+    root = make_project(tmp_path / "broken", require_prompt=False)
+    monkeypatch.setenv("PIPELINE_REPO", str(root))
+    add_plan(root, 2)
+    add_plan(root, 3)
+    clean = {str(row["id"]): row for row in gate.plans_rows(config_mod.load(root))}
+    Path(root, ".pipeline", "state", "plan_3_state.json").write_text("{ битый json",
+                                                                     encoding="utf-8")
+    rows = gate.plans_rows(config_mod.load(root))
+    assert [str(row["id"]) for row in rows] == ["1", "2", "3"]
+    by_id = {str(row["id"]): row for row in rows}
+    assert by_id["1"] == clean["1"] and by_id["2"] == clean["2"]
+    assert by_id["3"]["state"] == "stopped"
+    assert by_id["3"]["reason"]
+    assert by_id["3"]["approval"]["state"]                # набор ключей полный (было KeyError)
+
+
+def test_closed_plan_with_broken_state_row_is_stopped(tmp_path: Path, hermes_stub: Path,
+                                                      monkeypatch):
+    """Сбой чтения состояния закрытого плана — не закрытость, а строка сбоя (§4.1 п.4)."""
+    root = make_project(tmp_path / "broken-closed", require_prompt=False)
+    monkeypatch.setenv("PIPELINE_REPO", str(root))
+    close_plan(root, 1)
+    add_plan(root, 2)
+    Path(root, ".pipeline", "state", "plan_1_state.json").write_text("не json", encoding="utf-8")
+    rows = gate.plans_rows(config_mod.load(root))
+    by_id = {str(row["id"]): row for row in rows}
+    assert by_id["1"]["state"] == "stopped"
+    assert "файл состояния не читается" in by_id["1"]["reason"]
+    assert by_id["2"]["state"] != "stopped" or not by_id["2"]["reason"]
+
+
+def test_closed_plan_with_leftover_stop_keeps_stop_field(tmp_path: Path, hermes_stub: Path,
+                                                         monkeypatch):
+    """Закрытый план остаётся закрытым и с остаточным стопом; поле `stop` при этом не пустое."""
+    root = make_project(tmp_path / "closed-stop", require_prompt=False)
+    monkeypatch.setenv("PIPELINE_REPO", str(root))
+    close_plan(root, 1)
+    write_stop(root, kind="owner", source="owner", reason="остановка владельцем")
+    row = plan_row(root)
+    assert row["state"] == "closed"
+    assert row["action"] == {"kind": "none", "text": "закрыт, действий не требуется",
+                             "command": ""}
+    assert row["stop"] and row["stop"]["kind"] == "owner"

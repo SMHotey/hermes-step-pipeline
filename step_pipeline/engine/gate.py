@@ -518,15 +518,24 @@ def _python(p: Paths) -> str:
 
 # ───────────────────────────── состояние ─────────────────────────────
 
-def load_state(p: Paths) -> dict:
-    path = Path(p.state_file)
+def _read_state_file(path: Path, plan_id: str) -> dict:
+    """Файл состояния плана по пути: отсутствие — норма, битый json — `GateError`.
+
+    Отдельно от `load_state`: дешёвой строке закрытого плана (`plans_rows`, 19-S1) не
+    нужен `Paths`, а `resolve_paths` заново разбирает реестр планов — это 0,6 с на 17
+    планов, и платить их за строку из двух файлов состояния незачем.
+    """
     if not path.exists():                 # отсутствие файла — норма
         return {}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
-        raise GateError(f"файл состояния не читается: {path}: {exc}", plan_id=p.plan_id) from exc
+        raise GateError(f"файл состояния не читается: {path}: {exc}", plan_id=plan_id) from exc
     return data if isinstance(data, dict) else {}
+
+
+def load_state(p: Paths) -> dict:
+    return _read_state_file(Path(p.state_file), p.plan_id)
 
 
 def save_state(p: Paths, state: dict) -> None:
@@ -537,16 +546,20 @@ def save_state(p: Paths, state: dict) -> None:
                         plan_id=p.plan_id) from exc
 
 
-def load_stop(p: Paths) -> dict | None:
-    path = Path(p.stop_file)
+def _read_stop_file(path: Path, plan_id: str) -> dict | None:
+    """Файл стоп-флага по пути — пара к `_read_state_file` (см. её docstring)."""
     if not path.exists():                 # стоп-флага нет — норма
         return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise GateError(f"файл стоп-флага не читается: {path}: {exc}",
-                        plan_id=p.plan_id) from exc
+                        plan_id=plan_id) from exc
     return data if isinstance(data, dict) else {"reason": str(data)}
+
+
+def load_stop(p: Paths) -> dict | None:
+    return _read_stop_file(Path(p.stop_file), p.plan_id)
 
 
 def write_stop(p: Paths, reason: str, source: str, kind: str | None = None) -> dict:
@@ -10695,6 +10708,12 @@ CRON_JOB_NAME = "План: страж шага (конвейер)"
 # в константе нет — иначе отказ «план 12 не в driven_plans …» перестал бы содержать её.
 NOT_DRIVEN_REASON = "не в driven_plans — конвейер его не ведёт"
 TICK_ACTION_TEXT = "устранить причину и запустить тик"
+#: Причина строки закрытого плана, собранной дешёвым разбором (план 19, S1). Текст
+#: нормативен (требование плана): строка закрытого плана отдаёт его вместо причины
+#: решения `decide` («план закрыт — следующих шагов нет» / ретроспектива). Панель причину
+#: не показывает (`PLAN_ROW_FIELDS`), `--status` идёт прежним путём — расхождение видно
+#: только в JSON `--plans`.
+CLOSED_REASON = "все шаги журнала закрыты"
 
 
 def driven_command(cfg: config_mod.Config, plan_id: str) -> str:
@@ -10736,6 +10755,34 @@ def _blocked_card(ctx: dict) -> dict | None:
     return blocked[-1] if blocked else None
 
 
+def _approval_of(cfg: config_mod.Config, spec: registry.PlanSpec) -> dict:
+    """Ответ реестра об утверждении плана; сбой чтения — пустой словарь.
+
+    Бейдж строки нужен и на ветке сбоя плана, а сам сбой бывает в файлах рядом с
+    записью утверждения. Цена ошибки здесь выше точности: строка плана обязана
+    остаться, даже если утверждение не читается.
+    """
+    try:
+        return registry.approval_status(cfg, spec)
+    except (GateError, OSError, ValueError):
+        return {}
+
+
+def _approval_badge(approval_state: dict | None) -> dict:
+    """Бейдж утверждения строки плана — один на все ветки `plans_rows` (19-S1).
+
+    Панель и тесты сверяют набор ключей строки; общая сборка не даёт рабочей ветке и
+    ветке сбоя разойтись (живой дефект `KeyError: 'approval'`).
+    """
+    approval_state = approval_state or {}
+    kind = str(approval_state.get("state") or "missing")
+    return {"state": kind,
+            "label": APPROVAL_LABELS.get(kind, APPROVAL_LABELS["missing"]),
+            "approved_at": str((approval_state.get("record") or {}).get("approved_at") or ""),
+            "block": str(approval_state.get("block_kind") or ""),
+            "ok": bool(approval_state.get("ok"))}
+
+
 def plan_view(cfg: config_mod.Config, p: Paths, driven: set[str], cron_ok: bool) -> dict:
     """Состояние одного плана для панели: статус, причина, пометка, одно действие.
 
@@ -10750,10 +10797,13 @@ def plan_view(cfg: config_mod.Config, p: Paths, driven: set[str], cron_ok: bool)
         decision = decide(ctx)
     except GateError as exc:
         # Сбой движка не роняет весь `--plans`: строка с причиной полезнее пустого ответа.
+        # Набор ключей — как у рабочей ветки: `plans_rows` читает `approval`, и без него
+        # один битый файл состояния ронял всю таблицу (`KeyError`, 19-S1).
         return {"state": "stopped", "state_label": STATE_LABELS["stopped"],
                 "reason": str(exc), "note": "",
                 "action": {"kind": "tick", "text": TICK_ACTION_TEXT, "command": run_cmd},
-                "next": "—", "risk": "", "hold": [], "stop": None}
+                "next": "—", "risk": "", "hold": [], "stop": None,
+                "approval": _approval_badge(_approval_of(cfg, p.spec))}
     step = ctx.get("next") or None
     sid = str(step.get("id") or "") if step else ""
     hold = sorted({str(h).upper() for h in (ctx.get("hold") or [])})
@@ -10821,13 +10871,7 @@ def plan_view(cfg: config_mod.Config, p: Paths, driven: set[str], cron_ok: bool)
     # Утверждение — отдельный факт, а не состояние конвейера: план бывает утверждён и
     # при этом «ждёт ревью» или «остановлен». Панель раньше не показывала утверждение
     # вовсе, и после нажатия «Утвердить» на экране ничего не менялось.
-    approval_state = ctx.get("approval") or {}
-    approval_kind = str(approval_state.get("state") or "missing")
-    approval = {"state": approval_kind,
-                "label": APPROVAL_LABELS.get(approval_kind, APPROVAL_LABELS["missing"]),
-                "approved_at": str((approval_state.get("record") or {}).get("approved_at") or ""),
-                "block": str(approval_state.get("block_kind") or ""),
-                "ok": bool(approval_state.get("ok"))}
+    approval = _approval_badge(ctx.get("approval"))
     return {"state": state, "state_label": STATE_LABELS[state], "reason": reason,
             "note": note, "action": action, "next": sid or "—", "approval": approval,
             # Шага нет — риска нет: пустая строка, а не «normal», иначе данные врут.
@@ -10835,31 +10879,118 @@ def plan_view(cfg: config_mod.Config, p: Paths, driven: set[str], cron_ok: bool)
             "hold": hold, "stop": ({**stop, "kind": kind} if stop else None)}
 
 
+def _closed_plan_row(cfg: config_mod.Config, spec: registry.PlanSpec,
+                     driven: set[str]) -> dict | None:
+    """Строка закрытого плана без полной сборки решения (план 19, S1).
+
+    Закрытость определяется дешёвым разбором: раздел шагов файла плана плюс журнал
+    выполнения. Сборщик шагов (`collector` — подпроцесс), чтение борды и `resolve_paths`
+    (он заново разбирает реестр планов) здесь не вызываются: у закрытого плана нет ни
+    карточки, ни следующего шага, и весь ответ читается из файлов состояния. `None` —
+    план не закрыт дешёвым разбором (есть открытый шаг либо раздел шагов не распознан),
+    и строку строит прежний путь `plan_view` (D6: «непрочитанный раздел» — сигнал
+    владельцу, а не закрытость).
+    """
+    steps = next_step.plan_steps(cfg, Path(spec.file))
+    closed = registry.closed_steps(spec, cfg)
+    if not steps or not closed:
+        return None
+    closed_ids = {str(item).upper() for item in closed}
+    if any(str(step.id).upper() not in closed_ids for step in steps):
+        return None
+    # Битый файл состояния/стопа — не закрытость: строку соберёт ветка сбоя `plans_rows`.
+    state = _read_state_file(Path(spec.state_file), spec.id)
+    stop = _read_stop_file(Path(spec.stop_file), spec.id)
+    kind = stop_kind(stop)
+    return {
+        "id": spec.id,
+        "file": cfg.rel(Path(spec.file)),
+        "driven": spec.id in driven,
+        # Шага нет — нет ни следующего шага, ни риска (`plan_view` на закрытом плане).
+        "next": "—",
+        "risk": "",
+        "hold": sorted({str(h).upper() for h in (state.get("hold_steps") or [])}),
+        "closed": len(closed),
+        "stop": ({**stop, "kind": kind} if stop else None),
+        "state": "closed",
+        "state_label": STATE_LABELS["closed"],
+        "reason": CLOSED_REASON,
+        "note": "",
+        # Побеждает первое совпадение ветвей `plan_view`; у закрытого плана это
+        # последняя ветка: `decide` возвращает `plan_done` раньше проверки утверждения.
+        "action": {"kind": "none", "text": "закрыт, действий не требуется", "command": ""},
+        "approval": _approval_badge(_approval_of(cfg, spec)),
+    }
+
+
+def _failed_row(cfg: config_mod.Config, spec: registry.PlanSpec, driven: set[str],
+                exc: Exception) -> dict:
+    """Строка плана, данные которого не читаются: таблица остаётся целой (19-S1, §4.3).
+
+    Один битый файл состояния ронял `--plans` целиком (`KeyError: 'approval'`): строка
+    ветки сбоя отдавала 9 ключей вместо 13. Здесь набор ключей полный, как у рабочей
+    ветки, а причина сбоя — в поле `reason`.
+    """
+    try:
+        closed = len(registry.closed_steps(spec, cfg))
+    except (GateError, OSError, ValueError):
+        closed = 0
+    return {
+        "id": spec.id,
+        "file": cfg.rel(Path(spec.file)),
+        "driven": spec.id in driven,
+        "next": "—",
+        "risk": "",
+        "hold": [],
+        "closed": closed,
+        "stop": None,
+        "state": "stopped",
+        "state_label": STATE_LABELS["stopped"],
+        "reason": str(exc),
+        "note": "",
+        "action": {"kind": "tick", "text": TICK_ACTION_TEXT,
+                   "command": f"python .pipeline/gate.py --plan {spec.id} --run"},
+        "approval": _approval_badge(_approval_of(cfg, spec)),
+    }
+
+
 def plans_rows(cfg: config_mod.Config) -> list[dict]:
-    """Машиночитаемая таблица планов (для UI и внешних вызовов)."""
+    """Машиночитаемая таблица планов (для UI и внешних вызовов).
+
+    Полная сборка решения (`plan_view` → `build_ctx` + `decide`, подпроцесс сборщика и
+    чтение борды) остаётся только открытым планам: строка закрытого плана строится по
+    журналу и файлу плана (план 19, S1). Сбой одного плана не уносит таблицу — его
+    строка уходит в `_failed_row`.
+    """
     driven = set(registry.driven_ids(cfg))
     # Признак заведённой джобы стража — метка мастера установки, без вызова `hermes` (R6).
     cron_ok = (Path(cfg.repo) / ".pipeline" / "cron.json").is_file()
     out: list[dict] = []
     for spec in registry.specs(cfg):
-        p = resolve_paths(cfg, spec.id)
-        view = plan_view(cfg, p, driven, cron_ok)
-        out.append({
-            "id": spec.id,
-            "file": cfg.rel(Path(spec.file)),
-            "driven": spec.id in driven,
-            "next": view["next"],
-            "risk": view["risk"],
-            "hold": view["hold"],
-            "closed": len(registry.closed_steps(spec, cfg)),
-            "stop": view["stop"],
-            "state": view["state"],
-            "state_label": view["state_label"],
-            "reason": view["reason"],
-            "note": view["note"],
-            "action": view["action"],
-            "approval": view["approval"],
-        })
+        try:
+            row = _closed_plan_row(cfg, spec, driven)
+            if row is None:
+                p = resolve_paths(cfg, spec.id)
+                view = plan_view(cfg, p, driven, cron_ok)
+                row = {
+                    "id": spec.id,
+                    "file": cfg.rel(Path(spec.file)),
+                    "driven": spec.id in driven,
+                    "next": view["next"],
+                    "risk": view["risk"],
+                    "hold": view["hold"],
+                    "closed": len(registry.closed_steps(spec, cfg)),
+                    "stop": view["stop"],
+                    "state": view["state"],
+                    "state_label": view["state_label"],
+                    "reason": view["reason"],
+                    "note": view["note"],
+                    "action": view["action"],
+                    "approval": view["approval"],
+                }
+        except (GateError, OSError, ValueError) as exc:
+            row = _failed_row(cfg, spec, driven, exc)
+        out.append(row)
     return out
 
 

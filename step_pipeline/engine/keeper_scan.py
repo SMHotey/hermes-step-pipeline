@@ -80,7 +80,15 @@ KIND_RULES = {
     # действие. `ready_stranded` починки не имеет: claim у карточки в `ready` нет.
     "run_no_heartbeat": ("high", False),
     "ready_stranded": ("high", False),
+    # Цикл падений одной карточки: воркер умирает на платформе (потеря владельца,
+    # `worker_receipt_timeout`), борда поднимает его снова, heartbeat при этом выглядит
+    # живым. Починки у вида нет: лечится не карточкой, а окружением (бюджет квитанции,
+    # снапшоты чекпоинтов, размер state.db), поэтому `healable` — False.
+    "worker_crash_loop": ("high", False),
 }
+
+#: Статусы попытки, которыми борда сообщает о падении воркера, а не о работе шага.
+CRASH_STATUSES = ("crashed", "failed")
 
 #: Порядок источников в выводе: два прогона отличаются только временем и находками.
 SOURCE_NAMES = ("cron", "board", "attempts", "stop_flags", "tick_lock", "panel", "git",
@@ -344,6 +352,7 @@ def _src_board(s: _Scan) -> None:
         con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
         try:
             cards = _read_cards(con)
+            runs = _read_runs(con) or {}
         finally:
             con.close()
     except sqlite3.Error as exc:
@@ -374,7 +383,39 @@ def _src_board(s: _Scan) -> None:
         s.add("card_stuck", str(card.get("id")),
               f"карточка в статусе {status} висит {_hours(age)} (предел {deadline_hours} ч):"
               f" {title[:60]}")
-    s.source("board", "ok", f"карточек {len(cards)}, нетерминальных {nonterminal}, висящих {stuck}")
+    loops = _crash_loops(s, cards, runs)
+    s.source("board", "ok",
+             f"карточек {len(cards)}, нетерминальных {nonterminal}, висящих {stuck},"
+             f" в цикле падений {loops}")
+
+
+def _crash_loops(s: _Scan, cards: list[dict], runs: dict[str, list[dict]]) -> int:
+    """Цикл падений: одна карточка падала `crash_loop_runs` раз за `crash_loop_hours`.
+
+    Считаются только попытки, начатые внутри окна: карточка, падавшая утром и ожившая
+    днём, циклом не считается. Живой heartbeat карточки роли не играет — падение
+    фиксируется в `task_runs`, а поток сердцебиения продолжает стучать и после выхода
+    воркера, из-за чего страж видел `idle` часами.
+    """
+    limit = s.watchdog("crash_loop_runs")
+    window = s.watchdog("crash_loop_hours") * 3600
+    if limit <= 0 or window <= 0 or not runs:
+        return 0
+    titles = {str(card.get("id")): str(card.get("title") or "") for card in cards}
+    loops = 0
+    for card_id, items in runs.items():
+        recent = [run for run in items
+                  if str(run.get("status") or "") in CRASH_STATUSES
+                  and run["started_at"] and s.now - run["started_at"] <= window]
+        if len(recent) < limit:
+            continue
+        loops += 1
+        reason = " ".join(str(recent[-1].get("error") or "").split())[:90]
+        s.add("worker_crash_loop", card_id,
+              f"карточка падала {len(recent)} раз за {_hours(window)}:"
+              f" {titles.get(card_id, '')[:50]}"
+              + (f" — последняя причина: {reason}" if reason else ""))
+    return loops
 
 
 def _read_cards(con: sqlite3.Connection) -> list[dict]:
@@ -414,7 +455,10 @@ def _read_runs(con: sqlite3.Connection) -> dict[str, list[dict]] | None:
     have = {row[1] for row in con.execute("PRAGMA table_info(task_runs)")}
     if not {"task_id", "started_at", "ended_at"} <= have:
         return None
-    columns = [name for name in ("id", "task_id", "started_at", "ended_at") if name in have]
+    # `status` и `error` не обязательны: на борде без них цикл падений не считается,
+    # а остальные источники работают как раньше.
+    columns = [name for name in ("id", "task_id", "started_at", "ended_at", "status", "error")
+               if name in have]
     runs: dict[str, list[dict]] = {}
     for row in con.execute("SELECT " + ", ".join(columns) + " FROM task_runs"):
         item = dict(zip(columns, row))

@@ -40,7 +40,7 @@ CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT, status TEXT, assignee TEXT,
 CREATE TABLE task_events (task_id TEXT, run_id TEXT, kind TEXT, payload TEXT,
                           created_at INTEGER);
 CREATE TABLE task_runs (task_id TEXT, status TEXT, last_heartbeat_at INTEGER,
-                        started_at INTEGER, ended_at INTEGER);
+                        started_at INTEGER, ended_at INTEGER, error TEXT);
 """
 
 
@@ -105,7 +105,8 @@ def source_line(result: dict, name: str) -> dict:
     return next(item for item in result["sources"] if item["name"] == name)
 
 
-def make_board(db: Path, cards: list[dict], events: list[dict] | None = None) -> Path:
+def make_board(db: Path, cards: list[dict], events: list[dict] | None = None,
+               runs: list[dict] | None = None) -> Path:
     """Записать борду «как живую»: схема задач, событий и карточки."""
     db.parent.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(db)
@@ -125,6 +126,12 @@ def make_board(db: Path, cards: list[dict], events: list[dict] | None = None) ->
             con.execute("INSERT INTO task_events (task_id, run_id, kind, payload, created_at)"
                         " VALUES (?,?,?,?,?)",
                         (event["task_id"], "r1", "heartbeat", "", event["created_at"]))
+        for run in runs or []:
+            con.execute("INSERT INTO task_runs (task_id, status, last_heartbeat_at,"
+                        " started_at, ended_at, error) VALUES (?,?,?,?,?,?)",
+                        (run["task_id"], run.get("status", "running"),
+                         run.get("last_heartbeat_at", 0), run["started_at"],
+                         run.get("ended_at"), run.get("error")))
         con.commit()
     finally:
         con.close()
@@ -607,14 +614,17 @@ def test_watchdog_defaults(project: Path) -> None:
     assert config_mod.load(project).watchdog == {"heartbeat_fresh_minutes": 30,
                                                 "card_deadline_hours": 12,
                                                 "ready_stranded_minutes": 30,
-                                                "run_deadline_grace_minutes": 15}
+                                                "run_deadline_grace_minutes": 15,
+                                                "crash_loop_runs": 3,
+                                                "crash_loop_hours": 2}
 
 
 def test_watchdog_garbage_falls_back_with_warning(project: Path, capsys) -> None:
     set_watchdog(project, heartbeat_fresh_minutes="abc", card_deadline_hours=-1)
     cfg = config_mod.load(project)
     assert cfg.watchdog == {"heartbeat_fresh_minutes": 30, "card_deadline_hours": 12,
-                            "ready_stranded_minutes": 30, "run_deadline_grace_minutes": 15}
+                            "ready_stranded_minutes": 30, "run_deadline_grace_minutes": 15,
+                            "crash_loop_runs": 3, "crash_loop_hours": 2}
     err = capsys.readouterr().err
     assert "WARNING: watchdog.heartbeat_fresh_minutes" in err
     assert "WARNING: watchdog.card_deadline_hours=-1 — беру 12" in err
@@ -624,7 +634,8 @@ def test_watchdog_zero_and_numeric_string_are_legal(project: Path) -> None:
     set_watchdog(project, heartbeat_fresh_minutes="15", card_deadline_hours=0)
     cfg = config_mod.load(project)
     assert cfg.watchdog == {"heartbeat_fresh_minutes": 15, "card_deadline_hours": 0,
-                            "ready_stranded_minutes": 30, "run_deadline_grace_minutes": 15}
+                            "ready_stranded_minutes": 30, "run_deadline_grace_minutes": 15,
+                            "crash_loop_runs": 3, "crash_loop_hours": 2}
 
 
 # ───────────────────────────── отчёт источников ─────────────────────────────
@@ -651,3 +662,57 @@ def test_dirty_project_reports_every_source(project: Path, isolated_board, tmp_p
     assert [item["name"] for item in result["sources"]] == list(keeper_scan.SOURCE_NAMES)
     assert not [item for item in result["sources"] if "не отчитался" in item["detail"]]
     assert all(item["status"] in {"ok", "skipped", "error"} for item in result["sources"])
+
+
+# ───────────────────────────── цикл падений карточки ─────────────────────────────
+
+def crashes(card_id: str, starts: list[float], status: str = "crashed") -> list[dict]:
+    """Попытки карточки: `starts` — часы до `NOW`, в которые каждая началась."""
+    return [{"task_id": card_id, "status": status, "started_at": int(NOW - hours * 3600),
+             "ended_at": int(NOW - hours * 3600 + 600),
+             "error": "pid 1 exited with code 1 [managed worker lost: managed_worker_failed]"}
+            for hours in starts]
+
+
+def test_card_crash_loop_is_found(project: Path, isolated_board) -> None:
+    """Три падения одной карточки за два часа — симптом, хотя heartbeat жив."""
+    make_board(isolated_board,
+               [{"id": "t_loop", "title": "постановка 38 S1", "status": "blocked",
+                 "created_at": int(NOW - 30 * 60)}],
+               runs=crashes("t_loop", [1.6, 1.0, 0.2]))
+    result = scan_project(project)
+    assert kinds(result) == ["worker_crash_loop"]
+    symptom = result["symptoms"][0]
+    assert symptom["severity"] == "high"
+    assert symptom["healable"] is False
+    assert symptom["address"] == "t_loop"
+    assert "managed worker lost" in symptom["evidence"]
+
+
+def test_two_crashes_are_not_a_loop(project: Path, isolated_board) -> None:
+    make_board(isolated_board,
+               [{"id": "t_two", "status": "blocked", "created_at": int(NOW - 30 * 60)}],
+               runs=crashes("t_two", [1.2, 0.4]))
+    result = scan_project(project)
+    assert result["symptoms"] == []
+
+
+def test_old_crashes_are_outside_the_window(project: Path, isolated_board) -> None:
+    """Падения старше окна — история, а не цикл: карточка их пережила."""
+    make_board(isolated_board,
+               [{"id": "t_old_crash", "status": "blocked",
+                 "created_at": int(NOW - 30 * 60)}],
+               runs=crashes("t_old_crash", [9.0, 6.0, 3.0]))
+    result = scan_project(project)
+    assert result["symptoms"] == []
+
+
+def test_crash_loop_switch_off(project: Path, isolated_board) -> None:
+    """`crash_loop_runs = 0` выключает вид, не трогая остальные проверки борды."""
+    set_watchdog(project, crash_loop_runs=0)
+    make_board(isolated_board,
+               [{"id": "t_loop_off", "status": "blocked", "created_at": int(NOW - 30 * 60)}],
+               runs=crashes("t_loop_off", [1.6, 1.0, 0.2]))
+    result = scan_project(project)
+    assert result["symptoms"] == []
+    assert source_line(result, "board")["status"] == "ok"
