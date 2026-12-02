@@ -27,6 +27,7 @@ sys.path.insert(0, str(ENGINE))
 
 import config as config_mod  # noqa: E402 - движок на sys.path
 import gate  # noqa: E402 - эталон карты «вид → роль»
+import keeper_heal  # noqa: E402 - паритет `healable` и `ACTIONS`
 import keeper_scan  # noqa: E402
 
 #: Фиксированный момент замера: 20.11.2026, 12:00 MSK.
@@ -200,9 +201,12 @@ def test_run_over_role_limit_is_a_symptom(tmp_path, monkeypatch) -> None:
     assert len(found) == 1
     symptom = found[0]
     assert symptom["severity"] == "high"
-    # `healable` переворачивается вместе с действием `reclaim` (план 20, S2): пока действия
-    # нет, вид не лечится — иначе паритет `keeper_heal.ACTIONS` и healable-видов краснеет.
-    assert symptom["healable"] is False
+    # `healable` — предварительная пометка «у вида известна команда починки» (Д5), поэтому
+    # она держится равенством с `keeper_heal.ACTIONS`, а не литералом: план 20 ставит виду
+    # `healable: True` (S1), само действие `reclaim_card` заводит S2. Литерал `True` краснеет
+    # на любом коммите, где действие ещё не доехало, `False` — наоборот; правило то же, что
+    # у `test_actions_cover_every_healable_kind`.
+    assert symptom["healable"] is ("run_no_heartbeat" in keeper_heal.ACTIONS)
     assert symptom["address"] == "t_zombie"
     for part in ("роль step", "попытка 1", "5.0 ч", "3.0 ч", "15 мин"):
         assert part in symptom["evidence"], part
