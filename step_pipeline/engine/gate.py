@@ -95,6 +95,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -826,6 +827,44 @@ def commit_and_push(p: Paths, files: list[str], message: str) -> tuple[bool, str
 
 # ───────────────────────────── доска ─────────────────────────────
 
+#: Кэш чтения борды на один запуск движка. `read_cards` зовётся по нескольку раз на шаг
+#: (карточки шага, карточки прошлого шага, залипшие через `_board_cards`), а каждая
+#: выборка на живой борде платит задержку блокировки: писатель-диспетчер держит
+#: транзакцию, и одна и та же выборка стоит 0,25–0,5 с вместо 0,005 с (замер 02.12.2026:
+#: 20 сводок и 8 выборок карточек на `--plans` — секунды, из которых полезной работы
+#: сотые доли). Ключ — путь, префикс и отпечаток файлов базы: запись меняет `-wal`,
+#: поэтому после создания карточки чтение снова честное.
+_BOARD_CACHE: dict[tuple, object] = {}
+_BOARD_CACHE_LOCK = threading.Lock()
+
+
+def board_signature(db: Path) -> tuple:
+    """Отпечаток файлов базы борды: `mtime`/размер основной и `-wal`.
+
+    Дешевле секунд ожидания блокировки: две `stat` вместо запроса.
+    """
+    sig = []
+    for name in (str(db), f"{db}-wal"):
+        try:
+            st = os.stat(name)
+        except OSError:
+            sig.append(None)
+            continue
+        sig.append((st.st_mtime_ns, st.st_size))
+    return tuple(sig)
+
+
+def _board_cached(key: tuple, build):
+    """Значение из кэша борды или `build()`; ошибка `build` в кэш не попадает."""
+    with _BOARD_CACHE_LOCK:
+        if key in _BOARD_CACHE:
+            return _BOARD_CACHE[key]
+    value = build()
+    with _BOARD_CACHE_LOCK:
+        _BOARD_CACHE[key] = value
+    return value
+
+
 def _run_summaries(con: sqlite3.Connection) -> dict[str, str]:
     """Сводка последнего прогона каждой карточки: `task_runs.summary` (13-S4, §4.3).
 
@@ -851,52 +890,77 @@ def _run_summaries(con: sqlite3.Connection) -> dict[str, str]:
     return {str(task_id): str(summary or "") for task_id, summary in rows}
 
 
+def _summaries_cached(db: Path, sig: tuple, con: sqlite3.Connection) -> dict[str, str]:
+    """Сводки прогонов из кэша борды: одна и та же база — одна выборка на запуск.
+
+    `_run_summaries` читает `task_runs` всей борды и не зависит от префикса карточек,
+    а зовётся из каждого `read_cards` — то есть на `--plans` это десяток одинаковых
+    запросов, каждый со своей задержкой блокировки.
+    """
+    key = ("runs", str(db), sig)
+    with _BOARD_CACHE_LOCK:
+        if key in _BOARD_CACHE:
+            value = _BOARD_CACHE[key]
+            return value if isinstance(value, dict) else {}
+    value = _run_summaries(con)
+    with _BOARD_CACHE_LOCK:
+        _BOARD_CACHE[key] = value
+    return value
+
+
 def read_cards(p: Paths, key_prefix: str) -> list[dict]:
     db = Path(p.kanban_db)
     if not db.is_file():
         return []
-    try:
-        con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
+    sig = board_signature(db)
+
+    def build() -> list[dict]:
         try:
-            # `created_at`/`started_at` нужны проверке свежести отчёта
-            # (`_report_written_after`), но набор колонок борды от версии к версии разный:
-            # берём их такой записью, какая есть, вместо падения на «no such column».
-            # С 17-S4 здесь же читаются тело карточки и её лимит: правило «повтор только
-            # с изменением условий» берёт `body` для хеша условий, а `max_runtime_seconds`
-            # остаётся справкой о карточке (лимит убитой берётся из строки метрики).
-            have = {row[1] for row in con.execute("PRAGMA table_info(tasks)")}
-            extra = "".join(
-                f", COALESCE({name}, 0) AS {name}"
-                for name in ("created_at", "started_at", "max_runtime_seconds") if name in have)
-            if "body" in have:
-                extra += ", COALESCE(body, '') AS body"
-            cur = con.execute(
-                f"""SELECT id, title, status, assignee, idempotency_key, completed_at,
-                          COALESCE(result,'') AS result,
-                          COALESCE(last_failure_error,'') AS last_failure_error{extra}
-                   FROM tasks
-                   WHERE idempotency_key LIKE ? AND status <> 'archived'
-                   ORDER BY created_at ASC""",
-                (key_prefix + "%",),
-            )
-            columns = [item[0] for item in cur.description]
-            rows = [dict(zip(columns, row)) for row in cur.fetchall()]
-            summaries = _run_summaries(con)
-        finally:
-            con.close()
-    except (sqlite3.Error, OSError) as exc:
-        # Существующая база есть, а прочитать нельзя — это сбой, а не «карточек нет»:
-        # иначе тик молча теряет ход конвейера.
-        raise GateError(f"борда недоступна: {db}: {exc}", plan_id=p.plan_id) from exc
-    return [{"id": r["id"], "title": r["title"], "status": r["status"],
-             "assignee": r["assignee"], "key": r["idempotency_key"],
-             "completed_at": int(r["completed_at"] or 0),
-             "result": r["result"], "summary": summaries.get(str(r["id"]), ""),
-             "error": r["last_failure_error"],
-             "created_at": int(r.get("created_at") or 0),
-             "started_at": int(r.get("started_at") or 0),
-             "body": str(r.get("body") or ""),
-             "max_runtime_seconds": int(r.get("max_runtime_seconds") or 0)} for r in rows]
+            con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
+            try:
+                # `created_at`/`started_at` нужны проверке свежести отчёта
+                # (`_report_written_after`), но набор колонок борды от версии к версии разный:
+                # берём их такой записью, какая есть, вместо падения на «no such column».
+                # С 17-S4 здесь же читаются тело карточки и её лимит: правило «повтор только
+                # с изменением условий» берёт `body` для хеша условий, а `max_runtime_seconds`
+                # остаётся справкой о карточке (лимит убитой берётся из строки метрики).
+                have = {row[1] for row in con.execute("PRAGMA table_info(tasks)")}
+                extra = "".join(
+                    f", COALESCE({name}, 0) AS {name}"
+                    for name in ("created_at", "started_at", "max_runtime_seconds") if name in have)
+                if "body" in have:
+                    extra += ", COALESCE(body, '') AS body"
+                cur = con.execute(
+                    f"""SELECT id, title, status, assignee, idempotency_key, completed_at,
+                              COALESCE(result,'') AS result,
+                              COALESCE(last_failure_error,'') AS last_failure_error{extra}
+                       FROM tasks
+                       WHERE idempotency_key LIKE ? AND status <> 'archived'
+                       ORDER BY created_at ASC""",
+                    (key_prefix + "%",),
+                )
+                columns = [item[0] for item in cur.description]
+                rows = [dict(zip(columns, row)) for row in cur.fetchall()]
+                summaries = _summaries_cached(db, sig, con)
+            finally:
+                con.close()
+        except (sqlite3.Error, OSError) as exc:
+            # Существующая база есть, а прочитать нельзя — это сбой, а не «карточек нет»:
+            # иначе тик молча теряет ход конвейера.
+            raise GateError(f"борда недоступна: {db}: {exc}", plan_id=p.plan_id) from exc
+        return [{"id": r["id"], "title": r["title"], "status": r["status"],
+                 "assignee": r["assignee"], "key": r["idempotency_key"],
+                 "completed_at": int(r["completed_at"] or 0),
+                 "result": r["result"], "summary": summaries.get(str(r["id"]), ""),
+                 "error": r["last_failure_error"],
+                 "created_at": int(r.get("created_at") or 0),
+                 "started_at": int(r.get("started_at") or 0),
+                 "body": str(r.get("body") or ""),
+                 "max_runtime_seconds": int(r.get("max_runtime_seconds") or 0)} for r in rows]
+
+    # Повторная выборка того же префикса на неизменной базе — из кэша: `--plans`
+    # читает карточки шага, прошлого шага и залипшие, и каждый запрос платит блокировку.
+    return _board_cached(("cards", str(db), key_prefix, sig), build)
 
 
 def card_status(p: Paths, card_id: str, key: str) -> str:
@@ -5021,6 +5085,23 @@ def fix_comment_body(p: Paths, step: dict, round_no: int, report_rel: str,
 # ───────────────────────────── решения ─────────────────────────────
 
 def collector(p: Paths, step: str | None = None) -> dict:
+    """Пакет шагов плана: сборщик зовётся функцией, а не процессом.
+
+    Раньше на каждый открытый план поднимался `next_step.py`: старт интерпретатора и
+    импорты — около секунды на план, и `--plans` собирал таблицу 5–12 с (панель спрашивает
+    её сторожем паузы каждые 10 с, а вкладка — при каждом обновлении). Сборщик — это
+    чтение файла плана плюс три `git`, побочных эффектов у него нет, поэтому зовём его
+    в этом процессе. Подпроцесс остался фолбэком: если сборщик не поднялся как модуль,
+    поведение прежнее, и падение по-прежнему не притворяется результатом.
+    """
+    try:
+        return next_step.build_package(p.cfg, p.plan_id, step)
+    except SystemExit:
+        # Честный отказ самого сборщика («неизвестный шаг», нет плана): текст уходит
+        # дальше как есть — `build_ctx` ловит `SystemExit` и кладёт его в `collector_error`.
+        raise
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass                                # не модульный сбой — идём путём процесса
     cmd = [_python(p), str(Path(__file__).resolve().parent / "next_step.py"),
            "--plan", p.plan_id, "--json"]
     if step:
@@ -11132,8 +11213,9 @@ def plans_rows(cfg: config_mod.Config) -> list[dict]:
     driven = set(registry.driven_ids(cfg))
     # Признак заведённой джобы стража — метка мастера установки, без вызова `hermes` (R6).
     cron_ok = (Path(cfg.repo) / ".pipeline" / "cron.json").is_file()
-    out: list[dict] = []
-    for spec in registry.specs(cfg):
+
+    def build_row(spec) -> dict:
+        """Строка плана. Сбой одного плана не уносит таблицу — его строка в `_failed_row`."""
         try:
             row = _closed_plan_row(cfg, spec, driven)
             if row is None:
@@ -11155,10 +11237,19 @@ def plans_rows(cfg: config_mod.Config) -> list[dict]:
                     "action": view["action"],
                     "approval": view["approval"],
                 }
+            return row
         except (GateError, OSError, ValueError) as exc:
-            row = _failed_row(cfg, spec, driven, exc)
-        out.append(row)
-    return out
+            return _failed_row(cfg, spec, driven, exc)
+
+    specs = registry.specs(cfg)
+    if len(specs) < 2:
+        return [build_row(spec) for spec in specs]
+    # Строки планов независимы друг от друга: сборка идёт потоком на план, порядок таблицы
+    # задаёт `pool.map`. Иначе открытые планы собираются по очереди, а каждый — это
+    # `next_step.py` плюс свои вызовы git: `--plans` занимает секунды, и панель, у которой
+    # сторож паузы спрашивает таблицу, ощущается зависшей (замер 02.12.2026: 5,5–12 с).
+    with ThreadPoolExecutor(max_workers=min(4, len(specs))) as pool:
+        return list(pool.map(build_row, specs))
 
 
 def plans_table(cfg: config_mod.Config) -> str:

@@ -33,6 +33,7 @@ from __future__ import annotations
 import json
 import re
 import sys
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -305,12 +306,45 @@ def _make_spec(cfg: config_mod.Config, plan_id: str, path: Path, heading: str) -
     )
 
 
+def _plans_stamp(plans_dir: Path) -> tuple:
+    """Отпечаток каталога планов: имя, mtime и размер каждого файла `.md`.
+
+    Стоимость — `stat` на файл (десятки файлов), а взамен `discover` перестаёт читать
+    содержимое планов больше одного раза за вызов движка.
+    """
+    stamp = []
+    try:
+        for path in sorted(plans_dir.glob("*.md")):
+            try:
+                st = path.stat()
+            except OSError:
+                continue
+            stamp.append((path.name, st.st_mtime_ns, st.st_size))
+    except OSError:
+        return ()
+    return tuple(stamp)
+
+
+#: Кэш `discover`: за один вызов движка реестр собирается десятки раз (`specs`, `get`,
+#: `driven_ids`, `closed_steps`), а сборка читает каждый файл плана целиком. Ключ —
+#: настройки разбора плюс отпечаток каталога, поэтому дописанный журнал виден сразу:
+#: mtime файла плана меняется в том же тике, который его дописал.
+_DISCOVER_CACHE: dict[tuple, tuple[tuple, list["PlanSpec"]]] = {}
+_DISCOVER_LOCK = threading.Lock()
+
+
 def discover(cfg: config_mod.Config) -> list[PlanSpec]:
     """Все планы проекта с распознанным журналом (порядок — по имени файла)."""
-    found: list[PlanSpec] = []
     plans_dir = Path(cfg.plans_dir)
     if not plans_dir.is_dir():
-        return found
+        return []
+    key = (str(plans_dir), str(cfg.journal_marker), str(cfg.step_regex))
+    stamp = _plans_stamp(plans_dir)
+    with _DISCOVER_LOCK:
+        hit = _DISCOVER_CACHE.get(key)
+        if hit is not None and hit[0] == stamp:
+            return list(hit[1])
+    found: list[PlanSpec] = []
     for path in sorted(plans_dir.glob("*.md")):
         m = _PLAN_FILE_RE.match(path.name)
         if not m:
@@ -323,6 +357,8 @@ def discover(cfg: config_mod.Config) -> list[PlanSpec]:
         if not section:
             continue
         found.append(_make_spec(cfg, normalize(m.group("id")), path, section[0]))
+    with _DISCOVER_LOCK:
+        _DISCOVER_CACHE[key] = (stamp, list(found))
     return found
 
 

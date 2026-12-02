@@ -27,6 +27,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -367,12 +368,52 @@ def _run(cmd: list[str], cwd: Path) -> str:
 
 def git_state(cfg: config_mod.Config) -> dict[str, object]:
     repo = str(cfg.repo)
-    branch = _run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cfg.repo)
-    sha = _run(["git", "log", "-1", "--oneline"], cfg.repo)
-    dirty = [line for line in _run(["git", "status", "--porcelain"], cfg.repo).splitlines()
+    state = _git_state_cached(Path(cfg.repo))
+    out = dict(state)
+    out["repo"] = repo
+    return out
+
+
+#: Кэш `git_state` на запуск движка: состояние репозитория одно на все планы, а
+#: `build_package` зовётся на каждый план (в `--plans` — параллельно), то есть три
+#: `git` на план вместо трёх на процесс. Ключ — `mtime` файлов `.git/HEAD` и
+#: `.git/index`: коммит или изменение индекса видно сразу.
+_GIT_CACHE: dict[tuple, dict] = {}
+_GIT_LOCK = threading.Lock()
+
+
+def _git_stamp(repo: Path) -> tuple | None:
+    """Отпечаток состояния git; `None` — файлов `.git` не видно (worktree, чужой каталог)."""
+    stamp = []
+    for name in ("HEAD", "index"):
+        try:
+            st = (repo / ".git" / name).stat()
+        except OSError:
+            return None
+        stamp.append((st.st_mtime_ns, st.st_size))
+    return tuple(stamp)
+
+
+def _git_state_cached(repo: Path) -> dict[str, object]:
+    stamp = _git_stamp(repo)
+    if stamp is not None:
+        key = (str(repo), stamp)
+        with _GIT_LOCK:
+            hit = _GIT_CACHE.get(key)
+            if hit is not None:
+                return hit
+    dirty = [line for line in _run(["git", "status", "--porcelain"], repo).splitlines()
              if line.strip()]
-    return {"branch": branch or "?", "head": sha or "?", "dirty_count": len(dirty),
-            "dirty": dirty[:10], "repo": repo}
+    state = {
+        "branch": _run(["git", "rev-parse", "--abbrev-ref", "HEAD"], repo) or "?",
+        "head": _run(["git", "log", "-1", "--oneline"], repo) or "?",
+        "dirty": dirty[:10],
+        "dirty_count": len(dirty),
+    }
+    if stamp is not None:
+        with _GIT_LOCK:
+            _GIT_CACHE[(str(repo), stamp)] = state
+    return state
 
 
 def build_package(cfg: config_mod.Config, plan_id: str | None = None,
