@@ -8,11 +8,14 @@
 
 Стенд свой: проект с копией движка, поддельная борда в `tmp_path` со схемой живой
 базы (`task_runs.id`, `tasks.idempotency_key`). Время — фиксированное `NOW`, а не
-текущие часы: иначе тест флакует на границе суток.
+текущие часы: иначе тест флакует на границе суток. Окружение конвейера (`PIPELINE_*`)
+стенд снимает целиком: прогон объявлен в плане и идёт из процесса стража, поэтому
+живой `tick.lock` и чужой `pipeline.json` в тест попадать не должны.
 """
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import sys
 from pathlib import Path
@@ -57,6 +60,25 @@ class FakeRun:
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
 
+#: Префикс переменных, которыми страж задаёт окружение прогона шага. Прогон идёт ВНУТРИ
+#: процесса стража и наследует их, поэтому стенд обязан снять их все: иначе тот же тест
+#: читает живой `tick.lock` и чужой `pipeline.json` и в тике идёт не тем путём, что руками.
+ENV_PREFIX = "PIPELINE_"
+
+
+def isolate_env(monkeypatch, board: Path | None = None) -> None:
+    """Снять окружение конвейера целиком и оставить только борду стенда.
+
+    Перечень, а не список ключей: новый `PIPELINE_*` в движке не должен протекать в стенд
+    молча — именно так живое состояние стража попало в прогон (tick.lock, чужой конфиг).
+    """
+    for name in sorted(os.environ):
+        if name.startswith(ENV_PREFIX):
+            monkeypatch.delenv(name, raising=False)
+    if board is not None:
+        monkeypatch.setenv("PIPELINE_KANBAN_DB", str(board))
+
+
 def make_board(db: Path, cards: list[dict], events: list[dict] | None = None,
                runs: list[dict] | None = None) -> Path:
     """Записать поддельную борду: карточки, события и попытки."""
@@ -96,9 +118,7 @@ def scan_stand(stand: Path, monkeypatch, *, cards: list[dict],
     """Собрать стенд в `stand` и просканировать его настоящим `Config` и сканером."""
     stand.mkdir(parents=True, exist_ok=True)
     board = make_board(stand / "board.db", cards, events, runs)
-    monkeypatch.setenv("PIPELINE_KANBAN_DB", str(board))
-    for name in ("PIPELINE_REPO", "PIPELINE_STATE_DIR", "PIPELINE_CONFIG", "PIPELINE_BOARD"):
-        monkeypatch.delenv(name, raising=False)
+    isolate_env(monkeypatch, board)
     overrides: dict = {}
     if watchdog is not None:
         overrides["watchdog"] = watchdog
@@ -131,6 +151,38 @@ def ready_stand(stand: Path, monkeypatch, *, age_minutes: float,
     return scan_stand(stand, monkeypatch, cards=cards, **kwargs)
 
 
+def noruns_board(db: Path) -> Path:
+    """Борда без таблицы `task_runs`: карточка есть, попыток нет — источник `skipped`."""
+    db.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(db)
+    try:
+        con.executescript("""
+CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT, status TEXT, created_at INTEGER,
+                    started_at INTEGER, last_heartbeat_at INTEGER, idempotency_key TEXT);
+CREATE TABLE task_events (task_id TEXT, run_id TEXT, kind TEXT, payload TEXT,
+                          created_at INTEGER);
+""")
+        con.execute("INSERT INTO tasks (id, title, status, created_at, started_at,"
+                    " last_heartbeat_at, idempotency_key) VALUES (?,?,?,?,?,?,?)",
+                    ("t_zombie", "Сборка отчёта", "running", int(NOW - 6 * HOUR),
+                     int(NOW - 5 * HOUR), 0, "planloop:20:S1:step"))
+        con.commit()
+    finally:
+        con.close()
+    return db
+
+
+def noruns_stand(stand: Path, monkeypatch) -> dict:
+    """Стенд «борда без `task_runs`»: свой проект, своя борда."""
+    stand.mkdir(parents=True, exist_ok=True)
+    db = noruns_board(stand / "noruns.db")
+    isolate_env(monkeypatch, db)
+    project = make_project(stand / "proj")
+    cfg = config_mod.load(project)
+    return keeper_scan.scan(cfg, now=NOW, run=FakeRun(),
+                            probe=lambda host, port: False, hermes="hermes")
+
+
 def of_kind(result: dict, kind: str) -> list[dict]:
     return [item for item in result["symptoms"] if item["kind"] == kind]
 
@@ -148,6 +200,8 @@ def test_run_over_role_limit_is_a_symptom(tmp_path, monkeypatch) -> None:
     assert len(found) == 1
     symptom = found[0]
     assert symptom["severity"] == "high"
+    # `healable` переворачивается вместе с действием `reclaim` (план 20, S2): пока действия
+    # нет, вид не лечится — иначе паритет `keeper_heal.ACTIONS` и healable-видов краснеет.
     assert symptom["healable"] is False
     assert symptom["address"] == "t_zombie"
     for part in ("роль step", "попытка 1", "5.0 ч", "3.0 ч", "15 мин"):
@@ -287,38 +341,44 @@ def test_source_is_registered_and_visible(tmp_path, monkeypatch) -> None:
 
 def test_board_without_runs_table_is_skipped(tmp_path, monkeypatch) -> None:
     """T12b: борда без таблицы `task_runs` — `skipped` с причиной, а не `error`."""
-    db = tmp_path / "noruns.db"
-    con = sqlite3.connect(db)
-    try:
-        con.executescript("""
-CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT, status TEXT, created_at INTEGER,
-                    started_at INTEGER, last_heartbeat_at INTEGER, idempotency_key TEXT);
-CREATE TABLE task_events (task_id TEXT, run_id TEXT, kind TEXT, payload TEXT,
-                          created_at INTEGER);
-""")
-        con.execute("INSERT INTO tasks (id, title, status, created_at, started_at,"
-                    " last_heartbeat_at, idempotency_key) VALUES (?,?,?,?,?,?,?)",
-                    ("t_zombie", "Сборка отчёта", "running", int(NOW - 6 * HOUR),
-                     int(NOW - 5 * HOUR), 0, "planloop:20:S1:step"))
-        con.commit()
-    finally:
-        con.close()
-    monkeypatch.setenv("PIPELINE_KANBAN_DB", str(db))
-    project = make_project(tmp_path / "proj")
-    cfg = config_mod.load(project)
-    result = keeper_scan.scan(cfg, now=NOW, run=FakeRun(),
-                              probe=lambda host, port: False, hermes="hermes")
+    result = noruns_stand(tmp_path, monkeypatch)
     source = source_line(result, "attempts")
     assert source["status"] == "skipped"
     assert "task_runs" in source["detail"]
     assert of_kind(result, "run_no_heartbeat") == []
 
 
+def test_stand_ignores_caller_pipeline_env(tmp_path, monkeypatch) -> None:
+    """T15: прогон под стражем не читает живое окружение конвейера.
+
+    Страж исполняет прогон шага из своего процесса, где заданы `PIPELINE_REPO`,
+    `PIPELINE_STATE_DIR`, `PIPELINE_CONFIG`, `PIPELINE_BOARD` и `PIPELINE_PLANS`.
+    Стенды, которые строятся не через `scan_stand`, до правки эти переменные не снимали:
+    сканер брал живой `tick.lock` и чужой `pipeline.json`, то есть один и тот же прогон
+    в тике и в оболочке разработчика шёл по разным файлам. Цена такой разницы — прогон,
+    который в тике краснеет или виснет, а руками зелёный.
+    """
+    live = tmp_path / "live"
+    live.mkdir()
+    (live / "tick.lock").write_text(json.dumps({"pid": 999999, "at": 0}), encoding="utf-8")
+    (live / "pipeline.json").write_text('{"board": "live-board"}', encoding="utf-8")
+    for name, value in (("PIPELINE_REPO", live), ("PIPELINE_STATE_DIR", live),
+                        ("PIPELINE_CONFIG", live / "pipeline.json"),
+                        ("PIPELINE_BOARD", "live-board"), ("PIPELINE_PLANS", "9")):
+        monkeypatch.setenv(name, str(value))
+
+    result = noruns_stand(tmp_path / "stand", monkeypatch)
+    tick = source_line(result, "tick_lock")
+    assert tick["status"] == "skipped", tick
+    assert of_kind(result, "tick_lock_dead") == []
+    assert "task_runs" in source_line(result, "attempts")["detail"]
+
+
 def test_missing_and_broken_board_are_not_crashes(tmp_path, monkeypatch) -> None:
     """T12: нет борды — `skipped`; битая база — `error`; симптомов нет в обоих случаях."""
     project = make_project(tmp_path / "proj")
     missing = tmp_path / "proj" / "no-board.db"
-    monkeypatch.setenv("PIPELINE_KANBAN_DB", str(missing))
+    isolate_env(monkeypatch, missing)
     cfg = config_mod.load(project)
     result = keeper_scan.scan(cfg, now=NOW, run=FakeRun(),
                               probe=lambda host, port: False, hermes="hermes")
