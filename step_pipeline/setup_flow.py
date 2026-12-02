@@ -85,6 +85,7 @@ SKILL_CATEGORIES = {
     "pipeline-scout": "software-development",
     "pipeline-plan-reviewer": "software-development",
     "pipeline-keeper": "software-development",
+    "pipeline-auditor": "software-development",
     "agent-prompt-authoring": "autonomous-ai-agents",
 }
 TOKEN_ENV = "STEP_PIPELINE_TELEGRAM_BOT_TOKEN"
@@ -1163,6 +1164,7 @@ def ensure_cron_all(driver: str, project: Path, log: Log, *, skip: bool,
                          skipped=commands_skipped)
     ensure_update_cron(driver, project, log, skip=False)
     ensure_keeper_cron(driver, project, log, skip=False)
+    ensure_audit_cron(driver, project, log, skip=False)
 
 
 #: Строка джобы в `hermes cron list`: `  093d620b921c [active]`.
@@ -1599,6 +1601,114 @@ def ensure_keeper_cron(driver: str, project: Path, log: Log, *, skip: bool) -> N
 def keeper_cron_command(driver: str, project: Path) -> str:
     return (f'hermes -p {driver} cron create "{KEEPER_CRON}" --name "{KEEPER_JOB}" '
             f'--no-agent --script pipeline_keeper.py --deliver local --workdir "{project}"')
+
+AUDIT_CRON = "17 7 * * *"
+AUDIT_JOB = "План: аудит конвейера (внешний разбор)"
+AUDIT_SCRIPT = '''# -*- coding: utf-8 -*-
+"""Ежедневный заказ карточки внешнего разбора: раз в сутки, без модели в cron.
+
+Скрипт только заказывает карточку `[аудит]` профилю `profiles.auditor` и кладёт бриф
+в `.pipeline/state/`. Модель проснётся, когда канбан-диспетчер возьмёт карточку, —
+поэтому панель и cron не тратят токены и не зависят от открытого окна.
+Ключ идемпотентности `audit:<проект>:<дата>` не даёт завести вторую карточку за день.
+"""
+import os
+import sys
+from pathlib import Path
+
+
+def _setup_stdio():
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if reconf is None:
+            continue
+        try:
+            reconf(encoding="utf-8", errors="replace")
+        except (ValueError, OSError):
+            pass
+
+
+def hermes_home():
+    env = os.environ.get("HERMES_HOME")
+    if env:
+        return Path(env)
+    local = os.environ.get("LOCALAPPDATA")
+    if local and (Path(local) / "hermes").is_dir():
+        return Path(local) / "hermes"
+    return Path.home() / ".hermes"
+
+
+def find_plugin():
+    here = Path(__file__).resolve()
+    candidates = [here.parents[1] / "plugins" / "step_pipeline",
+                  hermes_home() / "plugins" / "step_pipeline"]
+    for cand in candidates:
+        if (cand / "audit.py").is_file():
+            return cand
+    return None
+
+
+def main():
+    _setup_stdio()
+    plugin = find_plugin()
+    if plugin is None:
+        print("pipeline_audit: пакет плагина не найден", file=sys.stderr)
+        return 1
+    sys.path.insert(0, str(plugin.parent))
+    from step_pipeline import audit
+    result = audit.ensure_card(Path.cwd(), quiet=True)
+    if not result.get("ok"):
+        print("аудит не заказан: " + str(result.get("error") or ""), file=sys.stderr)
+        return 1
+    print("аудит " + str(result.get("date")) + ": карточка "
+          + (str(result.get("card")) or "—") + " профилю " + str(result.get("profile")))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
+
+
+def install_audit_script(driver: str) -> Path:
+    """Положить скрипт аудита в `profiles/<профиль>/scripts/` (cron берёт только оттуда)."""
+    scripts = proj.profile_dir(driver) / "scripts"
+    scripts.mkdir(parents=True, exist_ok=True)
+    target = scripts / "pipeline_audit.py"
+    target.write_text(AUDIT_SCRIPT, encoding="utf-8")
+    return target
+
+
+def ensure_audit_cron(driver: str, project: Path, log: Log, *, skip: bool) -> None:
+    """Cron-джоба внешнего разбора: no-agent, раз в сутки, доставка local.
+
+    Карточку исполняет канбан-диспетчер профиля аудитора; сама джоба модели не
+    поднимает. Профиля аудитора нет — карточка уйдёт ревьюеру проекта (запасной путь
+    `audit.auditor_profile`), и это видно в брифе.
+    """
+    if skip:
+        log.warn("аудит не заведён (--no-cron)")
+        return
+    install_audit_script(driver)
+    listing = proj.run_hermes("-p", driver, "cron", "list")
+    if AUDIT_JOB in (listing.stdout or ""):
+        log.ok("cron-джоба аудита уже есть (скрипт обновлён)")
+        return
+    res = proj.run_hermes("-p", driver, "cron", "create", AUDIT_CRON,
+                          "--name", AUDIT_JOB, "--no-agent",
+                          "--script", "pipeline_audit.py",
+                          "--deliver", "local",
+                          "--workdir", str(project))
+    if res.returncode == 0:
+        log.ok(f"cron-джоба аудита создана ({AUDIT_CRON}, раз в сутки)")
+    else:
+        log.warn(f"cron аудита: {(res.stderr or res.stdout or '').strip()[:300]}")
+        log.warn("завести вручную: " + audit_cron_command(driver, project))
+
+
+def audit_cron_command(driver: str, project: Path) -> str:
+    return (f'hermes -p {driver} cron create "{AUDIT_CRON}" --name "{AUDIT_JOB}" '
+            f'--no-agent --script pipeline_audit.py --deliver local --workdir "{project}"')
 
 
 COMMANDS_JOB = "План: бот команды (конвейер)"

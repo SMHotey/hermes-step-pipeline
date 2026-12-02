@@ -96,13 +96,17 @@ ACTIONS = {
     "engine_drift": "engine_upgrade",
     "version_skew": "engine_upgrade",
     "skills_drift": "engine_upgrade",
+    # План 20, S2: незавершённая попытка дольше лимита роли и без heartbeat. Снятие
+    # claim возвращает карточку в очередь; работа шага при этом не переписывается —
+    # следующая попытка начинает с того же контракта и доказательств.
+    "run_no_heartbeat": "reclaim_card",
 }
 
 #: Порядок `results`: severity по убыванию, внутри — вид, затем адрес.
 SEVERITY_ORDER = {"high": 0, "normal": 1, "low": 2}
 
 #: Действия с внешней командой; `lock_clear` работает с файлом замка.
-COMMAND_ACTIONS = ("panel_restart", "engine_upgrade")
+COMMAND_ACTIONS = ("panel_restart", "engine_upgrade", "reclaim_card")
 
 #: Умолчание порта панели — как у `step_pipeline/cli.py::cmd_ui`.
 DEFAULT_UI_PORT = 8770
@@ -356,10 +360,18 @@ def panel_target(cfg: config_mod.Config) -> tuple[str, int]:
     return host, port
 
 
-def plan_action(action: str, state: HealState) -> Plan:
-    """Команда действия: одна и та же в dry-run (показать) и в apply (запустить)."""
+def plan_action(action: str, state: HealState, address: str = "") -> Plan:
+    """Команда действия: одна и та же в dry-run (показать) и в apply (запустить).
+
+    `address` нужен `reclaim_card`: это id карточки, чью зависшую попытку снимают.
+    """
     if action == "lock_clear":
         return Plan()
+    if action == "reclaim_card":
+        argv = [state.hermes, "kanban", "--board", str(state.cfg.board or ""),
+                "reclaim", address, "--reason",
+                f"смотритель: попытка без heartbeat дольше лимита роли ({state.mode})"]
+        return Plan(command=" ".join(argv), argv=argv)
     if action == "panel_restart":
         host, port = panel_target(state.cfg)
         argv = [state.hermes, "pipeline", "ui", "--project", str(Path(state.cfg.repo)),
@@ -414,6 +426,21 @@ def restart_panel(state: HealState, plan: Plan) -> tuple[str, str]:
     if not state.probe(plan.host, plan.port):
         return "failed", f"код 0, но панель не отвечает на {plan.host}:{plan.port}"
     return "ok", f"панель отвечает на {plan.host}:{plan.port}"
+
+
+def reclaim_card(state: HealState, plan: Plan) -> tuple[str, str]:
+    """Снять зависшую попытку карточки: `hermes kanban reclaim <id>`.
+
+    Смотритель лечит только вид `run_no_heartbeat` — попытку, которая идёт дольше
+    лимита роли и молчит дольше надбавки. Снятие claim возвращает карточку в очередь
+    диспетчера; работа не переписывается, следующая попытка идёт тем же контрактом.
+    """
+    res = _call(state, plan.argv)
+    if res is None:
+        return "failed", "не смог запустить hermes kanban reclaim"
+    if res.returncode != 0:
+        return "failed", f"kanban reclaim вышел с {res.returncode}: {_tail(res)}"
+    return "ok", "попытка освобождена, карточка вернётся в очередь"
 
 
 def upgrade_engine(state: HealState, plan: Plan) -> tuple[str, str, bool]:
@@ -682,7 +709,7 @@ def heal_one(symptom: dict, state: HealState) -> dict:
         return _refuse(record, blocked[0], blocked[1])
     action = ACTIONS[record["kind"]]
     record["action"] = action
-    plan = plan_action(action, state)
+    plan = plan_action(action, state, str(record.get("address") or ""))
     record["command"] = plan.command
     if state.dry_run:
         record.update(status="planned",
@@ -695,6 +722,8 @@ def heal_one(symptom: dict, state: HealState) -> dict:
         status, detail = clear_lock(state)
     elif action == "panel_restart":
         status, detail = restart_panel(state, plan)
+    elif action == "reclaim_card":
+        status, detail = reclaim_card(state, plan)
     else:
         status, detail, ran = upgrade_engine(state, plan)
     record.update(status=status, detail=detail)

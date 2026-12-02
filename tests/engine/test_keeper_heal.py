@@ -254,7 +254,29 @@ def test_actions_cover_every_healable_kind() -> None:
     healable = {kind for kind, (_severity, flag) in keeper_scan.KIND_RULES.items() if flag}
     assert set(keeper_heal.ACTIONS) == healable
     assert set(keeper_heal.ACTIONS.values()) == {"lock_clear", "panel_restart",
-                                                 "engine_upgrade"}
+                                                 "engine_upgrade", "reclaim_card"}
+
+
+def test_run_without_heartbeat_is_reclaimed(project: Path) -> None:
+    """`run_no_heartbeat` в apply: одна команда `kanban reclaim` и строка журнала.
+
+    Смотритель не переписывает работу шага: он снимает claim зависшей попытки, и
+    борда сама вернёт карточку в очередь (план 20, S2).
+    """
+    cfg = config_mod.load(project)
+    confirm(project)
+    run = FakeRun()
+    result = run_heal(project, [symptom(cfg, "run_no_heartbeat", "t_zombie",
+                                        "попытка идёт 5 ч при лимите 3 ч")], run=run)
+    entry = item(result, "run_no_heartbeat")
+    assert entry["status"] == "ok" and entry["action"] == "reclaim_card"
+    commands = run.commands("reclaim")
+    assert len(commands) == 1
+    assert commands[0][:7] == ["hermes", "kanban", "--board", str(cfg.board),
+                               "reclaim", "t_zombie", "--reason"]
+    lines = journal_lines(project)
+    assert len(lines) == 1
+    assert lines[0]["action"] == "reclaim_card" and lines[0]["result"] == "ok"
 
 
 def test_panel_down_restarts_panel(project: Path) -> None:

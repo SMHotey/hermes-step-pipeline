@@ -76,6 +76,13 @@ def parse(argv: list[str]) -> dict:
                 i += 2
             else:
                 i += 1
+        elif token == "unblock":
+            out["command"] = "unblock"
+            if i + 1 < len(argv) and not argv[i + 1].startswith("-"):
+                out["task_id"] = argv[i + 1]
+                i += 2
+            else:
+                i += 1
         elif token in ("--body-file", "--assignee", "--tenant", "--workspace",
                        "--idempotency-key", "--max-runtime", "--author", "--max-len"):
             out[token.lstrip("-").replace("-", "_")] = argv[i + 1]
@@ -129,10 +136,32 @@ def comment(fields: dict, db: str) -> int:
     return 0
 
 
+def unblock(fields: dict, db: str) -> int:
+    """Вернуть карточку в очередь: `status='ready'`, ошибка прогона стёрта (план 19, S4)."""
+    task_id = str(fields.get("task_id") or "").strip()
+    if not task_id:
+        print("stub hermes: нужен id карточки", file=sys.stderr)
+        return 2
+    con = sqlite3.connect(db, timeout=15)
+    try:
+        con.execute("PRAGMA busy_timeout = 15000")
+        con.executescript(SCHEMA)
+        cur = con.execute("UPDATE tasks SET status='ready', last_failure_error='', completed_at=NULL"
+                          " WHERE id = ?", (task_id,))
+        con.commit()
+        if not cur.rowcount:
+            print(f"stub hermes: карточки {task_id} нет", file=sys.stderr)
+            return 1
+    finally:
+        con.close()
+    print(f"карточка {task_id} возвращена в очередь")
+    return 0
+
+
 def main() -> int:
     fields = parse(sys.argv[1:])
     command = fields.get("command")
-    if command not in ("create", "comment"):
+    if command not in ("create", "comment", "unblock"):
         print("stub hermes: неизвестная подкоманда", file=sys.stderr)
         return 2
     db = os.environ.get("PIPELINE_KANBAN_DB")
@@ -141,6 +170,8 @@ def main() -> int:
         return 2
     if command == "comment":
         return comment(fields, db)
+    if command == "unblock":
+        return unblock(fields, db)
     task_id = ""
     con = sqlite3.connect(db, timeout=15)
     try:

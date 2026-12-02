@@ -209,7 +209,7 @@ def test_project_step_installs_engine_roles_and_config(stub, tmp_path: Path):  #
     assert cfg["board"] == "shop"
     assert cfg["profiles"] == {"driver": "shop", "prompter": "shop-prompter",
                                "reviewer": "shop-reviewer", "scout": "shop-scout",
-                               "keeper": ""}
+                               "keeper": "", "auditor": ""}
     assert cfg["notify"]["enabled"] is False
 
 

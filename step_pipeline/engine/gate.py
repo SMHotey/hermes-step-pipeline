@@ -562,9 +562,49 @@ def load_stop(p: Paths) -> dict | None:
     return _read_stop_file(Path(p.stop_file), p.plan_id)
 
 
-def write_stop(p: Paths, reason: str, source: str, kind: str | None = None) -> dict:
-    """`kind=owner` — снимает только владелец; `kind=incident` — страж снимает сам."""
-    payload = {"reason": reason, "source": source,
+# ───────────────────────────── стоп-флаг ─────────────────────────────
+
+# Закрытый словарь кодов остановки. Код — машинная причина для панели, смотрителя и
+# внешнего разбора: текст причины пишет человеку, код читает программа. Без кода
+# «пустая причина» (живой случай: карточка blocked без текста) не отличима от
+# «причина не названа». Второго списка в плагине нет: UI и смотритель читают этот.
+STOP_CODES = {
+    "owner": "остановка владельцем",
+    "assignee_unknown": "исполнитель шага не профиль и не предметка",
+    "card_reused": "заказ вернул уже закрытую карточку",
+    "card_failed": "карточка шага завершилась не done",
+    "card_deadline": "карточка висит дольше предела",
+    "review_failed": "карточка ревью завершилась не done",
+    "fix_failed": "карточка правок завершилась не done",
+    "prompt_missing": "нет постановки шага",
+    "prompt_order_failed": "заказ постановки не удался",
+    "findings_limit": "открытых находок больше предела",
+    "findings_registry": "реестр находок не читается или не пишется",
+    "runs_red": "прогоны шага не зелёные",
+    "runs_proof": "доказательство прогона не записано",
+    "commit_missing": "отчёт ссылается на несуществующий коммит",
+    "plan_steps_mismatch": "раздел шагов и журнал расходятся",
+    "plan_review_failed": "ревью или правка плана упали",
+    "infra_retry_failed": "инфраструктурный повтор не удался",
+    "retry_failed": "повтор шага после убитой попытки не заказан",
+    "budget": "бюджет попытки исчерпан",
+    "tick_stuck": "тик повторяет действие без сдвига плана",
+    "tick_error": "сбой тика",
+    "gate_stop": "остановка стражем",
+}
+
+
+def write_stop(p: Paths, reason: str, source: str, kind: str | None = None,
+               code: str = "") -> dict:
+    """`kind=owner` — снимает только владелец; `kind=incident` — страж снимает сам.
+
+    `code` — ключ из `STOP_CODES`; пустая причина до файла не доходит: у остановки
+    без текста остаётся явное «причина не названа», иначе панель и смотритель видят
+    пустоту и не могут отличить её от сбоя записи.
+    """
+    payload = {"reason": str(reason or "").strip() or "причина не названа",
+               "code": str(code or ("owner" if source == "owner" else "gate_stop")),
+               "source": source,
                "kind": kind or ("owner" if source == "owner" else "incident"),
                "at": time.strftime("%d.%m.%Y %H:%M:%S")}
     try:
@@ -5021,6 +5061,9 @@ def step_attempts(p: Paths, step_id: str, cards: list[dict] | None = None) -> li
 def build_ctx(p: Paths) -> dict:
     state = load_state(p)
     ctx: dict = {"state": state, "stop": load_stop(p), "hold": list(state.get("hold_steps") or []),
+                 # Счётчик молчаливых повторов карточек после инфраструктурного сбоя
+                 # (план 19, S4): ключ `вид:карточка`, значение — сколько раз уже повторили.
+                 "infra_retries": dict(state.get("infra_retries") or {}),
                  # Ручные круги правок плана из маркера владельца (S1 плана 6): считаются
                  # рядом со стоп-флагом, потому что живут в том же каталоге состояния.
                  "extra_fix_rounds": load_extra_fix_rounds(p),
@@ -5128,6 +5171,23 @@ def build_ctx(p: Paths) -> dict:
     ctx["no_steps"] = bool(pkg.get("steps_total") is not None and ctx["steps_total"] == 0)
     ctx["note"] = pkg.get("note") or ""
     ctx["closed"] = [s.upper() for s in (pkg.get("closed") or [])]
+    # Сверка «раздел шагов ↔ журнал» (0.48.0). Заголовок, потерявший формат (`###S2.`
+    # без пробела после решёток), не видит ни один разбор разделов: шаг исчезает, все
+    # оставшиеся закрыты — и тик писал «план закрыт, кладу ретро», хотя в журнале шаг
+    # открыт. Проверка стоит до решения: молчаливое закрытие опаснее стопа.
+    try:
+        journal_all = {sid.upper() for sid in registry.journal_steps(p.spec, p.cfg)}
+    except (OSError, ValueError):
+        journal_all = set()
+    section_all = {str(s.get("id") or "").upper() for s in (pkg.get("steps") or [])}
+    closed_now = set(ctx["closed"])
+    ctx["plan_mismatch"] = {
+        # Открытая строка журнала, которой нет в разделе: шаг потерян заголовком.
+        "missing_section": sorted(journal_all - closed_now - section_all),
+        # Шаг раздела без строки журнала: работой не теряется (строка появится при
+        # закрытии), поэтому стоп за него не ставится — его называет линтер формы.
+        "missing_journal": sorted(section_all - journal_all),
+    } if (journal_all or section_all) else {"missing_section": [], "missing_journal": []}
     ctx["prev_closed"] = ctx["closed"][-1] if ctx["closed"] else None
     ctx["prev_verdict"] = verdict_of(p, ctx["prev_closed"]) if ctx["prev_closed"] else None
     ctx["verdict"] = verdict_of(p, step["id"]) if step else None
@@ -5399,7 +5459,7 @@ def _card_deadline_stop(ctx: dict) -> dict | None:
         "(0 — проверка выключена).",
         "Стоп владельческий: снимается `python .pipeline/gate.py --resume`.",
     ])
-    return {"action": "stop", "kind": "owner", "card_deadline": card_id,
+    return {"action": "stop", "kind": "owner", "code": "card_deadline", "card_deadline": card_id,
             "reason": reason, "details": details}
 
 
@@ -5569,6 +5629,66 @@ def runtime_guard_decision(ctx: dict) -> dict | None:
             "limit_s": new_limit, "numbers": numbers,
             "reason": (f"попытка {attempt} после убийства по лимиту: {limit_s} с → "
                        f"{new_limit} с (×{factor}), карточка {newest.get('id')}")}
+
+
+# ─────────────────── инфраструктурный сбой карточки (план 19, S4) ───────────────────
+#: Тексты, которыми борда и шлюз сообщают о сбое доставки, а не о провале работы:
+#: шлюз перезапускался, воркер потерял владельца. Список закрыт (допущение 3 плана 19);
+#: всё, что не подошло, остаётся содержательным провалом и стопит конвейер как раньше.
+INFRA_FAILURE_TEXTS = ("kanban owner refused", "managed worker lost",
+                       "gateway starting", "owner silent")
+#: Сколько раз одна карточка перезаказывается молча. Второй инфраструктурный сбой
+#: по той же карточке — стоп владельцу: значит платформа лежит, а не моргнула.
+INFRA_RETRY_LIMIT = 1
+#: Статусы, которые `hermes kanban unblock` возвращает в очередь. Карточка в `crashed`
+#: или `timed_out` в этот список не входит: её поднимает диспетчер борды, а не страж.
+INFRA_REVIVABLE_STATUSES = ("blocked", "scheduled")
+
+
+def infra_failure(detail: str) -> bool:
+    """Класс сбоя по тексту карточки: `True` — сбой доставки, а не работы (S4, допущение 3)."""
+    text = " ".join(str(detail or "").lower().split())
+    return any(marker in text for marker in INFRA_FAILURE_TEXTS)
+
+
+def infra_retry_decision(ctx: dict, kind: str, card: dict | None, detail: str) -> dict | None:
+    """Один молчаливый повтор карточки при инфраструктурном сбое (план 19, S4).
+
+    `None` — сбой содержательный либо повтор по этой карточке уже был: решение идёт
+    прежним путём, то есть стопом. Иначе — действие `retry_card`: ту же карточку
+    возвращают в очередь (`hermes kanban unblock`), ключ попытки не меняется, круг
+    правок и бюджет шага не расходуются. Чистая функция: `decide` обязана оставаться
+    решением от `ctx`, а счётчик повторов живёт в состоянии и приходит в `ctx`.
+    """
+    if not infra_failure(detail):
+        return None
+    cid = str((card or {}).get("id") or "")
+    if not cid:
+        return None
+    if str((card or {}).get("status") or "").lower() not in INFRA_REVIVABLE_STATUSES:
+        return None
+    used = int((ctx.get("infra_retries") or {}).get(f"{kind}:{cid}") or 0)
+    if used >= INFRA_RETRY_LIMIT:
+        return None
+    return {"action": "retry_card", "kind": kind, "card": cid,
+            "reason": (f"инфраструктурный сбой карточки {cid} ({kind}): шлюз был недоступен — "
+                       f"перезаказываю ту же попытку молча, круг правок не тратится")}
+
+
+def card_failure_detail(card: dict) -> str:
+    """Причина падения карточки без пустоты.
+
+    Живой случай 02.12.2026: карточка шага 9-S6 встала в `blocked` с пустыми `error` и
+    `result`, и стоп-флаг написал «в статусе blocked: » — владелец видел пустоту, а
+    смотритель не мог отличить «молчание борды» от «причина не записана». Пустой текст
+    заменяется адресом разбора: у карточки всегда есть id, значит подсказка всегда есть.
+    """
+    text = " ".join(str((card or {}).get("error") or (card or {}).get("result") or "").split())
+    if text:
+        return text[:300]
+    cid = str((card or {}).get("id") or "")
+    return (f"борда причину не сообщила (карточка {cid or '?'}); "
+            f"разбор: hermes kanban show {cid or '<id>'}")
 
 
 def decide(ctx: dict) -> dict:
@@ -6000,6 +6120,15 @@ def close_policy_decision(ctx: dict, sid: str, step: dict, verdict: dict | None,
 
 def _decide_base(ctx: dict) -> dict:
     """Решение без учёта стоп-флага."""
+    # Расхождение раздела шагов и журнала (0.48.0) — раньше всего: пока шаг потерян
+    # заголовком, решение видит «план закрыт» и пишет ретроспективу вместо работы.
+    lost = list((ctx.get("plan_mismatch") or {}).get("missing_section") or [])
+    if lost:
+        return {"action": "stop", "kind": "incident", "code": "plan_steps_mismatch",
+                "reason": (f"план {ctx.get('plan_id')}: в журнале открыт шаг "
+                           f"{', '.join(lost)}, а в разделе шагов его нет (заголовок вида "
+                           f"«### <ШАГ>. название» не распознан). Файл {ctx.get('plan_file')}: "
+                           f"поправь заголовок — иначе шаг теряется или план закрывается молча")}
     step = ctx.get("next")
     if not step:
         if ctx.get("collector_error"):
@@ -6131,8 +6260,11 @@ def _decide_base(ctx: dict) -> dict:
         return {"action": "idle", "reason": f"шаг {sid} в работе: карточка {last_step['id']} "
                                            f"({last_step['status']})"}
     if last_step["status"] != "done":
-        detail = (last_step.get("error") or last_step.get("result") or "")[:300]
-        return {"action": "stop", "step": sid,
+        detail = card_failure_detail(last_step)
+        retry = infra_retry_decision(ctx, "step", last_step, detail)
+        if retry:
+            return dict(retry, step=sid)
+        return {"action": "stop", "step": sid, "code": "card_failed",
                 "reason": f"карточка шага {last_step['id']} в статусе {last_step['status']}: {detail}"}
 
     fixes = card_of(cards, "fix")
@@ -6146,7 +6278,7 @@ def _decide_base(ctx: dict) -> dict:
                     "reason": f"правки шага {sid} в работе: карточка {this_fix[-1]['id']} "
                               f"({this_fix[-1]['status']})"}
         if this_fix and this_fix[-1]["status"] != "done":
-            detail = (this_fix[-1].get("error") or this_fix[-1].get("result") or "")[:300]
+            detail = card_failure_detail(this_fix[-1])
             return {"action": "stop", "step": sid,
                     "reason": f"карточка правок {this_fix[-1]['id']} в статусе "
                               f"{this_fix[-1]['status']}: {detail}"}
@@ -6168,7 +6300,7 @@ def _decide_base(ctx: dict) -> dict:
                                   f"карточка {last_return['id']} "
                                   f"({last_return['status']})"}
             if last_return["status"] != "done":
-                detail = (last_return.get("error") or last_return.get("result") or "")[:300]
+                detail = card_failure_detail(last_return)
                 return {"action": "stop", "step": sid,
                         "reason": f"карточка возврата правок {last_return['id']} в статусе "
                                   f"{last_return['status']}: {detail}"}
@@ -6192,8 +6324,11 @@ def _decide_base(ctx: dict) -> dict:
     if last_review["status"] not in TERMINAL:
         return {"action": "idle", "reason": f"ревью {sid} идёт: карточка {last_review['id']}"}
     if last_review["status"] != "done":
-        detail = (last_review.get("error") or last_review.get("result") or "")[:300]
-        return {"action": "stop", "step": sid,
+        detail = card_failure_detail(last_review)
+        retry = infra_retry_decision(ctx, "review", last_review, detail)
+        if retry:
+            return dict(retry, step=sid)
+        return {"action": "stop", "step": sid, "code": "review_failed",
                 "reason": f"ревью {sid} упало ({last_review['status']}): {detail}"}
 
     verdict = ctx.get("verdict")
@@ -6928,9 +7063,11 @@ def _plan_review_decision(ctx: dict) -> dict | None:
                         "reason": (f"ждёт повторного ревью плана {plan_id}: карточка "
                                    f"{card.get('id')} ({status})")}
             if status != "done":
-                detail = " ".join(str(card.get("error") or card.get("result")
-                                      or "").split())[:300]
-                return {"action": "stop",
+                detail = card_failure_detail(card)
+                retry = infra_retry_decision(ctx, "planreview", card, detail)
+                if retry:
+                    return dict(retry, plan_review=True)
+                return {"action": "stop", "plan_review": True, "code": "plan_review_failed",
                         "reason": (f"ревью плана {plan_id} упало: карточка {card.get('id')} "
                                    f"в статусе {status}: {detail}")}
         round_no = len(cards) + 1
@@ -6960,8 +7097,11 @@ def _plan_review_decision(ctx: dict) -> dict | None:
                 "reason": (f"ждёт ревью плана {plan_id}: карточка {card.get('id')} "
                            f"({status})")}
     if status != "done":
-        detail = " ".join(str(card.get("error") or card.get("result") or "").split())[:300]
-        return {"action": "stop",
+        detail = card_failure_detail(card)
+        retry = infra_retry_decision(ctx, "planreview", card, detail)
+        if retry:
+            return dict(retry, plan_review=True)
+        return {"action": "stop", "plan_review": True, "code": "plan_review_failed",
                 "reason": (f"ревью плана {plan_id} упало: карточка {card.get('id')} "
                            f"в статусе {status}: {detail}")}
     if verdict is None:
@@ -7015,9 +7155,8 @@ def _plan_review_decision(ctx: dict) -> dict | None:
                     "reason": (f"ждёт правку плана {plan_id}: карточка {last_fix.get('id')} "
                                f"({fix_status})")}
         if fix_status != "done":
-            detail = " ".join(str(last_fix.get("error") or last_fix.get("result")
-                                  or "").split())[:300]
-            return {"action": "stop",
+            detail = card_failure_detail(last_fix)
+            return {"action": "stop", "plan_review": True, "code": "plan_review_failed",
                     "reason": (f"правка плана {plan_id} упала: карточка {last_fix.get('id')} "
                                f"в статусе {fix_status}: {detail}")}
     # Отказ этого круга ещё не получил своей карточки правок. Признак — счётчики эпохи, а
@@ -7257,7 +7396,7 @@ def _prompt_review_decision(ctx: dict, step: dict) -> dict | None:
                     "reason": (f"постановка {sid} {verb}: карточка "
                                f"{last_card['id']} ({last_card['status']})")}
         if last_card["status"] != "done":
-            detail = (last_card.get("error") or last_card.get("result") or "")[:300]
+            detail = card_failure_detail(last_card)
             return {"action": "stop", "step": sid,
                     "reason": f"{noun} постановки {sid} упало ({last_card['status']}): {detail}"}
 
@@ -7323,8 +7462,8 @@ def _prompt_review_decision(ctx: dict, step: dict) -> dict | None:
         return {"action": "idle", "step": sid,
                 "reason": f"ревью постановки {sid} идёт: карточка {card['id']} ({card['status']})"}
     if card["status"] != "done":
-        detail = (card.get("error") or card.get("result") or "")[:300]
-        return {"action": "stop", "step": sid,
+        detail = card_failure_detail(card)
+        return {"action": "stop", "step": sid, "code": "review_failed",
                 "reason": f"ревью постановки {sid} упало ({card['status']}): {detail}"}
     verdict = ctx.get("prompt_verdict")
     if verdict is None:
@@ -8024,7 +8163,8 @@ def _budget_decision(ctx: dict) -> dict | None:
     step_id = str((ctx.get("next") or {}).get("id") or (ctx.get("step") or {}).get("id") or "")
     key = budget_limit_key(budget)
     return {
-        "action": "stop", "step": step_id, "kind": "incident", "budget": over,
+        "action": "stop", "step": step_id, "kind": "incident", "code": "budget",
+        "budget": over,
         "reason": (f"{line}: шаг {step_id or '—'}, роль {budget.get('role') or '—'}, "
                    f"карточка {budget.get('card') or '—'}"),
         "details": "\n".join([
@@ -9790,7 +9930,7 @@ def run_gate(p: Paths, execute: bool = True, create_card=_create_card,
             if (load_stop(p) or {}).get("reason") == reason:
                 result.update(applied=False, detail=reason)
                 return None, reason
-            write_stop(p, reason, "gate", kind="incident")
+            write_stop(p, reason, "gate", kind="incident", code="assignee_unknown")
             result.update(applied=True, detail=reason)
             touch("stop:assignee")
             say("⛔ " + reason)
@@ -9811,7 +9951,7 @@ def run_gate(p: Paths, execute: bool = True, create_card=_create_card,
             return False
         reason = (f"заказ «{what}» вернул уже закрытую карточку {cid} "
                   f"(статус {status}, ключ {key}): новой карточки нет, план не двигается")
-        write_stop(p, reason, "gate", kind="incident")
+        write_stop(p, reason, "gate", kind="incident", code="card_reused")
         result.update(applied=True, detail=reason)
         touch(f"reused:{key}")
         attention(p.cfg, attention_text(
@@ -9951,7 +10091,7 @@ def run_gate(p: Paths, execute: bool = True, create_card=_create_card,
         if not cid:
             reason = (f"повтор шага {step_id} не заказан: карточку {key} создать не удалось, "
                       f"карточка убитой попытки {killed_id} осталась blocked")
-            write_stop(p, reason, "gate", kind="incident")
+            write_stop(p, reason, "gate", kind="incident", code="retry_failed")
             result.update(applied=True, detail=reason)
             touch("stop:escalate")
             say("⛔ " + reason)
@@ -9993,7 +10133,7 @@ def run_gate(p: Paths, execute: bool = True, create_card=_create_card,
             if current.get("reason") == reason:
                 result.update(applied=False, detail=reason)
                 return result
-            write_stop(p, reason, "gate", kind="incident")
+            write_stop(p, reason, "gate", kind="incident", code="prompt_missing")
             result.update(applied=True, detail=reason)
             touch("stop:no_prompt")
             say("⛔ " + reason)
@@ -10177,7 +10317,7 @@ def run_gate(p: Paths, execute: bool = True, create_card=_create_card,
             contract = collector(p, step_id).get("next") or {}
         except SystemExit as exc:
             reason = f"постановка {step_id} не заказана: {exc}"
-            write_stop(p, reason, "gate", kind="incident")
+            write_stop(p, reason, "gate", kind="incident", code="prompt_order_failed")
             result.update(applied=True, detail=reason)
             touch("stop:no_contract")
             say("⛔ " + reason)
@@ -10332,7 +10472,7 @@ def run_gate(p: Paths, execute: bool = True, create_card=_create_card,
             step_data = collector(p, prev_id).get("next") or {}
         except SystemExit as exc:
             reason = f"повторное ревью {prev_id} не поставить: {exc}"
-            write_stop(p, reason, "gate", kind="incident")
+            write_stop(p, reason, "gate", kind="incident", code="review_failed")
             result.update(applied=True, detail=reason)
             touch("stop:no_contract")
             say("⛔ " + reason)
@@ -10371,7 +10511,7 @@ def run_gate(p: Paths, execute: bool = True, create_card=_create_card,
             except (GateError, OSError, ValueError) as exc:
                 reason = (f"реестр находок шага {step['id']} не заведён: {exc} — карточки "
                           f"правок нет, шаг без памяти кругов не продолжается")
-                write_stop(p, reason, "gate", kind="incident")
+                write_stop(p, reason, "gate", kind="incident", code="findings_registry")
                 result.update(applied=True, detail=reason)
                 touch("stop:step_findings")
                 say("⛔ " + reason)
@@ -10402,7 +10542,7 @@ def run_gate(p: Paths, execute: bool = True, create_card=_create_card,
             except (GateError, OSError) as exc:
                 reason = (f"карточка правок {cid} создана, но fix_card не записан в "
                           f"доказательство прогона шага {step['id']}: {exc}")
-                write_stop(p, reason, "gate", kind="incident")
+                write_stop(p, reason, "gate", kind="incident", code="runs_proof")
                 result.update(applied=True, detail=reason)
                 touch("stop:runs_fix_card")
                 say("⛔ " + reason)
@@ -10504,7 +10644,7 @@ def run_gate(p: Paths, execute: bool = True, create_card=_create_card,
                           else f"ревью {step['id']} APPROVE")
                 reason = (f"{source} ссылается на несуществующий коммит "
                           f"{commit} — конвейер остановлен")
-                write_stop(p, reason, "gate")
+                write_stop(p, reason, "gate", code="commit_missing")
                 result.update(applied=True, detail=reason)
                 touch("stop:bad_commit")
                 say("⛔ " + reason)
@@ -10522,7 +10662,7 @@ def run_gate(p: Paths, execute: bool = True, create_card=_create_card,
             except (GateError, OSError, ValueError) as exc:
                 reason = (f"замечания ревью {step['id']} не попали в реестр находок плана "
                           f"({plan_findings_rel(p)}): {exc} — шаг не закрыт коммитом")
-                write_stop(p, reason, "gate")
+                write_stop(p, reason, "gate", code="findings_registry")
                 result.update(applied=True, detail=reason)
                 touch("stop:findings")
                 say("⛔ " + reason)
@@ -10609,6 +10749,32 @@ def run_gate(p: Paths, execute: bool = True, create_card=_create_card,
             touch(f"growth:{p.plan_id}")
         result.update(applied=False, detail=detail)
         return result
+    if action == "retry_card":
+        # Инфраструктурный повтор (план 19, S4): ту же карточку возвращаем в очередь.
+        cid = str(decision.get("card") or "")
+        kind = str(decision.get("kind") or "")
+        reason = str(decision.get("reason") or "инфраструктурный сбой: повтор карточки")
+        res = _run([_hermes(), "kanban", "--board", str(p.cfg.board or ""),
+                    "unblock", cid, "--reason", reason], Path(p.repo), timeout=60)
+        if res is None or res.returncode != 0:
+            text = "" if res is None else " ".join(
+                ((res.stderr or res.stdout) or "").split())[:200]
+            fail = (f"карточка {cid} не вернулась в очередь после инфраструктурного сбоя:"
+                    f" {text or 'борда не ответила'}")
+            write_stop(p, fail, "gate", kind="incident", code="infra_retry_failed")
+            result.update(applied=True, detail=fail)
+            touch("stop:infra_retry")
+            say("⛔ " + fail)
+            return result
+        key = f"{kind}:{cid}"
+        retries = dict(state.get("infra_retries") or {})
+        retries[key] = int(retries.get(key) or 0) + 1
+        state["infra_retries"] = retries
+        save_state(p, state)
+        result.update(applied=True, detail=reason)
+        touch(f"retry_card:{cid}")
+        print(f"карточка {cid} возвращена в очередь ({kind}): {reason}", file=sys.stderr)
+        return result
     if action == "stop":
         reason = decision.get("reason", "")
         # Отчёт о расширении плана (S4) — в состояние плана: цифры переживают тик, а метка
@@ -10627,7 +10793,8 @@ def run_gate(p: Paths, execute: bool = True, create_card=_create_card,
                 fix_baseline["reported_round"] = int(zero_fix)
         previous = (ctx.get("stop") or {}).get("reason")
         # `kind` из решения: эскалация владельцу (`owner`) не должна сниматься тиком сама (D6).
-        write_stop(p, reason, "gate", kind=decision.get("kind") or "incident")
+        write_stop(p, reason, "gate", kind=decision.get("kind") or "incident",
+                   code=str(decision.get("code") or "gate_stop"))
         # Отметка «по этой карточке уже доложено» (план 10, S2A): owner-стоп снимает только
         # владелец, и без отметки тот же стоп ставился бы после каждого `--resume`. Пишет
         # применение, а не `decide`: решение остаётся чистым и без записи на диск.
@@ -11400,7 +11567,7 @@ def tick(cfg: config_mod.Config, execute: bool = True,
             if streak >= stuck_repeats_of(cfg):
                 stuck_reason = (f"{streak} тика подряд действие «{entry['action']}» "
                                 f"не сдвинуло план {spec.id}: {entry['detail']}")
-                write_stop(p, stuck_reason, "gate", kind="incident")
+                write_stop(p, stuck_reason, "gate", kind="incident", code="tick_stuck")
                 attention(cfg, attention_text(
                     spec.id, stuck_reason,
                     evidence=[f"повторяется: {entry['action']} — {entry['detail']}",
@@ -11482,7 +11649,7 @@ def incident(cfg: config_mod.Config, args: argparse.Namespace, exc: BaseExceptio
         fresh = owner_stop or current.get("reason") != reason
         if fresh and p is not None and not owner_stop:
             try:
-                write_stop(p, reason, "gate", kind="incident")
+                write_stop(p, reason, "gate", kind="incident", code="tick_error")
             except Exception as stop_exc:  # noqa: BLE001 - уведомление от записи не зависит
                 print(f"ошибка: {stop_exc}", file=sys.stderr)
         if fresh:

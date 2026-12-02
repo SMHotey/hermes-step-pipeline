@@ -89,6 +89,7 @@ import urllib.request
 
 try:
     from . import autostart
+    from . import dispatcher as disp
     from . import doctor
     from . import panel_pause
     from . import plan_accept
@@ -103,6 +104,7 @@ try:
     from . import update
 except ImportError:  # pragma: no cover
     import autostart  # type: ignore
+    import dispatcher as disp  # type: ignore
     import doctor  # type: ignore
     import panel_pause  # type: ignore
     import plan_accept  # type: ignore
@@ -405,6 +407,54 @@ def act_unhold(state: State, payload: dict) -> dict:
     plan = str(payload.get("plan") or "").strip()
     extra = ["--plan", plan] if plan else []
     return _run_engine(state, "--unhold", step, *extra)
+
+
+def act_dispatcher(state: State, payload: dict) -> dict:
+    """Действия вкладки «Диспетчер»: пауза/продолжение плана и карточки борды.
+
+    Набор операций закрыт: `pause` и `resume` идут движком (`--plan … --stop/--resume`,
+    те же команды, что у кнопок плана), `reclaim`/`unblock`/`archive` — CLI борды.
+    Панель не переписывает план и не ставит вердикты: диспетчер управляет процессами,
+    а не содержанием шагов.
+    """
+    op = str(payload.get("op") or "").strip().lower()
+    plan = str(payload.get("plan") or "").strip()
+    card = str(payload.get("card") or "").strip()
+    reason = str(payload.get("reason") or "действие владельца из диспетчера").strip()
+    result: dict
+    try:
+        if op in ("pause", "resume"):
+            if not plan:
+                return {"ok": False, "error": "нужен номер плана"}
+            if op == "pause":
+                result = _run_engine(state, "--plan", plan, "--stop", reason)
+            else:
+                result = _run_engine(state, "--plan", plan, "--resume")
+        elif op in ("reclaim", "unblock", "archive"):
+            if not card:
+                return {"ok": False, "error": "нужна карточка"}
+            cfg = proj.read_config(state.project)
+            board = str(payload.get("board") or (cfg.get("board") if cfg else "") or "")
+            if not board:
+                return {"ok": False, "error": "у проекта нет борды"}
+            argv = [proj.hermes_bin(), "kanban", "--board", board, op, card]
+            if op == "unblock":
+                argv += ["--reason", reason]
+            res = proj.run(argv, cwd=state.project, timeout=180)
+            ok = res.returncode == 0
+            result = {"ok": ok, "stdout": (res.stdout or "").strip(),
+                      "stderr": (res.stderr or "").strip()}
+            if not ok and not result.get("error"):
+                result["error"] = (result["stderr"] or result["stdout"]
+                                   or "команда борды не удалась")
+            state.note(f"$ hermes kanban {' '.join(argv[3:])}\n"
+                       f"{result['stdout'] or result['stderr']}".strip())
+        else:
+            return {"ok": False, "error": f"неизвестная операция диспетчера: {op}"}
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    disp.clear_cache()
+    return result
 
 
 def act_answer(state: State, payload: dict) -> dict:
@@ -1170,6 +1220,7 @@ def act_update(state: State, payload: dict) -> dict:
 
 ACTIONS = {
     "tick": act_tick,
+    "dispatcher": act_dispatcher,
     "stop": act_stop,
     "resume": act_resume,
     "hold": act_hold,
@@ -2126,6 +2177,25 @@ class Handler(BaseHTTPRequestHandler):
         self.state.projects_cache = (time.monotonic(), payload)
         return payload
 
+    def _get_dispatcher(self) -> None:
+        """Экран «Диспетчер задач»: профили, процессы и проблемы всех проектов.
+
+        Сборка одна на все строки реестра: вкладка одна, и она показывает конвейеры
+        рядом, а не по одному проекту. Предпросмотр читает те же файлы, но действий
+        не предлагает (их отсекает общий `preview` в POST).
+        """
+        if not self._local_only():
+            self._json(403, {"ok": False, "error": "только localhost"})
+            return
+        rows = [{"id": row["id"], "name": row["name"], "root": str(row["root"])}
+                for row in self.registry]
+        try:
+            body = disp.build(rows)
+        except Exception as exc:                                # noqa: BLE001
+            self._json(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+            return
+        self._json(200, body)
+
     def _get_projects(self) -> None:
         """Сводная таблица репозиториев: только чтение, действий не выполняет."""
         if not self._local_only():
@@ -2507,6 +2577,9 @@ class Handler(BaseHTTPRequestHandler):
             if state is None:
                 return
             self._events(self._plan_param(), state)
+            return
+        if path == "/api/dispatcher":
+            self._get_dispatcher()
             return
         if path == "/api/notify":
             self._get_notify()

@@ -269,6 +269,29 @@ def closed_steps(spec: PlanSpec, cfg: config_mod.Config) -> list[str]:
     return sorted(closed)
 
 
+def journal_steps(spec: PlanSpec, cfg: config_mod.Config) -> list[str]:
+    """Все шаги, которые названы строками журнала (закрытые и открытые).
+
+    Нужен сверке «раздел шагов ↔ журнал»: журнал — единственное место, где шаг
+    существует независимо от заголовка. Пропавший заголовок (`###S2.` без пробела)
+    не видит ни один разбор разделов, и без этой сверки план читался закрытым.
+    Файла или журнала нет — пустой список, а не исключение.
+    """
+    path = Path(spec.file)
+    if not path.is_file():
+        return []
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    found = journal_section(lines, cfg.journal_marker, cfg.step_regex)
+    if not found:
+        return []
+    steps: set[str] = set()
+    for i in found[1]:
+        step = step_of_row(lines[i], cfg.step_regex)
+        if step:
+            steps.add(step)
+    return sorted(steps)
+
+
 # ───────────────────────────── реестр ─────────────────────────────
 
 def _make_spec(cfg: config_mod.Config, plan_id: str, path: Path, heading: str) -> PlanSpec:

@@ -7,7 +7,8 @@
     "prompter": "prompter",
     "reviewer": "reviewer",
     "scout": "scout",
-    "keeper": ""
+    "keeper": "",
+    "auditor": ""
   },
   "routing": {
     "frontend": "myproject",
@@ -21,7 +22,8 @@
     "review": ["pipeline-reviewer"],
     "prompt": ["pipeline-prompter", "agent-prompt-authoring"],
     "scout": ["pipeline-scout"],
-    "plan_review": ["pipeline-plan-reviewer"]
+    "plan_review": ["pipeline-plan-reviewer"],
+    "audit": ["pipeline-auditor"]
   },
   "paths": {
     "plans": "docs/plans",
@@ -65,7 +67,8 @@
     "prompt": "45m",
     "scout": "30m",
     "plan_review": "45m",
-    "keeper": "30m"
+    "keeper": "30m",
+    "audit": "45m"
   },
   "quiet_hours": {
     "enabled": false,

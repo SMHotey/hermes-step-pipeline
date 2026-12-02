@@ -86,6 +86,13 @@ def build_parser(sp: argparse.ArgumentParser) -> None:
     keeper.add_argument("--json", action="store_true", help="машинный вывод")
     keeper.set_defaults(handler=cmd_keeper)
 
+    audit = sub.add_parser("audit", help="внешний разбор: карточка аудитору на сегодня")
+    audit.add_argument("--project", default="")
+    audit.add_argument("--profile", default="", help="профиль аудитора (иначе из конфига)")
+    audit.add_argument("--json", action="store_true", help="машинный вывод")
+    audit.add_argument("--quiet", action="store_true", help="не печатать ошибку заказа")
+    audit.set_defaults(handler=cmd_audit)
+
     watchdog = sub.add_parser(
         "watchdog", help="сторож: один проход по всем конвейерам реестра (тик + починки)")
     watchdog.add_argument("--json", action="store_true", help="машинный вывод")
@@ -311,6 +318,29 @@ def cmd_keeper(args) -> int:
     if res.returncode != 0:
         print((res.stderr or "").strip(), file=sys.stderr)
     return res.returncode
+
+
+def cmd_audit(args) -> int:
+    """Заказать карточку внешнего разбора: бриф в state, карточка в борду.
+
+    Модель здесь не вызывается: карточку берёт канбан-диспетчер, как любую работу
+    конвейера. Команда идемпотентна по ключу `audit:<проект>:<дата>`.
+    """
+    from . import audit
+    project = _project(args.project)
+    result = audit.ensure_card(project,
+                               profile=(getattr(args, "profile", "") or "").strip() or None,
+                               quiet=bool(getattr(args, "quiet", False)))
+    if getattr(args, "json", False):
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        if result.get("ok"):
+            print(f"аудит {result['date']}: карточка {result['card'] or '—'} "
+                  f"профилю {result['profile']}, бриф {result['brief']}")
+        else:
+            print(f"ошибка аудита: {result.get('error') or 'карточка не заказана'}",
+                  file=sys.stderr)
+    return 0 if result.get("ok") else 1
 
 
 def cmd_ui(args) -> int:
@@ -649,7 +679,7 @@ def run(args) -> int:
     handler = getattr(args, "handler", None)
     if handler is None:
         print("команды: setup | status | run | ui | doctor | notify-test | config | plan | "
-              "plan-mode | update")
+              "plan-mode | audit | update")
         return 0
     try:
         return handler(args)

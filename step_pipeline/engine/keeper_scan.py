@@ -74,11 +74,13 @@ KIND_RULES = {
     "version_skew": ("normal", True),
     "skills_drift": ("normal", True),
     "git_dirty": ("low", False),
-    # План 20, S1. `run_no_heartbeat` — незавершённая попытка дольше лимита роли;
-    # `healable` перевернёт S2 вместе с действием `reclaim`: паритет `keeper_heal.ACTIONS`
-    # с множеством healable-видов держит тест, поэтому флаг меняется там, где появляется
-    # действие. `ready_stranded` починки не имеет: claim у карточки в `ready` нет.
-    "run_no_heartbeat": ("high", False),
+    # План 20, S1. `run_no_heartbeat` — незавершённая попытка дольше лимита роли (лимит
+    # роли плюс `watchdog.run_deadline_grace_minutes`). Пометка `healable` — по плану
+    # («S1: `run_no_heartbeat` `healable: True`, действие даёт S2»): команда починки вида
+    # известна — снятие claim. `ready_stranded` починки не имеет: claim у карточки в
+    # `ready` нет. Равенство `ACTIONS` и healable-видов держит
+    # `test_actions_cover_every_healable_kind` — действие `reclaim_card` заводит S2.
+    "run_no_heartbeat": ("high", True),
     "ready_stranded": ("high", False),
     # Цикл падений одной карточки: воркер умирает на платформе (потеря владельца,
     # `worker_receipt_timeout`), борда поднимает его снова, heartbeat при этом выглядит

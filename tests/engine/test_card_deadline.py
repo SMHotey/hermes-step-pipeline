@@ -277,10 +277,12 @@ class TestWatchdogLimits:
         assert gate.watchdog_limits({}) == {"heartbeat_fresh_minutes": 30,
                                             "card_deadline_hours": 12,
                                             "ready_stranded_minutes": 30,
-                                            "run_deadline_grace_minutes": 15}
+                                            "run_deadline_grace_minutes": 15,
+                                            "crash_loop_runs": 3, "crash_loop_hours": 2}
         assert gate.watchdog_limits({"watchdog": {"card_deadline_hours": 0}}) == {
             "heartbeat_fresh_minutes": 30, "card_deadline_hours": 0,
-            "ready_stranded_minutes": 30, "run_deadline_grace_minutes": 15}
+            "ready_stranded_minutes": 30, "run_deadline_grace_minutes": 15,
+            "crash_loop_runs": 3, "crash_loop_hours": 2}
 
     def test_equals_loaded_config(self, project: Path, monkeypatch):
         """Ровно то, что видит страж: у диагностики и у тика один порог, а не два."""
@@ -289,7 +291,8 @@ class TestWatchdogLimits:
         loaded = config_mod.load(project)
         assert loaded.watchdog == gate.watchdog_limits(loaded.state) == {
             "heartbeat_fresh_minutes": 15, "card_deadline_hours": 6,
-            "ready_stranded_minutes": 30, "run_deadline_grace_minutes": 15}
+            "ready_stranded_minutes": 30, "run_deadline_grace_minutes": 15,
+            "crash_loop_runs": 3, "crash_loop_hours": 2}
 
     def test_fractional_hours_truncate_with_one_warning(self, project: Path, monkeypatch,
                                                         capsys):

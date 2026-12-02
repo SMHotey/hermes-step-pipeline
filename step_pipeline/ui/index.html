@@ -411,6 +411,8 @@
             aria-selected="false" aria-controls="tab-setup">Установка</button>
     <button class="tab" data-tab="notify" id="tab-btn-notify" role="tab"
             aria-selected="false" aria-controls="tab-notify">Уведомления</button>
+    <button class="tab" data-tab="dispatcher" id="tab-btn-dispatcher" role="tab"
+            aria-selected="false" aria-controls="tab-dispatcher">Диспетчер</button>
   </nav>
 
   <div class="tab-panel active" id="tab-overview">
@@ -476,6 +478,12 @@
     <section id="cycle" style="margin-top:16px">
       <h2>Цикл плана</h2>
       <div class="ov-grid" id="cy-grid"><span class="muted">данных нет</span></div>
+    </section>
+    <!-- Автономия (9-S6): шесть чисел по истории, доказательствам и пакетам шагов.
+         Считает сервер (`stats.autonomy_tiles`), страница их только рисует. -->
+    <section id="autonomy" style="margin-top:16px">
+      <h2>Автономия</h2>
+      <div class="ov-grid" id="au-grid"><span class="muted">данных нет</span></div>
     </section>
     <section style="margin-top:16px">
       <h2>Поток текущего шага</h2>
@@ -759,6 +767,30 @@
       </div>
     </div>
   </div>
+  <!-- Диспетчер задач (0.48.0): профили и роли, процессы и проблемы всех проектов.
+       Данные — GET /api/dispatcher; действия — POST /api/action с action=dispatcher. -->
+  <div class="tab-panel" id="tab-dispatcher">
+    <section>
+      <h2>Диспетчер задач</h2>
+      <div class="step-actions">
+        <button id="disp-refresh">Обновить</button>
+        <span class="muted">действия идут теми же командами, что CLI: пауза, продолжение,
+          завершение процесса</span>
+        <span class="muted mono" id="disp-stamp">не загружено</span>
+      </div>
+      <div class="ov-reason" id="disp-totals">токенов ещё не считали</div>
+      <h2 style="margin-top:14px">Проблемы</h2>
+      <div id="disp-problems"><span class="muted">загрузка…</span></div>
+    </section>
+    <section style="margin-top:16px">
+      <h2>Профили и роли</h2>
+      <div id="disp-profiles"><span class="muted">загрузка…</span></div>
+    </section>
+    <section style="margin-top:16px">
+      <h2>Процессы</h2>
+      <div id="disp-processes"><span class="muted">загрузка…</span></div>
+    </section>
+  </div>
   <!-- Проверки (план 3 S5): doctor и линтер всех планов, номера строк, переход к шагу.
        Блоки и id — постановка §4.2: шапка, «не проверяли», «всё в порядке», doctor, линтер. -->
   <div class="tab-panel" id="tab-checks">
@@ -993,6 +1025,8 @@ function actionLabel(action) {
           plan_fix: "Круг правок плана",
           pause_all: "Остановка после шага", resume_all: "Запуск всех",
           autostart: "Автозагрузка",
+          pause: "Пауза", resume: "Продолжить", reclaim: "Пауза процесса",
+          unblock: "Продолжить работу", archive: "Завершение процесса",
           plan_accept: "Утверждение плана"}[action] || action;
 }
 
@@ -2131,6 +2165,26 @@ function renderCycle(data) {
       <b class="mono" title="${esc(tile.hint || "")}">${esc(tile.value)}</b></div>`).join("");
 }
 
+function renderAutonomy(data) {
+  // Блок «Автономия» (9-S6): шесть чисел считает сервер (`stats.autonomy_tiles`), строка
+  // базы — тоже сервер (`stats.autonomy_base_text`); страница ничего не досчитывает.
+  // Пустой снимок (`cycle: {}`) даёт «данных нет» — как у блока «Цикл плана».
+  const cycle = (data && data.cycle) || {};
+  const tiles = cycle.autonomy_tiles || [];
+  const grid = $("au-grid");
+  if (!grid) return;
+  if (!tiles.length) {
+    grid.innerHTML = `<span class="muted">данных нет</span>`;
+    return;
+  }
+  grid.innerHTML = tiles.map((tile) => `
+    <div class="ov-item"><span>${esc(tile.label)}</span>
+      <b class="mono" title="${esc(tile.hint || "")}">${esc(tile.value)}</b></div>`).join("")
+    + (cycle.autonomy_base
+      ? `<div class="ov-item aut-base"><span class="muted">${esc(cycle.autonomy_base)}</span></div>`
+      : "");
+}
+
 function renderRollout(data) {
   // Статус раскатки движка (S8B): строку статуса и строки проектов считает сервер
   // (`rollout.status` в снимке), страница ничего не досчитывает (D6). Кнопка блокируется,
@@ -2184,6 +2238,123 @@ function stepPairOf() {
   return currentStep ? planIdOf() + ":" + currentStep : "";
 }
 
+// ── диспетчер задач (0.48.0): профили, процессы, проблемы и токены ──
+let dispData = null;
+
+function fmtNum(value) {
+  const n = Number(value || 0);
+  return String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, " ");
+}
+
+function dispTokenLine(tokens) {
+  const t = tokens || {};
+  return `вход ${fmtNum(t.input)} · выход ${fmtNum(t.output)} · кэш ${fmtNum(t.cached)}`
+    + (t.sessions ? ` · сессий ${fmtNum(t.sessions)}` : "");
+}
+
+async function loadDispatcher() {
+  const data = await api(withProject("/api/dispatcher"));
+  if (!data || !data.ok) {
+    $("disp-problems").innerHTML = `<span class="muted">${esc((data && data.error) || "не удалось загрузить")}</span>`;
+    return;
+  }
+  dispData = data;
+  renderDispatcher(data);
+}
+
+function dispButton(op, label, attrs, bad) {
+  return `<button class="disp-act${bad ? " bad" : ""}" data-disp-op="${esc(op)}" ${attrs}>${esc(label)}</button>`;
+}
+
+function renderDispatcher(data) {
+  $("disp-stamp").textContent = data.generated_at || "";
+  $("disp-totals").textContent = `За ${data.window_hours} ч по всем профилям: `
+    + `вход ${fmtNum(data.totals.input)} · выход ${fmtNum(data.totals.output)} · `
+    + `кэш ${fmtNum(data.totals.cached)} · сессий ${fmtNum(data.totals.sessions)}. `
+    + `Кэш — чтение и запись кэша провайдера отдельно от входа.`;
+  const problems = data.problems || [];
+  $("disp-problems").innerHTML = problems.length
+    ? `<table><thead><tr><th>Проект</th><th>Что</th><th>Код</th><th>Действия</th></tr></thead><tbody>`
+      + problems.map((row) => {
+        const attrs = `data-project="${esc(row.project)}" data-plan="${esc(row.address)}"`
+          + ` data-card="${esc(row.kind === "card" ? row.address : "")}"`;
+        const acts = (row.actions || []).map((op) => {
+          const label = {resume: "Снять стоп", unblock: "Продолжить", archive: "Завершить"}[op] || op;
+          return dispButton(op, label, attrs, op === "archive");
+        }).join(" ");
+        return `<tr><td>${esc(row.project_name || row.project)}</td>`
+          + `<td>${esc(row.text)}</td><td class="mono">${esc(row.code || "—")}</td>`
+          + `<td class="step-actions">${acts || "—"}</td></tr>`;
+      }).join("") + `</tbody></table>`
+    : `<span class="muted">проблем нет: стопов, заблокированных карточек и чужих установок не видно</span>`;
+
+  const profiles = data.profiles || [];
+  $("disp-profiles").innerHTML = profiles.length
+    ? `<table><thead><tr><th>Проект</th><th>Роль</th><th>Профиль</th><th>Карточки</th>`
+      + `<th>Токены за ${esc(data.window_hours)} ч</th><th>Модель</th></tr></thead><tbody>`
+      + profiles.map((row) => {
+        const cards = row.cards || {};
+        const model = (row.tokens && row.tokens.model) || "—";
+        return `<tr><td>${esc(row.project_name || row.project)}</td>`
+          + `<td>${esc(row.role)}<div class="muted">${esc(row.what)}</div></td>`
+          + `<td class="mono">${esc(row.profile)}${row.declared ? "" : " <span class=\"muted\">(умолчание)</span>"}</td>`
+          + `<td>${fmtNum(cards.running)} в работе · ${fmtNum(cards.waiting)} в очереди`
+          + ` · ${fmtNum(cards.blocked)} блок</td>`
+          + `<td>${esc(dispTokenLine(row.tokens))}</td><td class="mono">${esc(model)}</td></tr>`;
+      }).join("") + `</tbody></table>`
+    : `<span class="muted">профилей ролей не видно — проверь pipeline.json</span>`;
+
+  const processes = data.processes || [];
+  $("disp-processes").innerHTML = processes.length
+    ? `<table><thead><tr><th>Проект</th><th>Карточка / шаг</th><th>Профиль</th>`
+      + `<th>Статус</th><th>Возраст</th><th>Проблема</th><th>Действия</th></tr></thead><tbody>`
+      + processes.map((row) => {
+        const attrs = `data-project="${esc(row.project)}" data-card="${esc(row.id)}"`
+          + ` data-board="${esc(row.board || "")}"`;
+        const acts = (row.actions || []).map((op) => {
+          const label = {reclaim: "Пауза", unblock: "Продолжить", archive: "Завершить"}[op] || op;
+          return dispButton(op, label, attrs, op === "archive");
+        }).join(" ");
+        const where = row.step ? `${esc(row.id)} · ${esc(row.step)}` : esc(row.id);
+        return `<tr><td>${esc(row.project_name || row.project)}</td>`
+          + `<td class="mono">${where}<div class="muted">${esc(row.title)}</div></td>`
+          + `<td class="mono">${esc(row.assignee || "—")}</td>`
+          + `<td><span class="pill">${esc(row.status)}</span></td>`
+          + `<td>${esc(row.age)}</td>`
+          + `<td>${esc(row.problem || "—")}</td>`
+          + `<td class="step-actions">${acts}</td></tr>`;
+      }).join("") + `</tbody></table>`
+    : `<span class="muted">процессов нет: все карточки закрыты</span>`;
+}
+
+async function dispAction(button) {
+  const op = button.dataset.dispOp;
+  const project = button.dataset.project || "";
+  const card = button.dataset.card || "";
+  const plan = button.dataset.plan || "";
+  const board = button.dataset.board || "";
+  const what = op === "archive" ? "Завершить процесс и убрать его из работы?" : "Выполнить действие?";
+  if (!window.confirm(what)) return;
+  setBusy(true);
+  const payload = {action: "dispatcher", op, project, card, plan, board};
+  if (op === "pause") payload.reason = "пауза из диспетчера панели";
+  const data = await api("/api/action", {
+    method: "POST", headers: PANEL_HEADERS, body: JSON.stringify(payload),
+  });
+  if (data && data.ok) toast(`Диспетчер: ${actionLabel(op)} — готово`);
+  else toast(((data && (data.error || data.stderr)) || "ошибка") + "", true);
+  await loadDispatcher();
+  etag = null;
+  refresh();
+  setBusy(false);
+}
+
+document.addEventListener("click", (event) => {
+  const button = event.target.closest("[data-disp-op]");
+  if (button) { event.preventDefault(); dispAction(button); }
+});
+$("disp-refresh").addEventListener("click", loadDispatcher);
+
 function showTab(name) {
   document.querySelectorAll(".tab").forEach((tab) => {
     const active = tab.dataset.tab === name;
@@ -2201,6 +2372,7 @@ function showTab(name) {
     permissionState();
     loadNotify();
   }
+  if (name === "dispatcher") loadDispatcher();
 }
 
 function fillStepPicker() {
@@ -3015,6 +3187,7 @@ function render(data) {
 
   renderOverview(data);
   renderCycle(data);
+  renderAutonomy(data);
   renderRollout(data);
   renderEvents(data);
   collectNotify(data.notify);

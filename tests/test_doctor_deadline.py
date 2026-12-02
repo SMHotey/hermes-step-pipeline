@@ -106,8 +106,13 @@ class TestCardsRow:
         """D1: порог диагностики — тот же, что у стража (`config.load(...).watchdog`)."""
         set_config(quiet, heartbeat_fresh_minutes="15", card_deadline_hours="12")
         raw = proj.read_config(quiet)
+        # Два новых ключа раздела `watchdog` (план 20, S1) диагностика не задаёт —
+        # она берёт умолчания, как и страж: сравнение остаётся на равенство целиком.
         assert gate.watchdog_limits(raw) == {"heartbeat_fresh_minutes": 15,
-                                             "card_deadline_hours": 12}
+                                             "card_deadline_hours": 12,
+                                             "ready_stranded_minutes": 30,
+                                             "run_deadline_grace_minutes": 15,
+                                             "crash_loop_runs": 3, "crash_loop_hours": 2}
         for name in ("PIPELINE_CONFIG", "PIPELINE_PLANS", "PIPELINE_STATE_DIR",
                      "PIPELINE_BOARD"):
             monkeypatch.delenv(name, raising=False)

@@ -60,13 +60,41 @@ R12. Причина круга правок (13-S5) — поле `cause` зап�
     `create_prompt_review`); записи других видов между ними пропускаются, ревью другого шага
     не засчитывается. Медиана — по минутам, целым числом. «С первой попытки» — шаг с записью
     `close_step` и без единого круга. Источник: `gate.remember_action`,
-    `gate.round_cause_counts`, `gate.round_cause_of` (ветки `gate._step_registry_decision`).
+    `gate.round_cause_of` (ветки `gate._step_registry_decision`).
+
+R13. Метрики автономии (план 9, шаг S6) — шесть чисел по готовой истории, без ручного
+    ввода: закрытые шаги без карточек правок кода, круги на закрытый шаг, красные первые
+    прогоны, медиана времени шага, правки вне объявленных файлов, доля пакетов, собранных
+    целиком. Доказательство прогонов — файлы `state/runs/plan-<план>-<шаг>-<sha>.json`
+    (поля `plan`, `step`, `runs[].outcome` из набора `green|red|timeout|skipped`); первое
+    доказательство пары — то, у которого меньше `mtime`, поздние файлы первого прогона не
+    исправляют; `skipped` (бюджет шага исчерпан) красным не считается. Источник:
+    `gate.runs_dir`, `gate.run_proof_path`, `gate.runs_outcome`, `gate.remember_action`.
+R14. Время шага — от `ts` первой записи пары «план + шаг» до `ts` записи `close_step`,
+    медиана в целых минутах по закрытым парам (повтор правила движка текстом, а не
+    импортом). Источник: `gate._plan_metrics`.
+R15. Правки вне объявленных файлов — объявленные файлы берутся из пункта «Файл:» раздела
+    шага плана (все обратные кавычки пункта и его продолжений); файл коммита закрытия
+    разрешён, если он объявлен либо попадает в белый список F01. Источник:
+    `gate.F01_ALLOWED_PREFIXES` (`docs/`, `tests/`), `gate.F01_ALLOWED_FILES`
+    (`CHANGELOG.md`, `step_pipeline/plugin.yaml`), `next_step._digest_declared` (тот же
+    разбор пункта «Файл:»).
+R16. Пакет шага собран целиком — файл `state/package-plan-<план>-<шаг>.md`, у которого в
+    строке чисел шапки `режим: целиком`; знаменатель — все файлы пакета. Файлов пакета нет —
+    доля не определена (`None`), а не ноль. Источник: `next_step.DIGEST_COUNTS_RE`.
+R17. Git вызывается один раз на проект: `git show --name-only --pretty=format:__C__%H`
+    со всеми sha закрытий в одном argv (таймаут 30 с); история хранит сокращённый sha, а
+    `git show` печатает полный `%H`, поэтому пара ищется по точному совпадению и по
+    однозначному префиксу. Git недоступен, каталог не репозиторий или команда вернула
+    ошибку — числа пятого пункта `None` и строка в `errors`, а не исключение (R8 действует
+    и здесь).
 """
 from __future__ import annotations
 
 import hashlib
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -126,6 +154,26 @@ ROUND_CAUSES = FIX_CAUSE_VALUES + (PROMPT_CAUSE, UNKNOWN_CAUSE)
 ROUND_CLOSING = {FIX_ACTION: "create_review", PROMPT_FIX_ACTION: "create_prompt_review"}
 #: Действие истории «шаг закрыт» — по нему считается «с первой попытки» (R12).
 CLOSE_STEP_ACTION = "close_step"
+
+#: База метрик автономии (план 9, S6, D3): доля шагов с командой-проверкой в критерии
+#: «Готово» — замер 14.11.2026 при написании плана, 6 из 78 шагов. Это константа, а не
+#: расчёт: пересчитать её по текущему дереву значит сравнить разные вещи.
+AUTONOMY_BASE_DATE = "14.11.2026"
+AUTONOMY_BASE_STEPS = 6
+AUTONOMY_BASE_TOTAL = 78
+AUTONOMY_BASE_SHARE = 7.7
+#: Каталог доказательств прогонов (R13): `gate.RUNS_DIR_NAME`.
+RUNS_DIR_NAME = "runs"
+#: Исходы прогона, которые считаются красным первым прогоном (R13); `skipped` — бюджет.
+FAILED_OUTCOMES = ("red", "timeout")
+#: Белый список правок вне объявленных файлов (R15): `gate.F01_ALLOWED_PREFIXES`,
+#: `gate.F01_ALLOWED_FILES`. Тесты и документация — служебные файлы шага.
+F01_ALLOWED_PREFIXES = ("docs/", "tests/")
+F01_ALLOWED_FILES = ("CHANGELOG.md", "step_pipeline/plugin.yaml")
+#: Строка чисел файла пакета шага (R16): `next_step.DIGEST_COUNTS_RE`.
+DIGEST_COUNTS_RE = re.compile(
+    r"^Объём пакета: (\d+) символов; режим: ([^;]+); файлов целиком: (\d+), фрагментами: (\d+)$",
+    re.MULTILINE)
 
 _HEADING_RE = re.compile(r"^(?P<hashes>#{1,6})\s+(?P<title>\S.*?)\s*$")
 _MAX_HASHES = 6
@@ -760,6 +808,9 @@ def cycle_metrics(root, cfg: dict | None = None) -> dict:
                     and str(row.get("step") or "")}
     with_rounds = {(str(item["plan"]), str(item["step"])) for item in round_report["steps"]}
     first_try_steps = sum(1 for pair in closed_pairs if pair not in with_rounds)
+    # Метрики автономии (план 9, S6, R13–R17): шесть чисел рядом с числами цикла.
+    autonomy = _autonomy_metrics(root, state_dir, plans, records, step_rounds,
+                                 step_re, errors)
     return {
         "plans_total": len(by_plan),
         "plans_with_research": plans_with_research,
@@ -801,9 +852,306 @@ def cycle_metrics(root, cfg: dict | None = None) -> dict:
         "plan_reviews_skipped": states.count("skipped"),
         "plan_reviews_first": sum(1 for item in by_plan
                                   if item["review"] == "fresh" and item["rounds"] == 1),
+        **autonomy,
         "by_plan": by_plan,
         "errors": errors,
     }
+
+
+def _declared_by_step(text: str, step_re: re.Pattern) -> dict[str, list[str]]:
+    """Объявленные файлы шага из пункта «Файл:» его раздела (R15).
+
+    Раздел шага — от заголовка с id шага до следующего заголовка того же уровня и выше;
+    внутри пункт «Файл:» может занимать несколько строк, поэтому продолжения (строки с
+    отступом и обратными кавычками) склеиваются с ним. Ключ — id шага в верхнем регистре.
+    """
+    lines = text.splitlines()
+    heads = _headings(lines)
+    declared: dict[str, list[str]] = {}
+    for pos, (line_no, level, title) in enumerate(heads):
+        match = step_re.search(title)
+        if match is None:
+            continue
+        end = _section_end(heads, pos, len(lines))
+        section = lines[line_no:end]
+        step_id = match.group("id").upper()
+        files: list[str] = []
+        for index, row in enumerate(section):
+            body = row.strip()
+            if not (body.startswith("- Файл:") or body.startswith("* Файл:")
+                    or body.startswith("Файл:")):
+                continue
+            chunk = [body]
+            for later in section[index + 1:]:
+                if later.startswith((" ", "\t")) and "`" in later:
+                    chunk.append(later)
+                else:
+                    break
+            files += re.findall(r"`([^`]+)`", " ".join(chunk))
+        if files and level > 2:
+            declared[step_id] = files
+    return declared
+
+
+def _autonomy_runs(runs_dir: Path, errors: list[str]) -> tuple[int, int]:
+    """Красные первые прогоны и их база по файлам доказательств (R13).
+
+    Пара «план + шаг» даёт одно первое доказательство — файл с наименьшим `mtime`;
+    красным он считается, если хоть один прогон этого файла кончился `red` или `timeout`.
+    Файл без пары в записях истории всё равно участвует: доказательство измеряет прогон.
+    """
+    if not runs_dir.is_dir():
+        return 0, 0
+    first: dict[tuple[str, str], tuple[int, Path]] = {}
+    for path in sorted(runs_dir.glob("plan-*-*.json")):
+        try:
+            stamp = path.stat().st_mtime_ns
+        except OSError as exc:
+            errors.append(f"доказательство {path.name}: {exc}")
+            continue
+        text = _read(path, errors, "доказательство прогонов")
+        if text is None:
+            continue
+        try:
+            data = json.loads(text)
+        except ValueError:
+            errors.append(f"доказательство {path.name}: битый JSON")
+            continue
+        if not isinstance(data, dict):
+            errors.append(f"доказательство {path.name}: не объект")
+            continue
+        pair = (str(data.get("plan")), str(data.get("step") or ""))
+        if not pair[1]:
+            continue
+        known = first.get(pair)
+        if known is None or stamp < known[0]:
+            first[pair] = (stamp, path)
+    red = 0
+    for _stamp, path in first.values():
+        text = _read(path, errors, "доказательство прогонов")
+        if text is None:
+            continue
+        try:
+            data = json.loads(text)
+        except ValueError:
+            continue
+        rows = data.get("runs") if isinstance(data, dict) else None
+        if any(isinstance(row, dict) and str(row.get("outcome") or "") in FAILED_OUTCOMES
+               for row in rows or []):
+            red += 1
+    return red, len(first)
+
+
+def _autonomy_git(root: Path, shas: list[str], errors: list[str]) -> dict[str, list[str]] | None:
+    """Файлы коммитов закрытия одним вызовом git (R17); сбой — `None` и строка в `errors`.
+
+    `git show --name-only --pretty=format:__C__%H` печатает маркер с полным sha и следом
+    имена файлов — разбор по маркеру не зависит от порядка вывода и от разделителей.
+    """
+    if not shas:
+        return None
+    argv = ["git", "-C", str(root), "show", "--name-only",
+            "--pretty=format:__C__%H", *shas]
+    try:
+        done = subprocess.run(argv, capture_output=True, text=True, timeout=30,
+                              encoding="utf-8", errors="replace")
+    except (OSError, subprocess.SubprocessError) as exc:
+        errors.append(f"git show: {exc}")
+        return None
+    if done.returncode != 0:
+        reason = (done.stderr or "").strip().splitlines()
+        errors.append(f"git show: {reason[0][:200] if reason else done.returncode}")
+        return None
+    files: dict[str, list[str]] = {}
+    current: str | None = None
+    for line in done.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith("__C__"):
+            current = line[len("__C__"):].strip()
+            files.setdefault(current, [])
+        elif current is not None:
+            files[current].append(line.replace("\\", "/"))
+    return files
+
+
+def _commit_files(files: dict[str, list[str]], sha: str) -> list[str] | None:
+    """Файлы коммита закрытия по sha из истории (R17).
+
+    История тиков хранит сокращённый sha (`gate.remember_action`), а `git show` печатает
+    полный `%H`: пара ищется по точному совпадению, затем по однозначному префиксу.
+    """
+    if not sha:
+        return None
+    exact = files.get(sha)
+    if exact is not None:
+        return exact
+    matches = [full for full in files if full.startswith(sha)]
+    return files[matches[0]] if len(matches) == 1 else None
+
+
+def _f01_allowed(name: str, declared: set[str]) -> bool:
+    """Файл разрешён правилом F01: объявлен шагом, служебный или из белого списка (R15)."""
+    if name in declared or name in F01_ALLOWED_FILES:
+        return True
+    return any(name.startswith(prefix) for prefix in F01_ALLOWED_PREFIXES)
+
+
+def _autonomy_metrics(root: Path, state_dir: Path, plans: list[dict],
+                      records: list[dict], step_rounds: dict[tuple[str, str], dict],
+                      step_re: re.Pattern, errors: list[str]) -> dict:
+    """Шесть чисел автономии (R13–R17); нет данных — `None`, а не ноль (D4)."""
+    closed: dict[tuple[str, str], dict] = {}
+    first_ts: dict[tuple[str, str], float] = {}
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        step = str(record.get("step") or "")
+        if not step:
+            continue
+        pair = (str(record.get("plan")), step)
+        ts = _ts_value(record.get("ts"))
+        if ts is not None and (pair not in first_ts or ts < first_ts[pair]):
+            first_ts[pair] = ts
+        if str(record.get("action") or "") == CLOSE_STEP_ACTION:
+            closed[pair] = {"ts": ts, "commit": str(record.get("commit") or "").strip()}
+
+    closed_steps = len(closed)
+    without_fix = sum(1 for pair in closed
+                      if not int((step_rounds.get(pair) or {}).get("fix") or 0))
+    # Числитель второго числа — вся история, а не только закрытые пары (таблица §2):
+    # круг по незакрытому шагу тоже стоил хода, и выкидывать его значило бы занижать долю.
+    rounds = sum(1 for record in records
+                 if isinstance(record, dict) and _round_info(record) is not None)
+    per_step = round(rounds / closed_steps, 1) if closed_steps else None
+
+    seconds = [closed[pair]["ts"] - first_ts[pair] for pair in closed
+               if closed[pair]["ts"] is not None and pair in first_ts]
+    step_median = _median_min(seconds)
+
+    red_steps, first_base = _autonomy_runs(state_dir / RUNS_DIR_NAME, errors)
+
+    # Пятое число (R15, R17): объявленные файлы по планам, файлы коммитов — одним git.
+    shas = sorted({item["commit"] for item in closed.values() if item["commit"]})
+    declared: dict[str, dict[str, list[str]]] = {}
+    for plan in plans:
+        declared[str(plan["plan"])] = _declared_by_step(plan["text"], step_re)
+    git_files = _autonomy_git(root, shas, errors) if shas else None
+    edits_outside: int | None = None
+    edits_measured: int | None = None
+    if git_files is not None:
+        edits_outside = 0
+        edits_measured = 0
+        for (plan_id, step), item in closed.items():
+            files = _commit_files(git_files, item["commit"])
+            if not files:
+                continue
+            allowed = set(declared.get(plan_id, {}).get(step.upper(), []))
+            edits_measured += 1
+            if any(not _f01_allowed(name, allowed) for name in files):
+                edits_outside += 1
+
+    # Шестое число (R16): файлы пакета шага и режим сборки в их шапке чисел.
+    package_files = sorted(state_dir.glob("package-plan-*.md"))
+    package_steps: int | None = None
+    package_full: int | None = None
+    if package_files:
+        package_steps = 0
+        package_full = 0
+        for path in package_files:
+            text = _read(path, errors, "пакет шага")
+            if text is None:
+                continue
+            match = DIGEST_COUNTS_RE.search(text)
+            if match is None:
+                errors.append(f"пакет {path.name}: без строки чисел")
+                continue
+            package_steps += 1
+            if match.group(2).strip() == "целиком":
+                package_full += 1
+        if not package_steps:
+            package_steps = None
+            package_full = None
+
+    return {
+        "closed_steps": closed_steps,
+        "closed_without_fix": without_fix,
+        "rounds_per_closed_step": per_step,
+        "first_run_red_steps": red_steps,
+        "first_run_steps": first_base,
+        "step_minutes_median": step_median,
+        "step_minutes_measured": len(seconds),
+        "edits_outside_declared": edits_outside,
+        "edits_measured": edits_measured,
+        "package_full_steps": package_full,
+        "package_steps": package_steps,
+    }
+
+
+def _num_ru(value) -> str:
+    """Число метрики строкой с запятой вместо точки и одним знаком после неё."""
+    if value is None:
+        return "—"
+    return f"{float(value):.1f}".replace(".", ",")
+
+
+def _pair(value, base) -> str:
+    """Значение «N из M»; нет данных или пустая база — прочерк (D4)."""
+    if value is None or not base:
+        return "—"
+    return f"{int(value)} из {int(base)}"
+
+
+def autonomy_base_text() -> str:
+    """Строка базы метрик автономии (D3): дата замера, доля и оговорка «точка отсчёта»."""
+    return (f"база {AUTONOMY_BASE_DATE} — {AUTONOMY_BASE_STEPS} из {AUTONOMY_BASE_TOTAL} "
+            f"шагов с командой-проверкой в «Готово» "
+            f"({str(AUTONOMY_BASE_SHARE).replace('.', ',')} %); цель — рост, а не эта доля")
+
+
+def autonomy_tiles(metrics: dict) -> list[dict]:
+    """Шесть плиток блока «Автономия»; значения — готовые строки, как у `cycle_tiles`."""
+    median = metrics.get("step_minutes_median")
+    median_text = "—" if median is None else f"{int(median)} мин"
+    base = autonomy_base_text()
+    return [
+        {"label": "Без карточек правок",
+         "value": _pair(metrics.get("closed_without_fix"), metrics.get("closed_steps")),
+         "hint": "закрытых шагов, у которых не было ни одной карточки правки кода "
+                 "(create_fix); переписывания постановки сюда не входят"},
+        {"label": "Кругов на шаг",
+         "value": _num_ru(metrics.get("rounds_per_closed_step")),
+         "hint": "правки кода и переписывания постановки на закрытый шаг; пересборка "
+                 "протухшей постановки не считается"},
+        {"label": "Красный первый прогон",
+         "value": _pair(metrics.get("first_run_red_steps"), metrics.get("first_run_steps")),
+         "hint": "первый по времени файл доказательства пары содержал red или timeout; "
+                 "поздний зелёный прогон первый не исправляет, skipped красным не считается"},
+        {"label": "Медиана времени шага",
+         "value": median_text,
+         "hint": "от первой записи пары «план + шаг» до close_step, как считает "
+                 "gate._plan_metrics"},
+        {"label": "Правки вне объявленных",
+         "value": _pair(metrics.get("edits_outside_declared"), metrics.get("edits_measured")),
+         "hint": "у коммита закрытия есть файл вне пункта «Файл:» шага и вне белого списка "
+                 "F01 (docs/, tests/, CHANGELOG.md, step_pipeline/plugin.yaml)"},
+        {"label": "Пакет целиком",
+         "value": _pair(metrics.get("package_full_steps"), metrics.get("package_steps")),
+         "hint": "файлы пакета шага с «режим: целиком»; " + base},
+    ]
+
+
+def render_autonomy(metrics: dict) -> str:
+    """Одна строка «Автономия: …» с шестью числами и базой (D3, D5)."""
+    tiles = autonomy_tiles(metrics)
+    values = [tile["value"] for tile in tiles]
+    return ("Автономия: без правок " + values[0] + " шагов, кругов на шаг " + values[1]
+            + ", красных первых прогонов " + values[2] + ", медиана шага " + values[3]
+            + ", правок вне объявленных " + values[4] + ", пакет целиком " + values[5]
+            + f"; база {AUTONOMY_BASE_DATE} — {AUTONOMY_BASE_STEPS} из {AUTONOMY_BASE_TOTAL} "
+              "шагов с командой-проверкой в «Готово», "
+            + str(AUTONOMY_BASE_SHARE).replace(".", ",") + " %")
 
 
 def _num(value) -> str:
@@ -907,7 +1255,7 @@ def render_cycle(metrics: dict) -> str:
     edits = "—" if per_plan is None else _num(per_plan)
     per_step = metrics.get("rounds_per_step")
     rounds = "—" if per_step is None else _num(per_step)
-    return (f"Цикл: планов {total}, с разведкой {int(metrics.get('plans_with_research') or 0)}, "
+    line = (f"Цикл: планов {total}, с разведкой {int(metrics.get('plans_with_research') or 0)}, "
             f"кандидатов {candidates} (готовых {ready}, без готового {without}), "
             f"правок по разведке {edits}, "
             f"ревью плана {int(metrics.get('plan_reviews') or 0)} из {total} "
@@ -916,6 +1264,14 @@ def render_cycle(metrics: dict) -> str:
             f"пересборок {int(metrics.get('stale_rebuilds') or 0)}, "
             f"закрыто находок {int(metrics.get('findings_closed') or 0)}); "
             f"{_round_cause_hint(metrics)}")
+    # Строка автономии второй строкой (план 9, S6, D5): её готовит снимок
+    # (`snapshot.snapshot` → `cycle["autonomy_line"]`), а печатает статус ровно здесь.
+    # Без готовой строки ответ остаётся одной строкой — формат первой строки держит
+    # `tests/test_stats.py`, и вторая строка не должна появляться у голых метрик.
+    extra = metrics.get("autonomy_line")
+    if isinstance(extra, str) and extra:
+        return line + "\n" + extra
+    return line
 
 
 if __name__ == "__main__":  # ручная проба владельца: `python -m step_pipeline.stats [путь]`
@@ -928,5 +1284,7 @@ if __name__ == "__main__":  # ручная проба владельца: `pytho
         except (ValueError, OSError):
             pass
     target = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(".")
-    print(render_cycle(cycle_metrics(target)))
+    cycle = cycle_metrics(target)
+    print(render_cycle(cycle))
+    print(render_autonomy(cycle))
     raise SystemExit(0)

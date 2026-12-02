@@ -1921,6 +1921,11 @@ def _build_snapshot(root: Path, plan: str | None, preview: bool, board: str | No
     out["overview"] = _overview(root, cfg, out)
     cycle = stats.cycle_metrics(root, cfg)
     cycle["tiles"] = stats.cycle_tiles(cycle)
+    # Метрики автономии (план 9, S6, D5): шесть плиток для вкладки «Обзор» и готовая
+    # строка для `hermes pipeline status` — страница и статус своих чисел не считают.
+    cycle["autonomy_tiles"] = stats.autonomy_tiles(cycle)
+    cycle["autonomy_base"] = stats.autonomy_base_text()
+    cycle["autonomy_line"] = stats.render_autonomy(cycle)
     out["cycle"] = cycle
     # Статус раскатки движка (S8B): реестр профиля, а не проект. Без этого ключа панель
     # не показала бы ни строки статуса, ни блокировки кнопки во время раскатки.

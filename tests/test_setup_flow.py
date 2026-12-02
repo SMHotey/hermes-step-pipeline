@@ -70,7 +70,7 @@ def test_setup_copies_engine_roles_and_config(tmp_path: Path, fake_hermes):
     assert cfg["board"] == "shopboard"
     assert cfg["profiles"] == {"driver": "shop", "prompter": "shop-prompter",
                                "reviewer": "shop-reviewer", "scout": "shop-scout",
-                               "keeper": ""}
+                               "keeper": "", "auditor": ""}
     assert cfg["notify"]["enabled"] is False
     assert cfg["notify"]["token_env"] == setup_flow.TOKEN_ENV
     assert cfg["runtimes"]["step"] == "3h"
