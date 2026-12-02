@@ -1876,11 +1876,12 @@ def pause_rows(server) -> list[dict]:
 
 
 def prime_pause_state(server, state=None) -> None:
-    """Посчитать паузу один раз до старта сервера: первый кадр не ждёт сторожа.
+    """Посчитать паузу один раз сразу после старта сервера, в своём потоке.
 
-    Вызывается из `serve`, а не из `make_server`: в тестах снимок остаётся без
-    запусков движка (бюджет `gate.py`), а рабочая панель показывает верную подпись
-    кнопки сразу после перезапуска. Ошибку не поднимаем — сторож повторит.
+    Вызывается из `serve` отдельным потоком, а не из `make_server`: в тестах снимок
+    остаётся без запусков движка (бюджет `gate.py`), а рабочая панель не ждёт расчёт
+    перед первым ответом — иначе холодный кэш проектов держал порт без ответа.
+    Ошибку не поднимаем — сторож повторит.
     """
     state = state or getattr(server, "state")
     try:
@@ -3314,11 +3315,14 @@ def serve(project: Path, host: str = "127.0.0.1", port: int = 8770,
     server_state = getattr(server, "state")
     # Порт известен только после bind: автозагрузка запишет именно его, а не 0.
     server_state.port = int(server.server_address[1])
-    # Первый кадр уже знает про паузу: один расчёт до старта сервера, дальше — сторож.
-    # Иначе кнопка на секунду показывала бы «Остановить после шага» при живой паузе.
-    prime_pause_state(server, server_state)
+    # Сначала отвечаем, потом считаем. Расчёт паузы — это `gate.py --plans` на каждый
+    # проект реестра: на холодном кэше минуты. Пока он шёл до старта сервера, порт был
+    # занят, но никто не отвечал, и панель в браузере выглядела «не открывается»
+    # (02.12.2026). Первый кадр теперь показывает ожидание (`pending`), сторож уточнит.
     thread = threading.Thread(target=server.serve_forever, daemon=True, name="pipeline-ui")
     thread.start()
+    threading.Thread(target=prime_pause_state, args=(server, server_state),
+                     daemon=True, name="pipeline-pause").start()
     watch_updates(server_state)
     watch_pause(server)
     actual_port = server.server_address[1]
