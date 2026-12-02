@@ -275,9 +275,12 @@ class TestStuckCards:
 class TestWatchdogLimits:
     def test_defaults_and_zero(self):
         assert gate.watchdog_limits({}) == {"heartbeat_fresh_minutes": 30,
-                                            "card_deadline_hours": 12}
+                                            "card_deadline_hours": 12,
+                                            "ready_stranded_minutes": 30,
+                                            "run_deadline_grace_minutes": 15}
         assert gate.watchdog_limits({"watchdog": {"card_deadline_hours": 0}}) == {
-            "heartbeat_fresh_minutes": 30, "card_deadline_hours": 0}
+            "heartbeat_fresh_minutes": 30, "card_deadline_hours": 0,
+            "ready_stranded_minutes": 30, "run_deadline_grace_minutes": 15}
 
     def test_equals_loaded_config(self, project: Path, monkeypatch):
         """Ровно то, что видит страж: у диагностики и у тика один порог, а не два."""
@@ -285,7 +288,8 @@ class TestWatchdogLimits:
                                         "card_deadline_hours": "6"})
         loaded = config_mod.load(project)
         assert loaded.watchdog == gate.watchdog_limits(loaded.state) == {
-            "heartbeat_fresh_minutes": 15, "card_deadline_hours": 6}
+            "heartbeat_fresh_minutes": 15, "card_deadline_hours": 6,
+            "ready_stranded_minutes": 30, "run_deadline_grace_minutes": 15}
 
     def test_fractional_hours_truncate_with_one_warning(self, project: Path, monkeypatch,
                                                         capsys):

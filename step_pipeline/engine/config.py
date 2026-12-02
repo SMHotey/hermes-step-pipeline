@@ -141,7 +141,11 @@ DEFAULTS: dict = {
     # heartbeat висящей не считается. `card_deadline_hours = 0` выключает проверку.
     # Мусор в значении (`abc`, `-1`, `null`) — умолчание и WARNING в stderr, а не стоп
     # конвейера: владелец, поправивший ключ руками, не должен останавливать тик проекта.
-    "watchdog": {"heartbeat_fresh_minutes": 30, "card_deadline_hours": 12},
+    # `ready_stranded_minutes` — сколько карточка в `ready` может ждать воркера
+    # (`0` выключает вид); `run_deadline_grace_minutes` — надбавка к лимиту роли, после
+    # которой незавершённая попытка считается зависшей (`0` — без надбавки).
+    "watchdog": {"heartbeat_fresh_minutes": 30, "card_deadline_hours": 12,
+                 "ready_stranded_minutes": 30, "run_deadline_grace_minutes": 15},
     # Пауза по расписанию: окна локального времени ОС, в которые тик не работает.
     # Выключено — поведение проектов не меняется. Интервалов не больше двух: владелец
     # просил два (ночь и обед), а длинный список настраивать руками никто не будет.
@@ -607,6 +611,37 @@ def _watchdog(value: object) -> dict:
             continue
         out[key] = number
     return out
+
+
+#: Вид карточки → роль, чей лимит времени к ней применяется (план 20, S1).
+#: Та же карта, что `gate.BUDGET_CARD_ROLES`: у стража она про бюджет прогонов, здесь —
+#: про предел незавершённой попытки. Паритет двух карт стережёт тест
+#: `tests/engine/test_keeper_zombie.py::test_role_map_matches_gate`; вторая карта не
+#: заводится, потому что «сколько идёт карточка шага» и «сколько ей бюджета» — один вопрос.
+CARD_ROLE_BY_KIND = {
+    "step": "step",
+    "fix": "step",
+    "prompt": "prompt",
+    "promptfix": "prompt",
+    "promptfix-stale": "prompt",
+    "promptreview": "prompt",
+    "review": "review",
+    "rereview": "review",
+}
+
+
+def run_deadline_seconds(runtime_seconds: dict, role: str, grace_minutes: int) -> int:
+    """Предел незавершённой попытки: лимит роли плюс надбавка, в секундах.
+
+    Единственная формула возраста попытки в проекте (план 20, S1): её зовут сканер
+    симптомов, тик (S3) и страж (план 19, S3). Второй такой формулы быть не должно —
+    иначе «зависла ли попытка» получит два ответа. Роли нет в `runtime_seconds` — `0`:
+    порога нет, вид молчит вместо выдуманной находки.
+    """
+    seconds = int((runtime_seconds or {}).get(role) or 0)
+    if seconds <= 0:
+        return 0
+    return seconds + max(0, int(grace_minutes or 0)) * 60
 
 
 def _pause_time(value: object, where: str) -> int:

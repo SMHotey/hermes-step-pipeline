@@ -44,6 +44,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import config as config_mod  # noqa: E402 - модуль рядом
 import state_io  # noqa: E402 - модуль рядом: содержимое замка и живость pid
+import step_metrics  # noqa: E402 - модуль рядом: вид карточки из её ключа
 
 #: Стоп-флаг старше этого возраста — симптом (D2). Ключа конфига нет: план заводит
 #: в `config.py` ровно два ключа для смотрителя и стража, у этого владельца нет.
@@ -73,10 +74,16 @@ KIND_RULES = {
     "version_skew": ("normal", True),
     "skills_drift": ("normal", True),
     "git_dirty": ("low", False),
+    # План 20, S1. `run_no_heartbeat` — незавершённая попытка дольше лимита роли;
+    # `healable` перевернёт S2 вместе с действием `reclaim`: паритет `keeper_heal.ACTIONS`
+    # с множеством healable-видов держит тест, поэтому флаг меняется там, где появляется
+    # действие. `ready_stranded` починки не имеет: claim у карточки в `ready` нет.
+    "run_no_heartbeat": ("high", False),
+    "ready_stranded": ("high", False),
 }
 
 #: Порядок источников в выводе: два прогона отличаются только временем и находками.
-SOURCE_NAMES = ("cron", "board", "stop_flags", "tick_lock", "panel", "git",
+SOURCE_NAMES = ("cron", "board", "attempts", "stop_flags", "tick_lock", "panel", "git",
                 "engine", "version", "skills")
 
 #: Ровно эти три статуса источника (D4): нечитаемый источник — строка, не симптом.
@@ -376,7 +383,7 @@ def _read_cards(con: sqlite3.Connection) -> list[dict]:
     if not {"id", "status"} <= have:
         raise sqlite3.Error("в таблице tasks нет колонок id/status")
     columns = [name for name in ("id", "title", "status", "created_at", "started_at",
-                                 "last_heartbeat_at") if name in have]
+                                 "last_heartbeat_at", "idempotency_key") if name in have]
     rows = [dict(zip(columns, row))
             for row in con.execute("SELECT " + ", ".join(columns) + " FROM tasks")]
     events: dict[str, int] = {}
@@ -394,6 +401,113 @@ def _read_cards(con: sqlite3.Connection) -> list[dict]:
     for card in rows:
         card["last_event"] = events.get(str(card.get("id")), 0)
     return rows
+
+
+def _read_runs(con: sqlite3.Connection) -> dict[str, list[dict]] | None:
+    """Попытки карточек по фактической схеме, порядок — по `started_at` (только чтение).
+
+    Строка без `started_at` остаётся в списке, но `started_at = 0`: возраст по ней
+    не считается, а номер попытки считается — иначе «попытка 1» съехала бы на двойку.
+    Нет таблицы `task_runs` или её колонок — `None`: схема без попыток это не поломка
+    базы, а повод сказать `skipped` с причиной (§4.1). Ошибка чтения — исключение.
+    """
+    have = {row[1] for row in con.execute("PRAGMA table_info(task_runs)")}
+    if not {"task_id", "started_at", "ended_at"} <= have:
+        return None
+    columns = [name for name in ("id", "task_id", "started_at", "ended_at") if name in have]
+    runs: dict[str, list[dict]] = {}
+    for row in con.execute("SELECT " + ", ".join(columns) + " FROM task_runs"):
+        item = dict(zip(columns, row))
+        item["started_at"] = _stamp(item.get("started_at"))
+        item["ended_at"] = _stamp(item.get("ended_at"))
+        runs.setdefault(str(item.get("task_id")), []).append(item)
+    for items in runs.values():
+        items.sort(key=lambda run: (run["started_at"], _stamp(run.get("id"))))
+    return runs
+
+
+def _src_attempts(s: _Scan) -> None:
+    """Зависшая попытка и карточка в `ready` без воркера (план 20, S1).
+
+    Возраст попытки — от `task_runs.started_at` незавершённой строки (`ended_at IS NULL`),
+    а не от последнего события карточки: `claim_extended` и `heartbeat` диспетчера
+    обновляют событие, поэтому зависший цикл с живым heartbeat выглядел бы живым.
+    Возраст `ready` — наоборот, от последнего события: карточку, которую только что
+    вернули в `ready`, видом не называем (Д3).
+
+    Предел берётся из одной формулы `config.run_deadline_seconds` (Д4): своей арифметики
+    источник не держит, иначе «зависла ли попытка» получило бы два ответа.
+    """
+    db = Path(s.cfg.kanban_db)
+    if not db.is_file():
+        s.source("attempts", "skipped", "борды нет")
+        return
+    try:
+        con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
+        try:
+            cards = _read_cards(con)
+            runs = _read_runs(con)
+        finally:
+            con.close()
+    except sqlite3.Error as exc:
+        s.source("attempts", "error", f"борда не читается: {exc}")
+        return
+    if runs is None:
+        s.source("attempts", "skipped", "в борде нет таблицы попыток task_runs")
+        return
+    grace = s.watchdog("run_deadline_grace_minutes")
+    ready_minutes = s.watchdog("ready_stranded_minutes")
+    runtimes = s.cfg.runtime_seconds if isinstance(s.cfg.runtime_seconds, dict) else {}
+    unfinished = zombie = stranded = norole = 0
+    for card in cards:
+        status = str(card.get("status") or "")
+        if status in TERMINAL_STATUSES:
+            continue
+        card_id = str(card.get("id"))
+        items = runs.get(card_id) or []
+        open_runs = [run for run in items if run["ended_at"] <= 0]
+        started = 0
+        number = 0
+        if open_runs:
+            unfinished += 1
+            current = max(open_runs, key=lambda run: run["started_at"])
+            started = current["started_at"]
+            number = items.index(current) + 1
+        elif status == "running":
+            # Строки попытки нет вовсе: единственный случай, когда верим карточке (Ф13).
+            started = _stamp(card.get("started_at"))
+        if started > 0:
+            kind = step_metrics.card_kind(card.get("idempotency_key"))
+            role = config_mod.CARD_ROLE_BY_KIND.get(kind, "")
+            limit = config_mod.run_deadline_seconds(runtimes, role, grace) if role else 0
+            if limit <= 0:
+                norole += 1          # чужой ключ или лимита роли нет — не гадаем (Д5)
+            else:
+                age = s.now - started
+                if age > limit:
+                    zombie += 1
+                    who = (f"попытка {number}, роль {role}" if number
+                           else f"попытка без строки, роль {role}")
+                    tail = ("попытка не завершена" if number
+                            else "строки попытки нет, возраст от старта карточки")
+                    s.add("run_no_heartbeat", card_id,
+                          f"{who}: идёт {_hours(age)} при пределе"
+                          f" {_hours(int(runtimes.get(role) or 0))} + {grace} мин,"
+                          f" карточка {status}, {tail}")
+        if status == "ready" and ready_minutes > 0:
+            last = max(_stamp(card.get("created_at")), _stamp(card.get("started_at")),
+                       _stamp(card.get("last_heartbeat_at")), _stamp(card.get("last_event")))
+            if last > 0 and s.now - last > ready_minutes * 60:
+                stranded += 1
+                title = str(card.get("title") or "")
+                s.add("ready_stranded", card_id,
+                      f"карточка в ready висит {_hours(s.now - last)} без воркера"
+                      f" (порог {ready_minutes} мин): {title[:60]}")
+    detail = (f"карточек {len(cards)}, незавершённых попыток {unfinished}, зависших {zombie},"
+              f" готовых без воркера {stranded}, роль не определена {norole}")
+    if ready_minutes <= 0:
+        detail += "; ready_stranded выключено (ready_stranded_minutes=0)"
+    s.source("attempts", "ok", detail)
 
 
 def _src_stop_flags(s: _Scan) -> None:
@@ -624,6 +738,7 @@ def _files(root: Path) -> list[str]:
 _SOURCES = {
     "cron": _src_cron,
     "board": _src_board,
+    "attempts": _src_attempts,
     "stop_flags": _src_stop_flags,
     "tick_lock": _src_tick_lock,
     "panel": _src_panel,

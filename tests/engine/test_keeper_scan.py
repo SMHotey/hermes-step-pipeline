@@ -605,13 +605,16 @@ def test_format_human_lists_symptoms_and_sources(project: Path, isolated_board) 
 
 def test_watchdog_defaults(project: Path) -> None:
     assert config_mod.load(project).watchdog == {"heartbeat_fresh_minutes": 30,
-                                                "card_deadline_hours": 12}
+                                                "card_deadline_hours": 12,
+                                                "ready_stranded_minutes": 30,
+                                                "run_deadline_grace_minutes": 15}
 
 
 def test_watchdog_garbage_falls_back_with_warning(project: Path, capsys) -> None:
     set_watchdog(project, heartbeat_fresh_minutes="abc", card_deadline_hours=-1)
     cfg = config_mod.load(project)
-    assert cfg.watchdog == {"heartbeat_fresh_minutes": 30, "card_deadline_hours": 12}
+    assert cfg.watchdog == {"heartbeat_fresh_minutes": 30, "card_deadline_hours": 12,
+                            "ready_stranded_minutes": 30, "run_deadline_grace_minutes": 15}
     err = capsys.readouterr().err
     assert "WARNING: watchdog.heartbeat_fresh_minutes" in err
     assert "WARNING: watchdog.card_deadline_hours=-1 — беру 12" in err
@@ -620,7 +623,8 @@ def test_watchdog_garbage_falls_back_with_warning(project: Path, capsys) -> None
 def test_watchdog_zero_and_numeric_string_are_legal(project: Path) -> None:
     set_watchdog(project, heartbeat_fresh_minutes="15", card_deadline_hours=0)
     cfg = config_mod.load(project)
-    assert cfg.watchdog == {"heartbeat_fresh_minutes": 15, "card_deadline_hours": 0}
+    assert cfg.watchdog == {"heartbeat_fresh_minutes": 15, "card_deadline_hours": 0,
+                            "ready_stranded_minutes": 30, "run_deadline_grace_minutes": 15}
 
 
 # ───────────────────────────── отчёт источников ─────────────────────────────
