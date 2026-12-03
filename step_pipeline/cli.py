@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 try:
+    from . import brief as brief_mod
     from . import doctor
     from . import plan_accept
     from . import plan_mode
@@ -18,6 +19,7 @@ try:
     from . import stats
     from . import update
 except ImportError:  # pragma: no cover - отладка файлом
+    import brief as brief_mod  # type: ignore
     import doctor  # type: ignore
     import plan_accept  # type: ignore
     import plan_mode  # type: ignore
@@ -142,6 +144,15 @@ def build_parser(sp: argparse.ArgumentParser) -> None:
     planmode.add_argument("--project", default="")
     planmode.add_argument("--json", action="store_true")
     planmode.set_defaults(handler=cmd_plan_mode)
+
+    start = sub.add_parser("start", help="бриф проекта: интервью и docs/BRIEF.md")
+    start.add_argument("--project", default="", help="каталог проекта")
+    start.add_argument("--answers", default="", help="JSON с ответами (без вопросов)")
+    start.add_argument("--brief", default="", help="готовый файл брифа: проверить и скопировать")
+    start.add_argument("--yes", action="store_true", help="без подтверждения")
+    start.add_argument("--dry-run", action="store_true", help="только показать путь, ничего не писать")
+    start.add_argument("--force", action="store_true", help="перезаписать существующий бриф")
+    start.set_defaults(handler=cmd_start)
 
     upd = sub.add_parser("update", help="проверить GitHub-релиз и обновить плагин")
     upd.add_argument("--check", action="store_true",
@@ -545,6 +556,70 @@ def _print_plan_list(project: Path) -> None:
             print(f"  {number}  {name}")
 
 
+def _print_brief_errors(errors: list[str]) -> None:
+    for error in errors:
+        print(f"ошибка: {error}", file=sys.stderr)
+
+
+def _ask_confirm(question: str) -> bool:
+    """Подтверждение записи: Enter/Y/да — писать; нет терминала — отказ."""
+    try:
+        answer = input(question).strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return False
+    return answer in ("", "y", "yes", "д", "да")
+
+
+def cmd_start(args) -> int:
+    """Бриф проекта: интервью или `--answers`/`--brief` -> `docs/BRIEF.md` (план 21, S1).
+
+    Бриф детерминирован: модуль `brief` ничего не спрашивает у модели и не ходит в сеть.
+    `--dry-run` только печатает путь; существующий бриф перезаписывается лишь с `--force`.
+    """
+    project = _project(args.project)
+    target = brief_mod.brief_path(project)
+    if args.dry_run:
+        print(f"Бриф был бы записан: {target}")
+        if target.exists() and not args.force:
+            print("файл уже есть: без --force команда откажет")
+        return 0
+    try:
+        if args.answers:
+            answers = brief_mod.load_answers(args.answers)
+            text = brief_mod.render_brief(answers)
+            errors = brief_mod.validate_brief(answers)
+        elif args.brief:
+            source = Path(args.brief).expanduser()
+            if not source.is_file():
+                print(f"ошибка: файл брифа не найден: {source}", file=sys.stderr)
+                return 1
+            text = source.read_text(encoding="utf-8")
+            errors = brief_mod.validate_text(text)
+        else:
+            answers = brief_mod.interview()
+            text = brief_mod.render_brief(answers)
+            errors = brief_mod.validate_brief(answers)
+    except brief_mod.BriefError as exc:
+        _print_brief_errors(exc.errors)
+        return 1
+    except OSError as exc:
+        print(f"ошибка: {exc}", file=sys.stderr)
+        return 1
+    if errors:
+        _print_brief_errors(errors)
+        return 1
+    if not args.yes and not _ask_confirm(f"Записать бриф в {target}? [Y/n] "):
+        print("отменено: бриф не записан (для неинтерактивного прогона нужен --yes)")
+        return 1
+    try:
+        path = brief_mod.write_brief(project, text, force=args.force)
+    except brief_mod.BriefError as exc:
+        _print_brief_errors(exc.errors)
+        return 1
+    print(f"Бриф записан: {path}")
+    return 0
+
+
 def _rollout_after_update(as_json: bool) -> dict:
     """Раскатать движок по реестру после замены плагина и напечатать итог по проектам.
 
@@ -678,7 +753,7 @@ def run(args) -> int:
     proj.setup_stdio()
     handler = getattr(args, "handler", None)
     if handler is None:
-        print("команды: setup | status | run | ui | doctor | notify-test | config | plan | "
+        print("команды: setup | start | status | run | ui | doctor | notify-test | config | plan | "
               "plan-mode | audit | update")
         return 0
     try:
@@ -691,3 +766,20 @@ def run(args) -> int:
     except Exception as exc:                                     # noqa: BLE001
         print(f"ошибка: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Точка входа модуля: `python -m step_pipeline.cli start ...` (тот же разбор CLI).
+
+    Нужна, чтобы команды из постановок (`python -m step_pipeline.cli ...`) реально
+    запускались: без неё модуль импортировался и молча завершался с кодом 0.
+    """
+    parser = argparse.ArgumentParser(
+        prog="python -m step_pipeline.cli",
+        description="конвейер шагов — те же подкоманды, что у `hermes pipeline`")
+    build_parser(parser)
+    return run(parser.parse_args(argv))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
