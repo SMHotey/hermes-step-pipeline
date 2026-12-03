@@ -563,6 +563,28 @@ def load_stop(p: Paths) -> dict | None:
     return _read_stop_file(Path(p.stop_file), p.plan_id)
 
 
+def _list_field(value) -> list[str]:
+    """Список строк из поля файла состояния, тип которого не гарантирован.
+
+    Файл состояния — внешние данные: валидный json с неверным типом поля
+    (`hold_steps: 5`) ронял `--plans` целиком — `TypeError: 'int' object is not
+    iterable` (находка F4 круга правок шага 19-S1). Кривой тип читается как пустой
+    список: строка плана остаётся на месте, а не уносит таблицу.
+    """
+    if isinstance(value, str):
+        items: list = [value]
+    elif isinstance(value, (list, tuple, set)):
+        items = list(value)
+    else:
+        return []
+    return sorted({str(item).strip().upper() for item in items if str(item).strip()})
+
+
+def _dict_field(value) -> dict:
+    """Словарь из поля файла состояния при любом типе значения (пара к `_list_field`)."""
+    return dict(value) if isinstance(value, dict) else {}
+
+
 # ───────────────────────────── стоп-флаг ─────────────────────────────
 
 # Закрытый словарь кодов остановки. Код — машинная причина для панели, смотрителя и
@@ -5141,16 +5163,16 @@ def step_attempts(p: Paths, step_id: str, cards: list[dict] | None = None) -> li
 
 def build_ctx(p: Paths) -> dict:
     state = load_state(p)
-    ctx: dict = {"state": state, "stop": load_stop(p), "hold": list(state.get("hold_steps") or []),
+    ctx: dict = {"state": state, "stop": load_stop(p), "hold": _list_field(state.get("hold_steps")),
                  # Счётчик молчаливых повторов карточек после инфраструктурного сбоя
                  # (план 19, S4): ключ `вид:карточка`, значение — сколько раз уже повторили.
-                 "infra_retries": dict(state.get("infra_retries") or {}),
+                 "infra_retries": _dict_field(state.get("infra_retries")),
                  # Ручные круги правок плана из маркера владельца (S1 плана 6): считаются
                  # рядом со стоп-флагом, потому что живут в том же каталоге состояния.
                  "extra_fix_rounds": load_extra_fix_rounds(p),
                  # Шаги, допуск по которым владелец уже снимал: автоматический риск-hold
                  # по ним не ставится повторно (D4).
-                 "released": list(state.get("hold_released") or [])}
+                 "released": _list_field(state.get("hold_released"))}
     ctx["plan_id"] = p.plan_id
     ctx["review_prefix"] = p.review_prefix
     # Файл плана: причина hold обязана ссылаться на раздел плана, а у `decide` нет `Paths`.
@@ -9493,8 +9515,8 @@ def hold_state_change(cfg: config_mod.Config, p: Paths, step: str, add: bool) ->
     if not key:
         return {"ok": False, "error": "укажи шаг: /hold S3"}
     state = load_state(p)
-    hold = {str(item).upper() for item in (state.get("hold_steps") or [])}
-    released = {str(item).upper() for item in (state.get("hold_released") or [])}
+    hold = set(_list_field(state.get("hold_steps")))
+    released = set(_list_field(state.get("hold_released")))
     declared = declared_steps(cfg, p)
     # Уже упомянутый шаг остаётся допустимым: без этого повторный `--unhold` того же
     # шага отвечал бы отказом, а снятие допуска обязано быть идемпотентным.
@@ -10120,7 +10142,7 @@ def run_gate(p: Paths, execute: bool = True, create_card=_create_card,
     # ANCHOR:hold_risk_action — стабильная ссылка для спеки и ревью
     if action == "hold_risk":
         step = decision["data"]
-        hold = {str(item).upper() for item in (state.get("hold_steps") or [])}
+        hold = set(_list_field(state.get("hold_steps")))
         hold.add(str(step["id"]).upper())
         state["hold_steps"] = sorted(hold)
         # Это ДЕЙСТВИЕ, а не простой: при нескольких действиях за тик (max_actions > 1)
@@ -10848,7 +10870,7 @@ def run_gate(p: Paths, execute: bool = True, create_card=_create_card,
             say("⛔ " + fail)
             return result
         key = f"{kind}:{cid}"
-        retries = dict(state.get("infra_retries") or {})
+        retries = _dict_field(state.get("infra_retries"))
         retries[key] = int(retries.get(key) or 0) + 1
         state["infra_retries"] = retries
         save_state(p, state)
@@ -11157,7 +11179,7 @@ def _closed_plan_row(cfg: config_mod.Config, spec: registry.PlanSpec,
         # Шага нет — нет ни следующего шага, ни риска (`plan_view` на закрытом плане).
         "next": "—",
         "risk": "",
-        "hold": sorted({str(h).upper() for h in (state.get("hold_steps") or [])}),
+        "hold": _list_field(state.get("hold_steps")),
         "closed": len(closed),
         "stop": ({**stop, "kind": kind} if stop else None),
         "state": "closed",
@@ -11181,7 +11203,7 @@ def _failed_row(cfg: config_mod.Config, spec: registry.PlanSpec, driven: set[str
     """
     try:
         closed = len(registry.closed_steps(spec, cfg))
-    except (GateError, OSError, ValueError):
+    except Exception:                     # счётчик закрытых — не причина ронять строку
         closed = 0
     return {
         "id": spec.id,
@@ -11238,7 +11260,9 @@ def plans_rows(cfg: config_mod.Config) -> list[dict]:
                     "approval": view["approval"],
                 }
             return row
-        except (GateError, OSError, ValueError) as exc:
+        except Exception as exc:  # любой сбой строки: §4.3 — таблица остаётся целой
+            # Не только `GateError/OSError/ValueError`: валидный json состояния с неверным
+            # типом поля давал `TypeError`, и `plans_rows` падал целиком (находка F4).
             return _failed_row(cfg, spec, driven, exc)
 
     specs = registry.specs(cfg)

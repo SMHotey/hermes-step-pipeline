@@ -95,9 +95,11 @@
   план не вызывает сборщик (подмена счётчиком), открытый — вызывает; строка закрытого плана
   несёт `closed`, `state_label`, `action` как раньше; сбой одного плана не роняет таблицу.
 - Прогон: `python -m pytest tests/engine/test_plans_rows.py -q` → exit 0
-- Готово = `python .pipeline/gate.py --plans --json` на этом проекте (15 планов) укладывается
-  в 1,5 с, все строки на месте (закрытые, остановленные, идущий план 9), а
-  `python -m pytest tests/engine/test_golden_verdicts.py` зелёный без обновления эталонов.
+- Готово = `python .pipeline/gate.py --plans --json` укладывается в действующий порог
+  `0,6 + 1,9 × N` секунды, где N — число открытых планов (03.12.2026: N=5 → 10,1 с;
+  ответ A на Q-1, `docs/reviews/plan-19-questions.md`), все строки на месте (закрытые,
+  остановленные, идущий план 9), а `python -m pytest tests/engine/test_golden_verdicts.py`
+  зелёный без обновления эталонов.
 - Риск: normal
 
 ### S2. Жест владельца не ждёт идущий тик (0.5 дн) `pipeline`

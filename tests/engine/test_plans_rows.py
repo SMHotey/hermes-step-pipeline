@@ -303,12 +303,14 @@ def test_closed_plan_with_broken_state_row_is_stopped(tmp_path: Path, hermes_stu
     monkeypatch.setenv("PIPELINE_REPO", str(root))
     close_plan(root, 1)
     add_plan(root, 2)
+    clean = {str(row["id"]): row for row in gate.plans_rows(config_mod.load(root))}
     Path(root, ".pipeline", "state", "plan_1_state.json").write_text("не json", encoding="utf-8")
     rows = gate.plans_rows(config_mod.load(root))
     by_id = {str(row["id"]): row for row in rows}
     assert by_id["1"]["state"] == "stopped"
     assert "файл состояния не читается" in by_id["1"]["reason"]
-    assert by_id["2"]["state"] != "stopped" or not by_id["2"]["reason"]
+    assert clean["1"]["state"] == "closed"                # до сбоя план был закрыт
+    assert by_id["2"] == clean["2"]                       # второй план не задет (F5)
 
 
 def test_closed_plan_with_leftover_stop_keeps_stop_field(tmp_path: Path, hermes_stub: Path,
@@ -323,3 +325,49 @@ def test_closed_plan_with_leftover_stop_keeps_stop_field(tmp_path: Path, hermes_
     assert row["action"] == {"kind": "none", "text": "закрыт, действий не требуется",
                              "command": ""}
     assert row["stop"] and row["stop"]["kind"] == "owner"
+
+
+def test_wrong_type_state_field_does_not_break_table(tmp_path: Path, hermes_stub: Path,
+                                                     monkeypatch):
+    """Кривой тип поля состояния не роняет таблицу: `hold_steps: 5` читается пустым (F4).
+
+    Живой дефект круга 1: валидный json с числом вместо списка давал `TypeError: 'int'
+    object is not iterable` — и на дешёвой ветке закрытого плана, и на полной сборке
+    открытого. §4.3 постановки обещает «любой сбой на пути строки не выносит таблицу».
+    """
+    root = make_project(tmp_path / "wrong-type", require_prompt=False)
+    monkeypatch.setenv("PIPELINE_REPO", str(root))
+    close_plan(root, 1)                                   # закрытый план — дешёвая ветка
+    add_plan(root, 2)                                     # открытый — полная сборка
+    clean = {str(row["id"]): row for row in gate.plans_rows(config_mod.load(root))}
+    for plan_id in ("1", "2"):
+        Path(root, ".pipeline", "state", f"plan_{plan_id}_state.json").write_text(
+            json.dumps({"hold_steps": 5}), encoding="utf-8")
+    rows = gate.plans_rows(config_mod.load(root))
+    assert [str(row["id"]) for row in rows] == ["1", "2"]
+    by_id = {str(row["id"]): row for row in rows}
+    assert by_id["1"]["state"] == "closed" and by_id["1"]["hold"] == []
+    assert by_id["2"]["state"] == "running" and by_id["2"]["hold"] == []
+    assert by_id == clean                                 # остальные поля те же
+
+
+def test_row_failure_of_any_type_keeps_table(tmp_path: Path, hermes_stub: Path, monkeypatch):
+    """Сбой строки вне прежнего списка исключений тоже не уносит таблицу (F4, §4.3)."""
+    root = make_project(tmp_path / "any-fail", require_prompt=False)
+    monkeypatch.setenv("PIPELINE_REPO", str(root))
+    add_plan(root, 2)
+    real = gate.plan_view
+
+    def broken(cfg, p, driven, cron_ok):
+        if str(p.plan_id) == "2":
+            raise TypeError("'int' object is not iterable")
+        return real(cfg, p, driven, cron_ok)
+
+    monkeypatch.setattr(gate, "plan_view", broken)
+    rows = gate.plans_rows(config_mod.load(root))
+    assert [str(row["id"]) for row in rows] == ["1", "2"]
+    by_id = {str(row["id"]): row for row in rows}
+    assert by_id["1"]["state"] != "stopped"               # соседняя строка цела
+    assert by_id["2"]["state"] == "stopped"
+    assert "int" in by_id["2"]["reason"]
+    assert by_id["2"]["approval"]["state"]                # набор ключей строки полный
