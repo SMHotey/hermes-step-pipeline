@@ -63,6 +63,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import config as config_mod  # noqa: E402 - модуль рядом
 import keeper_scan  # noqa: E402 - модуль рядом: симптомы, живость pid, внешние вызовы
 import state_io  # noqa: E402 - модуль рядом: замок тика
+import step_metrics  # noqa: E402 - модуль рядом: вид карточки из её ключа
 
 # ───────────────────────────── константы шага ─────────────────────────────
 
@@ -85,6 +86,25 @@ REASON_LIVE_TICK = "live_tick"
 REASON_COOLDOWN = "cooldown"
 REASON_LIMIT = "limit"
 REASON_NO_HERMES = "no_hermes"
+#: План 20, S2: политика необратимого действия и три отказа перепроверки по борде.
+REASON_RECLAIM_DISABLED = "reclaim_disabled"
+REASON_FRESH_ATTEMPT = "fresh_attempt"
+REASON_NOTHING_TO_RECLAIM = "nothing_to_reclaim"
+REASON_BOARD_UNREADABLE = "board_unreadable"
+
+#: Ключ политики снятия попытки: `warn` (умолчание) — только уведомлять, `enforce` —
+#: снимать. Читается сырым `cfg.state`: типизированный `_watchdog` знает только числа (Д9).
+RECLAIM_POLICY_KEY = "reclaim_stalled"
+RECLAIM_POLICY_ENFORCE = "enforce"
+
+#: Ключ владельца «сколько починок можно»: явный ноль выключает смотрителя (Д5).
+MAX_ACTIONS_KEY = "max_actions"
+
+#: Подсказка владельцу для вида вне белого списка: у карточки в `ready` claim нет.
+KIND_HINTS = {
+    "ready_stranded": ("claim у карточки в ready нет, снимать нечего:"
+                       " проверить диспетчер, `hermes gateway restart`"),
+}
 
 #: Белый список — единственный источник права на действие: вид → действие.
 #: Ключи обязаны совпадать с `healable=True` в `keeper_scan.KIND_RULES`; соответствие
@@ -200,6 +220,9 @@ class HealState:
     commit: str | None = None
     #: D7: обновление одно на прогон — исход первого вызова делится на всю группу.
     upgrade: tuple[str, str] | None = field(default=None)
+    #: План 20, S2: замер возраста попытки по борде — один на прогон и адрес карточки.
+    #: Им пользуются отчёт действия и текст `--reason`: второго чтения борды нет (Д2).
+    measure: dict = field(default_factory=dict)
 
     @property
     def dry_run(self) -> bool:
@@ -284,20 +307,125 @@ def live_tick_pid(state_dir) -> int:
     return pid if pid > 0 and keeper_scan._alive(pid) else 0
 
 
+def _raw_state(cfg: config_mod.Config) -> dict:
+    """Сырой `pipeline.json`: ключи, которых нет в типизированном `Config` (Ф8, Ф11)."""
+    return cfg.state if isinstance(cfg.state, dict) else {}
+
+
+def _reclaim_policy(cfg: config_mod.Config) -> str:
+    """`watchdog.reclaim_stalled` сырым словарём: `enforce` или всё остальное (Д9)."""
+    watchdog = _raw_state(cfg).get("watchdog")
+    if not isinstance(watchdog, dict):
+        return ""
+    value = watchdog.get(RECLAIM_POLICY_KEY)
+    return value.strip().lower() if isinstance(value, str) else ""
+
+
+def _heals_disabled(cfg: config_mod.Config) -> bool:
+    """Явный ноль `max_actions` — «починки выключены» (Д5).
+
+    Проверяется значение ключа, а не `_int`: `_int(None) == 0`, и отсутствие ключа
+    выключило бы починки всем проектам. `true`/`false` и мусор — прежнее поведение.
+    """
+    value = _raw_state(cfg).get(MAX_ACTIONS_KEY)
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return value == 0
+    if isinstance(value, str):
+        return value.strip() == "0"
+    return False
+
+
+def _measure_attempt(symptom: dict, state: HealState) -> tuple[dict | None, str, str]:
+    """Возраст текущей попытки по борде в момент действия (Д2).
+
+    Возврат — `(замер, код причины, пояснение)`. Замер `None` значит «действовать
+    нельзя»; код называет, почему:
+
+    * `board_unreadable` — борды нет, она не читается или роль/предел не определились:
+      возраст проверить нечем, слепое снятие запрещено;
+    * `nothing_to_reclaim` — карточки нет на борде либо попытка завершена, а карточка
+      не `running`;
+    * `fresh_attempt` — возраст не больше предела роли: попытка жива, не трогаю.
+
+    Замер `{card, number, age, limit}` переиспользуется строкой действия и `--reason`.
+    """
+    cfg = state.cfg
+    address = str(symptom.get("address") or "")
+    db = Path(cfg.kanban_db)
+    if not db.is_file():
+        return None, REASON_BOARD_UNREADABLE, f"борды нет: {db}"
+    try:
+        con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
+        try:
+            cards = keeper_scan._read_cards(con)
+            runs = keeper_scan._read_runs(con)
+        finally:
+            con.close()
+    except sqlite3.Error as exc:
+        return None, REASON_BOARD_UNREADABLE, f"борда не читается ({db}): {exc}"
+    card = next((item for item in cards if str(item.get("id")) == address), None)
+    if card is None:
+        return None, REASON_NOTHING_TO_RECLAIM, f"карточки {address} нет на борде"
+    items = (runs or {}).get(address) or []
+    open_runs = [run for run in items if _stamp(run.get("ended_at")) <= 0]
+    started = 0
+    number = 0
+    if open_runs:
+        current = max(open_runs, key=lambda run: (_stamp(run.get("started_at")),
+                                                  _stamp(run.get("id"))))
+        started = _stamp(current.get("started_at"))
+        number = items.index(current) + 1
+    elif str(card.get("status") or "") == "running":
+        started = _stamp(card.get("started_at"))     # строки попытки нет, карточка идёт
+    else:
+        status = str(card.get("status") or "?")
+        return (None, REASON_NOTHING_TO_RECLAIM,
+                f"карточка {address} в статусе {status}: незавершённой попытки нет")
+    kind = step_metrics.card_kind(card.get("idempotency_key"))
+    role = config_mod.CARD_ROLE_BY_KIND.get(kind, "")
+    runtimes = cfg.runtime_seconds if isinstance(cfg.runtime_seconds, dict) else {}
+    grace = _int((cfg.watchdog or {}).get("run_deadline_grace_minutes"))
+    limit = config_mod.run_deadline_seconds(runtimes, role, grace) if role else 0
+    if started <= 0 or limit <= 0:
+        return (None, REASON_BOARD_UNREADABLE,
+                f"возраст попытки {address} проверить нечем: роль {role or '?'},"
+                f" предел {limit}")
+    age = max(0.0, state.now - started)
+    measure = {"card": address, "number": number, "age": age, "limit": limit}
+    if age <= limit:
+        return (None, REASON_FRESH_ATTEMPT,
+                f"попытка {number or 'без строки'} идёт {keeper_scan._hours(age)}"
+                f" при пределе {keeper_scan._hours(limit)} — не трогаю")
+    return measure, "", ""
+
+
 def guard(symptom: dict, state: HealState) -> tuple[str, str] | None:
     """Предохранители до действия: `(код причины, пояснение)` или `None`, если можно.
 
-    Порядок один и тот же в dry-run и в apply: `off` → белый список → живой тик →
-    кулдаун → лимит. Проверка CLI (`no_hermes`) стоит не здесь, а внутри действия:
-    dry-run ничего не запускает, и отсутствие `hermes` ему безразлично.
+    Порядок один и тот же в dry-run и в apply: `off` → белый список → выключенные
+    починки (`max_actions: 0`) → политика `reclaim_stalled` → живой тик → кулдаун →
+    лимит → перепроверка возраста по борде. Проверка CLI (`no_hermes`) стоит не здесь,
+    а внутри действия: dry-run ничего не запускает, и отсутствие `hermes` ему безразлично.
     """
     if state.mode == "off":
         return REASON_OFF, (f"kill-switch: {OFF_MARKER} в каталоге состояния —"
                             " починки выключены владельцем")
     kind = str(symptom.get("kind") or "")
     if kind not in ACTIONS:
+        hint = KIND_HINTS.get(kind)
+        if hint:
+            return REASON_BLACKLIST, hint
         return REASON_BLACKLIST, (f"вид {kind or '?'} вне белого списка починок:"
                                   f" {', '.join(sorted(ACTIONS))}")
+    if _heals_disabled(state.cfg):
+        return REASON_LIMIT, "починки выключены: max_actions=0"
+    if kind == "run_no_heartbeat" and _reclaim_policy(state.cfg) != RECLAIM_POLICY_ENFORCE:
+        plan = plan_action("reclaim_card", state, str(symptom.get("address") or ""))
+        return (REASON_RECLAIM_DISABLED,
+                f"{RECLAIM_POLICY_KEY} не enforce (умолчание warn): только уведомляю;"
+                f" команда для человека: {plan.command}")
     pid = live_tick_pid(state.state_dir)
     if pid:
         return REASON_LIVE_TICK, f"тик идёт: {state_io.LOCK_NAME} держит живой pid {pid}"
@@ -312,6 +440,11 @@ def guard(symptom: dict, state: HealState) -> tuple[str, str] | None:
     if heals >= MAX_HEALS_PER_HOUR:
         return REASON_LIMIT, (f"лимит починок {MAX_HEALS_PER_HOUR}/час исчерпан:"
                               f" за час запущено {heals}")
+    if kind == "run_no_heartbeat":
+        measure, reason, detail = _measure_attempt(symptom, state)
+        if measure is None:
+            return reason, detail
+        state.measure[str(measure["card"])] = measure
     return None
 
 
@@ -368,9 +501,16 @@ def plan_action(action: str, state: HealState, address: str = "") -> Plan:
     if action == "lock_clear":
         return Plan()
     if action == "reclaim_card":
+        measure = state.measure.get(address) or {}
+        if measure:
+            tail = (f"попытка {measure['number'] or 'без строки'} идёт"
+                    f" {keeper_scan._hours(measure['age'])} при пределе"
+                    f" {keeper_scan._hours(measure['limit'])}")
+        else:
+            tail = "попытка без heartbeat дольше лимита роли"
         argv = [state.hermes, "kanban", "--board", str(state.cfg.board or ""),
                 "reclaim", address, "--reason",
-                f"смотритель: попытка без heartbeat дольше лимита роли ({state.mode})"]
+                f"смотритель: {tail} ({state.mode})"]
         return Plan(command=" ".join(argv), argv=argv)
     if action == "panel_restart":
         host, port = panel_target(state.cfg)
@@ -428,19 +568,35 @@ def restart_panel(state: HealState, plan: Plan) -> tuple[str, str]:
     return "ok", f"панель отвечает на {plan.host}:{plan.port}"
 
 
-def reclaim_card(state: HealState, plan: Plan) -> tuple[str, str]:
+def reclaim_card(state: HealState, plan: Plan, address: str = "") -> tuple[str, str, int | None]:
     """Снять зависшую попытку карточки: `hermes kanban reclaim <id>`.
 
     Смотритель лечит только вид `run_no_heartbeat` — попытку, которая идёт дольше
     лимита роли и молчит дольше надбавки. Снятие claim возвращает карточку в очередь
     диспетчера; работа не переписывается, следующая попытка идёт тем же контрактом.
+
+    Возврат — `(результат, деталь, код возврата)`: код едет отдельным полем отчёта,
+    а `detail` называет id, возраст попытки из замера по борде и хвост вывода.
+    Ошибка команды — строка `failed`, а не исключение: проход продолжается.
     """
+    card_id = address or (plan.argv[plan.argv.index("reclaim") + 1]
+                          if "reclaim" in plan.argv else "")
+    measure = state.measure.get(card_id) or {}
+    age_value = measure.get("age")
+    age = keeper_scan._hours(float(age_value)) if isinstance(age_value, (int, float)) \
+        else "неизвестен"
     res = _call(state, plan.argv)
     if res is None:
-        return "failed", "не смог запустить hermes kanban reclaim"
+        return "failed", f"карточка {card_id}: hermes kanban reclaim не запустился", None
     if res.returncode != 0:
-        return "failed", f"kanban reclaim вышел с {res.returncode}: {_tail(res)}"
-    return "ok", "попытка освобождена, карточка вернётся в очередь"
+        return ("failed",
+                f"карточка {card_id}: kanban reclaim вышел с {res.returncode},"
+                f" возраст {age}: {_tail(res)}",
+                int(res.returncode))
+    detail = f"карточка {card_id}: попытка освобождена, возраст {age}, код 0"
+    if (res.stdout or "").strip() or (res.stderr or "").strip():
+        detail += f": {_tail(res)}"
+    return "ok", detail, 0
 
 
 def upgrade_engine(state: HealState, plan: Plan) -> tuple[str, str, bool]:
@@ -508,6 +664,9 @@ def _record(symptom: dict) -> dict:
         "reason": "",
         "detail": "",
         "command": "",
+        # Код возврата внешней команды: у строки действия — целое, у прочих — отсутствие
+        # кода (`None`), чтобы поле было у каждой строки (план 20, S2, Д7).
+        "returncode": None,
     }
 
 
@@ -723,7 +882,8 @@ def heal_one(symptom: dict, state: HealState) -> dict:
     elif action == "panel_restart":
         status, detail = restart_panel(state, plan)
     elif action == "reclaim_card":
-        status, detail = reclaim_card(state, plan)
+        status, detail, record["returncode"] = reclaim_card(
+            state, plan, str(record.get("address") or ""))
     else:
         status, detail, ran = upgrade_engine(state, plan)
     record.update(status=status, detail=detail)

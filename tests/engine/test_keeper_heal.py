@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sqlite3
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -154,6 +155,48 @@ def journal_lines(project: Path) -> list[dict]:
     return keeper_heal.read_journal(state_dir(project))
 
 
+def write_reclaim_board(project: Path, monkeypatch, card_id: str = "t_zombie",
+                        age_hours: float = 5.0) -> Path:
+    """Борда стенда с незавершённой попыткой и `PIPELINE_KANBAN_DB` до `config.load`.
+
+    Перепроверка возраста (план 20, S2) читает борду в момент действия: без борды
+    стенда та же проверка отказала бы `board_unreadable`, и тест доказывал бы отказ,
+    а не снятие.
+    """
+    db = Path(project) / "kanban_stand.db"
+    con = sqlite3.connect(db)
+    try:
+        con.executescript(
+            "CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT, status TEXT,"
+            " created_at INTEGER, started_at INTEGER, last_heartbeat_at INTEGER,"
+            " idempotency_key TEXT);"
+            "CREATE TABLE task_events (task_id TEXT, run_id TEXT, kind TEXT, payload TEXT,"
+            " created_at INTEGER);"
+            "CREATE TABLE task_runs (id INTEGER PRIMARY KEY, task_id TEXT, status TEXT,"
+            " started_at INTEGER, ended_at INTEGER, last_heartbeat_at INTEGER);")
+        started = int(NOW - age_hours * 3600)
+        con.execute("INSERT INTO tasks (id, title, status, created_at, started_at,"
+                    " last_heartbeat_at, idempotency_key) VALUES (?,?,?,?,?,?,?)",
+                    (card_id, "Зависшая попытка", "running", started - 3600, started, 0,
+                     "planloop:20:S1:step"))
+        con.execute("INSERT INTO task_runs (id, task_id, status, started_at, ended_at,"
+                    " last_heartbeat_at) VALUES (?,?,?,?,?,?)",
+                    (1, card_id, "running", started, None, 0))
+        con.commit()
+    finally:
+        con.close()
+    monkeypatch.setenv("PIPELINE_KANBAN_DB", str(db))
+    return db
+
+
+def enforce_reclaim(project: Path) -> Path:
+    """`watchdog.reclaim_stalled: enforce` — право снимать зависшую попытку (S2)."""
+    data = json.loads((Path(project) / "pipeline.json").read_text(encoding="utf-8"))
+    watchdog = dict(data.get("watchdog") or {})
+    watchdog["reclaim_stalled"] = "enforce"
+    return set_config(project, watchdog=watchdog)
+
+
 def seed_journal(project: Path, lines: list) -> Path:
     """Положить строки в журнал напрямую: словари или сырой текст (мусор)."""
     path = keeper_heal.journal_path(state_dir(project))
@@ -257,12 +300,16 @@ def test_actions_cover_every_healable_kind() -> None:
                                                  "engine_upgrade", "reclaim_card"}
 
 
-def test_run_without_heartbeat_is_reclaimed(project: Path) -> None:
+def test_run_without_heartbeat_is_reclaimed(project: Path, monkeypatch) -> None:
     """`run_no_heartbeat` в apply: одна команда `kanban reclaim` и строка журнала.
 
     Смотритель не переписывает работу шага: он снимает claim зависшей попытки, и
-    борда сама вернёт карточку в очередь (план 20, S2).
+    борда сама вернёт карточку в очередь (план 20, S2). Стенд приведён к новому
+    предохранителю: своя борда с карточкой `running` и попыткой 5 ч, ключом шага и
+    `watchdog.reclaim_stalled: enforce` — без них перепроверка возраста отказала бы.
     """
+    enforce_reclaim(project)
+    write_reclaim_board(project, monkeypatch)
     cfg = config_mod.load(project)
     confirm(project)
     run = FakeRun()
@@ -270,6 +317,7 @@ def test_run_without_heartbeat_is_reclaimed(project: Path) -> None:
                                         "попытка идёт 5 ч при лимите 3 ч")], run=run)
     entry = item(result, "run_no_heartbeat")
     assert entry["status"] == "ok" and entry["action"] == "reclaim_card"
+    assert entry["returncode"] == 0
     commands = run.commands("reclaim")
     assert len(commands) == 1
     assert commands[0][:7] == ["hermes", "kanban", "--board", str(cfg.board),
