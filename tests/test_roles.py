@@ -95,6 +95,29 @@ def test_plan_authoring_skill_has_planning_mode_protocol():
     assert "plan-mode on" in section, "не сказано, какой командой включить режим"
 
 
+def test_plan_authoring_skill_has_brief_mode():
+    """T12: в скилле есть режим «бриф → план» с протоколом и проверкой черновика."""
+    skill = ROLES / "pipeline-plan-authoring" / "SKILL.md"
+    text = skill.read_text(encoding="utf-8")
+    assert "## Режим «бриф → план»" in text, "нет раздела режима «бриф → план»"
+    section = text.split("## Режим «бриф → план»", 1)[1].split("\n## ", 1)[0]
+    for anchor in ("docs/BRIEF.md", "docs/PLAN-FORMAT.md", "docs/CONSTITUTION.md",
+                   "drafts/", "plan --check", "Допущения"):
+        assert anchor in section, f"в разделе режима нет {anchor!r}"
+    assert "бриф" in top_level(skill).get("description", ""), \
+        "description во frontmatter не упоминает бриф"
+
+
+def test_roles_readme_mentions_brief_mode():
+    """T13: строка роли в README называет режим и каталог черновиков."""
+    text = (ROLES / "README.md").read_text(encoding="utf-8")
+    rows = [line for line in text.splitlines()
+            if line.startswith("|") and "`pipeline-plan-authoring`" in line]
+    assert len(rows) == 1, "строка роли `pipeline-plan-authoring` должна быть одна"
+    assert "бриф → план" in rows[0], "строка README не называет режим «бриф → план»"
+    assert "docs/plans/drafts/" in rows[0], "строка README не называет каталог черновиков"
+
+
 def test_reviewer_skill_requires_recommendations_section():
     """Раздел рекомендаций обязан ехать в комплекте: .hermes/ в gitignore."""
     text = (ROLES / "pipeline-reviewer" / "SKILL.md").read_text(encoding="utf-8")

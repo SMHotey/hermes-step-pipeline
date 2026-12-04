@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 try:
+    from . import architect
     from . import brief as brief_mod
     from . import doctor
     from . import plan_accept
@@ -20,6 +21,7 @@ try:
     from . import stats
     from . import update
 except ImportError:  # pragma: no cover - отладка файлом
+    import architect  # type: ignore
     import brief as brief_mod  # type: ignore
     import doctor  # type: ignore
     import plan_accept  # type: ignore
@@ -158,6 +160,8 @@ def build_parser(sp: argparse.ArgumentParser) -> None:
     start.add_argument("--yes", action="store_true", help="без подтверждения")
     start.add_argument("--dry-run", action="store_true", help="только показать путь, ничего не писать")
     start.add_argument("--force", action="store_true", help="перезаписать существующий бриф")
+    start.add_argument("--plan", action="store_true",
+                       help="заказать карточку автора плана по готовому брифу")
     start.set_defaults(handler=cmd_start)
 
     upd = sub.add_parser("update", help="проверить GitHub-релиз и обновить плагин")
@@ -612,13 +616,58 @@ def _cmd_start_scaffold(args) -> int:
     return 0
 
 
+def _cmd_start_plan(args, project: Path) -> int:
+    """Ветка `--plan`: заказать карточку автора плана по готовому брифу (план 21, S3).
+
+    Бриф здесь только читается: `--plan` не пишет и не перезаписывает `docs/BRIEF.md`.
+    `--answers` с `--plan` — ошибка использования (код 2): интервью и заказ карточки
+    это две разные команды, и смешивать их значило бы молча игнорировать ответы.
+    `--dry-run` печатает путь брифа, ключ и профиль, ничего не заказывая — и без брифа
+    тоже код 0, потому что ничего не пишется и не заказывается.
+    """
+    if getattr(args, "answers", ""):
+        print("ошибка: --answers не сочетается с --plan — сначала запиши бриф "
+              "(`hermes pipeline start --answers <json>`), потом закажи карточку "
+              "(`hermes pipeline start --plan`)", file=sys.stderr)
+        return 2
+    brief_file = ""
+    if getattr(args, "brief", ""):
+        source = Path(args.brief).expanduser()
+        if not source.is_file():
+            print(f"ошибка: файл брифа не найден: {source}", file=sys.stderr)
+            return 1
+        try:
+            brief_file = source.read_text(encoding="utf-8")
+        except OSError as exc:
+            print(f"ошибка: файл брифа не прочитан: {exc}", file=sys.stderr)
+            return 1
+    if getattr(args, "dry_run", False):
+        cfg = proj.read_config(project)
+        brief_path = Path(args.brief).expanduser() if getattr(args, "brief", "") \
+            else brief_mod.brief_path(project)
+        print(f"Бриф: {brief_path}")
+        print(f"Ключ: {architect.card_key(project)}")
+        print(f"Профиль: {architect.driver_profile(cfg)}")
+        return 0
+    result = architect.order(project, brief=brief_file or None)
+    if not result.get("ok"):
+        print(f"ошибка: {result.get('error')}", file=sys.stderr)
+        return 1
+    print(f"Карточка плана: {result.get('card')}")
+    print(f"Ключ: {result.get('key')}")
+    return 0
+
+
 def cmd_start(args) -> int:
     """Бриф проекта: интервью или `--answers`/`--brief` -> `docs/BRIEF.md` (план 21, S1).
 
     Бриф детерминирован: модуль `brief` ничего не спрашивает у модели и не ходит в сеть.
     `--dry-run` только печатает путь; существующий бриф перезаписывается лишь с `--force`.
     Ветка `--scaffold` идёт первой: каркас ставится в пустой каталог, проекта не требуя.
+    Ветка `--plan` идёт до записи брифа: она бриф только читает (план 21, S3).
     """
+    if getattr(args, "plan", False):
+        return _cmd_start_plan(args, _project(args.project))
     if getattr(args, "scaffold", ""):
         return _cmd_start_scaffold(args)
     project = _project(args.project)
