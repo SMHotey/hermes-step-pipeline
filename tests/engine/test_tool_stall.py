@@ -304,3 +304,17 @@ def test_clean_attempt_hides_rule(project: Path):
     path.write_text(path.read_text(encoding="utf-8")
                     + json.dumps(clean, ensure_ascii=False) + "\n", encoding="utf-8")
     assert "ПРАВИЛО МЕТОДА" not in gate.step_card_body(p, MIN_STEP)
+
+
+def test_wrong_type_stall_reported_does_not_crash(stand: Path):
+    """Кривой тип `stall_reported` читается пустым списком, а не роняет тик (F11, 19-S1).
+
+    Файл состояния — внешние данные: `stall_reported: 5` давал `TypeError: 'int' object
+    is not iterable` ещё до разбора строк метрики. Отметки — идентификаторы прогонов,
+    поэтому порядок и регистр сохраняются (в отличие от `_list_field`).
+    """
+    cfg = config_mod.load(stand)
+    p = gate.resolve_paths(cfg, "1")
+    state = {"stall_reported": 5}
+    assert gate.report_stalls(p, {"step": {"id": "S1"}, "state": state}) == 0
+    assert state == {"stall_reported": 5}               # кривое поле не переписано

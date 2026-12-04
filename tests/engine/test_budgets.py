@@ -586,3 +586,15 @@ def test_budget_does_not_sum_run_from_neighbour_section(project: Path, clean_env
     assert any(text.startswith("шаг —: таймаут прогона 1800 с") for text in errors), errors
     assert not any("шаг S1" in text and "step_runs.budget" in text for text in errors), errors
 
+
+
+def test_wrong_type_budget_reported_does_not_crash(tick_stand: Path, monkeypatch):
+    """Кривой тип `budget_reported` читается пустым: стоп по бюджету, а не `TypeError` (F11)."""
+    sent: list[str] = []
+    monkeypatch.setattr(gate, "_comment",
+                        lambda paths, card_id, text: sent.append(card_id) or True)
+    state = {"budget_reported": 5}
+    budget = {"over": "calls", "card": "t_step01", "run_id": "r-77", "attempt": 1}
+    assert gate.budget_notice(project_paths(tick_stand), {"state": state}, budget) is True
+    assert sent == ["t_step01"]
+    assert state["budget_reported"] == ["r-77"]

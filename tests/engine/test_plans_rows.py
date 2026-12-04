@@ -371,3 +371,29 @@ def test_row_failure_of_any_type_keeps_table(tmp_path: Path, hermes_stub: Path, 
     assert by_id["2"]["state"] == "stopped"
     assert "int" in by_id["2"]["reason"]
     assert by_id["2"]["approval"]["state"]                # набор ключей строки полный
+
+
+@pytest.mark.parametrize("exc,expected", [(ValueError(""), "ValueError"),
+                                          (gate.GateError(""), "GateError")])
+def test_failed_row_reason_names_exception_type(tmp_path: Path, hermes_stub: Path,
+                                                monkeypatch, exc: Exception, expected: str):
+    """Пустое сообщение исключения не оставляет строку без причины: имя класса (F15).
+
+    `str(exc)` у `raise ValueError("")` пуст, и строка остановленного плана приходила без
+    причины. Обе ветки сбоя (`plan_view` ловит `GateError`, `plans_rows` — остальное)
+    отдают имя класса, а не пустую строку.
+    """
+    root = make_project(tmp_path / f"empty-{expected}", require_prompt=False)
+    monkeypatch.setenv("PIPELINE_REPO", str(root))
+    add_plan(root, 2)
+    real = gate.plan_view
+
+    def broken(cfg, p, driven, cron_ok):
+        if str(p.plan_id) == "2":
+            raise exc
+        return real(cfg, p, driven, cron_ok)
+
+    monkeypatch.setattr(gate, "plan_view", broken)
+    row = next(item for item in rows(root) if str(item["id"]) == "2")
+    assert row["state"] == "stopped"
+    assert row["reason"] == expected

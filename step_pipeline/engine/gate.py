@@ -585,6 +585,25 @@ def _dict_field(value) -> dict:
     return dict(value) if isinstance(value, dict) else {}
 
 
+def _reported_field(value) -> list[str]:
+    """Хвост отметок из поля состояния, тип которого не гарантирован.
+
+    Пара к `_list_field`, но без сортировки и верхнего регистра: отметки `stall_reported`,
+    `artifact_reported`, `budget_reported` — это идентификаторы прогонов и карточек, и
+    порядок в хвосте несёт смысл (обрезка `[-N:]` оставляет последние). `_list_field` с
+    сортировкой и `upper()` здесь сломала бы и узнавание повтора, и выбор хвоста.
+    Кривой тип (`stall_reported: 5`) читается пустым списком, а не `TypeError` в тике
+    (тот же класс, что F4 шага 19-S1: файл состояния — внешние данные).
+    """
+    if isinstance(value, str):
+        items: list = [value]
+    elif isinstance(value, (list, tuple)):
+        items = list(value)
+    else:
+        return []
+    return [str(item) for item in items]
+
+
 # ───────────────────────────── стоп-флаг ─────────────────────────────
 
 # Закрытый словарь кодов остановки. Код — машинная причина для панели, смотрителя и
@@ -8037,7 +8056,7 @@ def report_stalls(p: Paths, ctx: dict) -> int:
     state = ctx.get("state")
     if not step_id or not isinstance(state, dict):
         return 0
-    reported = [str(item) for item in (state.get("stall_reported") or [])]
+    reported = _reported_field(state.get("stall_reported"))
     sent = 0
     for row in step_metrics.read_rows(step_metrics.metrics_path(p.cfg)):
         if not isinstance(row, dict) or not row.get("stall"):
@@ -8129,7 +8148,7 @@ def artifact_first_hook(p: Paths, ctx: dict, say=None) -> dict | None:
     card_id = str(report.get("card") or "")
     if not isinstance(state, dict) or not card_id:
         return None
-    reported = [str(item) for item in (state.get("artifact_reported") or [])]
+    reported = _reported_field(state.get("artifact_reported"))
     if card_id in reported:
         return None
     _comment(p, card_id, report["text"])
@@ -8300,7 +8319,7 @@ def budget_notice(p: Paths, ctx: dict, budget: dict) -> bool:
     state = ctx.get("state")
     if over not in ("calls", "tokens") or not card_id or not isinstance(state, dict):
         return False
-    reported = [str(item) for item in (state.get("budget_reported") or [])]
+    reported = _reported_field(state.get("budget_reported"))
     if run_id and run_id in reported:
         return False
     text = (f"{budget_over_line(budget)}; попытка {budget.get('attempt')}, "
@@ -11038,6 +11057,17 @@ def _approval_of(cfg: config_mod.Config, spec: registry.PlanSpec) -> dict:
         return {}
 
 
+def _exc_reason(exc: Exception) -> str:
+    """Причина сбоя строки плана с именем класса исключения.
+
+    `str(exc)` пуст у исключения с пустым сообщением (`raise TypeError("")`) — строка
+    остановленного плана оставалась без причины. Имя класса делает её непустой всегда
+    (стилистическая находка F15 шага 19-S1); у обычного исключения текст тот же, что был.
+    """
+    text = str(exc).strip()
+    return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
+
+
 def _approval_badge(approval_state: dict | None) -> dict:
     """Бейдж утверждения строки плана — один на все ветки `plans_rows` (19-S1).
 
@@ -11070,7 +11100,7 @@ def plan_view(cfg: config_mod.Config, p: Paths, driven: set[str], cron_ok: bool)
         # Набор ключей — как у рабочей ветки: `plans_rows` читает `approval`, и без него
         # один битый файл состояния ронял всю таблицу (`KeyError`, 19-S1).
         return {"state": "stopped", "state_label": STATE_LABELS["stopped"],
-                "reason": str(exc), "note": "",
+                "reason": _exc_reason(exc), "note": "",
                 "action": {"kind": "tick", "text": TICK_ACTION_TEXT, "command": run_cmd},
                 "next": "—", "risk": "", "hold": [], "stop": None,
                 "approval": _approval_badge(_approval_of(cfg, p.spec))}
@@ -11216,7 +11246,7 @@ def _failed_row(cfg: config_mod.Config, spec: registry.PlanSpec, driven: set[str
         "stop": None,
         "state": "stopped",
         "state_label": STATE_LABELS["stopped"],
-        "reason": str(exc),
+        "reason": _exc_reason(exc),
         "note": "",
         "action": {"kind": "tick", "text": TICK_ACTION_TEXT,
                    "command": f"python .pipeline/gate.py --plan {spec.id} --run"},

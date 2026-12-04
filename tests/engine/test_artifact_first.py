@@ -391,3 +391,15 @@ def test_hook_failure_does_not_break_tick(stand: Path, hermes_stub: Path, monkey
     assert result["decision"]["action"] == "idle", result["decision"]
     assert artifact_comments(hermes_stub) == []
     assert not any("артефакта нет" in text for text in said)
+
+
+def test_wrong_type_artifact_reported_does_not_crash(stand: Path, hermes_stub: Path):
+    """Кривой тип `artifact_reported` читается пустым: хук пишет строку, а не падает (F11)."""
+    write_prompt(stand)
+    seed_card(hermes_stub)
+    state = {"artifact_reported": 5}
+    report = gate.artifact_first_hook(paths(stand), ctx([live_card()], state=state),
+                                     lambda _text: None)
+    assert report is not None
+    assert len(artifact_comments(hermes_stub)) == 1
+    assert state["artifact_reported"] == ["t_art1"]
