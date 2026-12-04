@@ -15,6 +15,7 @@ try:
     from . import plan_mode
     from . import project as proj
     from . import rollout
+    from . import scaffold as scaffold_mod
     from . import setup_flow, snapshot as snap, telegram
     from . import stats
     from . import update
@@ -25,6 +26,7 @@ except ImportError:  # pragma: no cover - отладка файлом
     import plan_mode  # type: ignore
     import project as proj  # type: ignore
     import rollout  # type: ignore
+    import scaffold as scaffold_mod  # type: ignore
     import setup_flow  # type: ignore
     import snapshot as snap  # type: ignore
     import telegram  # type: ignore
@@ -149,6 +151,10 @@ def build_parser(sp: argparse.ArgumentParser) -> None:
     start.add_argument("--project", default="", help="каталог проекта")
     start.add_argument("--answers", default="", help="JSON с ответами (без вопросов)")
     start.add_argument("--brief", default="", help="готовый файл брифа: проверить и скопировать")
+    start.add_argument("--scaffold", default="", metavar="ПУТЬ",
+                       help="каталог каркаса: пустой проект с тестами, линтером и CI")
+    start.add_argument("--name", default=None,
+                       help="имя проекта каркаса (по умолчанию — имя каталога назначения)")
     start.add_argument("--yes", action="store_true", help="без подтверждения")
     start.add_argument("--dry-run", action="store_true", help="только показать путь, ничего не писать")
     start.add_argument("--force", action="store_true", help="перезаписать существующий бриф")
@@ -570,12 +576,51 @@ def _ask_confirm(question: str) -> bool:
     return answer in ("", "y", "yes", "д", "да")
 
 
+SCAFFOLD_CONFLICTS = (("answers", "--answers"), ("brief", "--brief"), ("force", "--force"))
+
+
+def _cmd_start_scaffold(args) -> int:
+    """Ветка `start --scaffold`: каркас ставится ДО поиска проекта (план 21, S2).
+
+    Проект не ищется вовсе — ни `--project`, ни `configured_project_root`, ни `find_project`:
+    иначе в каталоге без `pipeline.json` команда кончалась бы `ProjectNotFound` и кодом 2
+    «Установи конвейер: `hermes pipeline setup`» вместо каркаса.
+    """
+    conflicts = [flag for attr, flag in SCAFFOLD_CONFLICTS if getattr(args, attr, None)]
+    if conflicts:
+        print(f"ошибка: каркас и бриф — разные запуски; {' и '.join(conflicts)} с --scaffold "
+              "несовместимы, а --force пустоту не отменяет", file=sys.stderr)
+        return 1
+    raw_name = getattr(args, "name", None)
+    project = Path(args.scaffold).expanduser()
+    name = project.resolve().name if raw_name is None else raw_name.strip()
+    if not name:
+        print("ошибка: пустое имя проекта: передай --name или назови каталог назначения",
+              file=sys.stderr)
+        return 1
+    dry_run = bool(getattr(args, "dry_run", False))
+    try:
+        paths = scaffold_mod.scaffold(project, name, dry_run=dry_run)
+    except scaffold_mod.ScaffoldError as exc:
+        print(f"ошибка: {exc}", file=sys.stderr)
+        return 1
+    if dry_run:
+        print("dry-run: файлы не записаны")
+    print(f"Каркас {scaffold_mod.DEFAULT_STACK}: {len(paths)} файлов")
+    for path in paths:
+        print(path)
+    return 0
+
+
 def cmd_start(args) -> int:
     """Бриф проекта: интервью или `--answers`/`--brief` -> `docs/BRIEF.md` (план 21, S1).
 
     Бриф детерминирован: модуль `brief` ничего не спрашивает у модели и не ходит в сеть.
     `--dry-run` только печатает путь; существующий бриф перезаписывается лишь с `--force`.
+    Ветка `--scaffold` идёт первой: каркас ставится в пустой каталог, проекта не требуя.
     """
+    if getattr(args, "scaffold", ""):
+        return _cmd_start_scaffold(args)
     project = _project(args.project)
     target = brief_mod.brief_path(project)
     if args.dry_run:
