@@ -2161,6 +2161,31 @@ def plan_findings_rel(p: Paths) -> str:
 _CELL_SPLIT_RE = re.compile(r"(?<!\\)\|")
 
 
+def _split_cells(body: str) -> list[str]:
+    """Разделить строку на ячейки по `|` вне пар обратных кавычек (план 20, S4).
+
+    `\\|` — литерал в любом месте строки; непарное число обратных кавычек возвращает
+    прежний дележ по каждому неэкранированному `|` (решение Д5: такая строка читается
+    как раньше, а не «первая пара защищает, остальное режется»).
+    """
+    if body.count("`") % 2:
+        return _CELL_SPLIT_RE.split(body)
+    cells: list[str] = []
+    current: list[str] = []
+    in_code = False
+    for index, char in enumerate(body):
+        if char == "`":
+            in_code = not in_code
+        elif (char == "|" and not in_code
+              and (index == 0 or body[index - 1] != "\\")):
+            cells.append("".join(current))
+            current = []
+            continue
+        current.append(char)
+    cells.append("".join(current))
+    return cells
+
+
 def _finding_cells(line: str) -> list[str]:
     """Ячейки строки таблицы: внешние `|` ячейками не считаются, `\\|` — литерал.
 
@@ -2168,13 +2193,17 @@ def _finding_cells(line: str) -> list[str]:
     как учит markdown. Пока разбор резал строку по любому `|`, такой реестр считался битым
     («ячеек 6, нужно 5») и шаг не закрывался по неизвестному реестру — случай 19.11.2026,
     9-S1: APPROVE есть, коммит есть, закрытие стоит на разборе таблицы.
+
+    Разделитель внутри пары обратных кавычек — тоже текст, а не граница ячейки (план 20, S4):
+    29.11.2026 перечень полей в code span (`logo|address|telephone`) дал «ячеек 7, нужно 5»
+    и поставил план 34 в инцидент на восемь часов. Непарная кавычка — прежний разбор.
     """
     body = str(line).strip()
     if body.startswith("|"):
         body = body[1:]
     if body.endswith("|") and not body.endswith("\\|"):
         body = body[:-1]
-    return [cell.replace("\\|", "|").strip() for cell in _CELL_SPLIT_RE.split(body)]
+    return [cell.replace("\\|", "|").strip() for cell in _split_cells(body)]
 
 
 def _findings_title(path: Path, kind: str = "плана", prefix: str = "plan-") -> str:
