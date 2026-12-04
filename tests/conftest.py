@@ -5,9 +5,8 @@ from __future__ import annotations
 import os
 import shutil
 import stat
-import subprocess
 import sys
-import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any, cast
@@ -70,38 +69,40 @@ def hermes_stub(tmp_path: Path, monkeypatch) -> Path:
 #: сессия пишет в свой каталог непрерывно (стенды создаются по ходу), её mtime свежий,
 #: а брошенная молчит. Параллельный прогон этим и защищён.
 STALE_SESSION_MINUTES = 30
-#: Сколько секунд сессия вправе тратить на уборку ЧУЖИХ каталогов. Уборка — не работа тестов:
-#: прогон шага (таймаут 240 с) не должен краснеть из-за неё.
+#: Сколько секунд сессия вправе тратить на уборку каталогов стендов — своей и чужих.
+#: Уборка — не работа тестов: прогон шага (таймаут 240 с) не должен краснеть из-за неё.
+#: Бюджет жёсткий — он режет и общий цикл, И каждое удаление, а не только переход между
+#: каталогами (9-S6, круг 3: одно удаление прожило все 240 с прогона).
 CLEANUP_BUDGET_SECONDS = 30
 
 
-def _rm_tree(path: Path) -> None:
-    """Снести дерево стенда быстро и с read-only, а не «как получится».
+def _left(deadline: float) -> float:
+    """Сколько секунд бюджета уборки осталось до `deadline` (монотонные часы)."""
+    return max(0.0, deadline - time.monotonic())
+
+
+def _rm_tree(path: Path, timeout: float = CLEANUP_BUDGET_SECONDS) -> bool:
+    """Снести дерево стенда не дольше `timeout`; не успели — `False`, дерево осталось.
 
     Почему не голый `shutil.rmtree`: на Windows он вязнет на read-only объектах git
-    (`git init` в e2e-стендах ставит атрибут) и на сотнях тысяч файлов — отказы копились
-    сессиями, а каждая новая сессия снова пыталась их удалить. `robocopy /MIR` из пустого
-    каталога сносит то же дерево на порядок быстрее и атрибуты не жалеет.
+    (`git init` в стендах ставит атрибут) — на отказе `on_error` снимает атрибут и
+    повторяет удаление.
+
+    Почему НЕ `robocopy /MIR` (стоял здесь до 04.12.2026): замер на 2000 read-only
+    файлах — `rmtree` 1,20 с против robocopy 2,45 с (быстрее вдвое, а не «на порядок»);
+    и robocopy идёт по junction — `/MIR` из пустого каталога в дерево с junction снёс
+    содержимое его ЦЕЛИ (замер: 2 файла цели исчезли; `/XJ` не спасает). Стенды
+    `setup_flow` создают junction на установленный пакет, то есть уборка могла снести
+    боевой `step_pipeline/`. `shutil.rmtree` точку разбора не разыменовывает и удаляет
+    саму ссылку (замер: цель цела).
+
+    Почему со сроком: дерево стенда бывает большим (venv проекта из e2e), а прогон шага
+    живёт 240 с — уборка не вправе съесть этот срок. Удаление идёт в потоке-демоне и
+    бросается по сроку; неудалённое дерево доберёт следующая сессия — `mtime` у него
+    старый, он попадает в обход брошенных.
     """
-    if os.name == "nt" and shutil.which("robocopy"):
-        empty = Path(tempfile.mkdtemp(prefix="pytest-purge-"))
-        try:
-            res = subprocess.run(
-                ["robocopy", str(empty), str(path), "/MIR", "/R:1", "/W:1", "/NFL", "/NDL",
-                 "/NJH", "/NJS", "/NP", "/NC", "/NS"],
-                capture_output=True, text=True, encoding="utf-8", errors="replace")
-            done = res.returncode < 8      # robocopy: 0–7 — успех (лишнее удалено), 8+ — ошибка
-        finally:
-            try:
-                empty.rmdir()
-            except OSError:
-                pass
-        if done:
-            try:
-                path.rmdir()
-            except OSError:
-                pass
-            return
+    if timeout <= 0:
+        return False
 
     def on_error(func, target, _exc):      # noqa: ANN001 - форма обработчика rmtree
         try:
@@ -112,7 +113,17 @@ def _rm_tree(path: Path) -> None:
 
     # `onerror` объявлен устаревшим с 3.12 и заменён на `onexc`; форма вызова та же (3 аргумента).
     extra = {"onexc": on_error} if sys.version_info >= (3, 12) else {"onerror": on_error}
-    cast(Any, shutil.rmtree)(path, **extra)
+
+    def purge() -> None:
+        try:
+            cast(Any, shutil.rmtree)(path, **extra)
+        except OSError:
+            pass
+
+    worker = threading.Thread(target=purge, name="pytest-purge", daemon=True)
+    worker.start()
+    worker.join(timeout)
+    return not path.exists()
 
 
 @pytest.hookimpl(tryfirst=True)
@@ -126,6 +137,11 @@ def pytest_sessionfinish(session, exitstatus) -> None:      # noqa: ARG001 - х�
     Каталог упавшей сессии остаётся: по нему идёт разбор падения. `garbage-*` — каталоги,
     которые pytest переименовал и не смог снести: в numbered-обход они уже не попадают,
     поэтому копятся навсегда (на 02.12.2026 таких было два).
+
+    Бюджет ЖЁСТКИЙ и общий на весь хук (`CLEANUP_BUDGET_SECONDS`): раньше он проверялся
+    только между каталогами, и одно удаление съедало весь прогон — 04.12.2026 прогон
+    9-S6 (7 тестов, 3 с работы) убивался таймаутом 240 с на своей же уборке (F03 круга 3).
+    Срок передаётся в каждое удаление; что не успели — остаётся до следующей сессии.
     """
     factory = getattr(session.config, "_tmp_path_factory", None)
     base = Path(str(getattr(factory, "_basetemp", "") or ""))
@@ -134,9 +150,9 @@ def pytest_sessionfinish(session, exitstatus) -> None:      # noqa: ARG001 - х�
     root = base.parent
     if not root.is_dir():
         return
+    deadline = time.monotonic() + CLEANUP_BUDGET_SECONDS
     if exitstatus == 0:
-        _rm_tree(base)                      # зелёный прогон: смотреть нечего
-    started = time.monotonic()
+        _rm_tree(base, _left(deadline))      # зелёный прогон: смотреть нечего
     stale = time.time() - STALE_SESSION_MINUTES * 60
     for old in sorted(root.iterdir()):
         if old == base or not old.is_dir():
@@ -148,6 +164,7 @@ def pytest_sessionfinish(session, exitstatus) -> None:      # noqa: ARG001 - х�
                 continue                    # возможно, живой параллельный прогон
         except OSError:
             continue
-        if time.monotonic() - started > CLEANUP_BUDGET_SECONDS:
+        left = _left(deadline)
+        if left <= 0:
             break                           # остальное доберёт следующая сессия
-        _rm_tree(old)
+        _rm_tree(old, left)
