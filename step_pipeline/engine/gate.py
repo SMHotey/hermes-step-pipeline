@@ -5180,6 +5180,99 @@ def step_attempts(p: Paths, step_id: str, cards: list[dict] | None = None) -> li
     return rows
 
 
+def _read_attempt_runs(db: Path, card_ids: list[str]) -> dict[str, list[dict]] | None:
+    """Попытки карточек плана по фактической схеме борды (эталон — `keeper_scan._read_runs`).
+
+    Нет базы, таблицы `task_runs` или её трёх колонок — `None`: источник молчит, а не
+    выдумывает возраст. Строки сортируются по `started_at`, как у сканера: номер попытки —
+    позиция незавершённой строки в этом порядке, и две стороны обязаны считать одинаково.
+    """
+    db = Path(db)
+    if not card_ids or not db.is_file():
+        return None
+
+    def build() -> dict[str, list[dict]] | None:
+        try:
+            con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
+            try:
+                have = {row[1] for row in con.execute("PRAGMA table_info(task_runs)")}
+                if not {"task_id", "started_at", "ended_at"} <= have:
+                    return None
+                columns = [name for name in ("id", "task_id", "started_at", "ended_at")
+                           if name in have]
+                marks = ", ".join("?" * len(card_ids))
+                rows = con.execute("SELECT " + ", ".join(columns)
+                                   + f" FROM task_runs WHERE task_id IN ({marks})",
+                                   tuple(card_ids)).fetchall()
+            finally:
+                con.close()
+        except (sqlite3.Error, OSError):
+            return None                  # схема не читается — источник молчит
+        runs: dict[str, list[dict]] = {}
+        for row in rows:
+            item = dict(zip(columns, row))
+            item["started_at"] = _stamp(item.get("started_at"))
+            item["ended_at"] = _stamp(item.get("ended_at"))
+            runs.setdefault(str(item.get("task_id") or ""), []).append(item)
+        for items in runs.values():
+            items.sort(key=lambda run: (run["started_at"], _stamp(run.get("id"))))
+        return runs
+
+    return _board_cached(("attempts", str(db), tuple(card_ids), board_signature(db)), build)
+
+
+def attempt_facts(p: Paths, cards: list[dict]) -> dict[str, dict]:
+    """Факты незавершённых попыток плана: номер, возраст, лимит роли и предел (план 20, S3).
+
+    Читаются один раз за тик и только для нетерминальных карточек плана — `decide`
+    получает готовые числа и борду не читает (Д1). Возраст — от `task_runs.started_at`
+    незавершённой строки с наибольшим `started_at`; строк нет вовсе — `tasks.started_at`
+    и только для `running` (та же деградация, что у сканера: обе стороны считают от одной
+    строки). Предел — единственная формула `config.run_deadline_seconds` (лимит роли плюс
+    `watchdog.run_deadline_grace_minutes`), второго порога в проекте нет (Д3).
+    """
+    watchdog = dict(getattr(p.cfg, "watchdog", None) or {})
+    grace = int(watchdog.get("run_deadline_grace_minutes") or 0)
+    runtimes = dict(getattr(p.cfg, "runtime_seconds", None) or {})
+    items = [card for card in cards if isinstance(card, dict) and card.get("id")]
+    ids = sorted({str(card.get("id")) for card in items})
+    runs = _read_attempt_runs(Path(p.kanban_db), ids)
+    if runs is None:
+        return {}                        # таблицы попыток нет — карточки остаются без фактов
+    now = _now()
+    facts: dict[str, dict] = {}
+    for card in items:
+        card_id = str(card.get("id") or "")
+        status = str(card.get("status") or "")
+        if not card_id or status in TERMINAL:
+            continue
+        items_runs = runs.get(card_id) or []
+        open_runs = [run for run in items_runs if int(run.get("ended_at") or 0) <= 0]
+        started = 0
+        number = 0
+        if open_runs:
+            current = max(open_runs, key=lambda run: run["started_at"])
+            started = int(current["started_at"] or 0)
+            number = items_runs.index(current) + 1
+        elif status == "running":
+            # Строки попытки нет вовсе: единственный случай, когда верим самой карточке.
+            started = int(card.get("started_at") or 0)
+        if started <= 0:
+            continue
+        kind = step_metrics.card_kind(card.get("key"))
+        role = config_mod.CARD_ROLE_BY_KIND.get(kind, "")
+        deadline = config_mod.run_deadline_seconds(runtimes, role, grace) if role else 0
+        if deadline <= 0:
+            continue                     # роли нет в `runtimes` — порога нет, гадать нечего
+        facts[card_id] = {
+            "card": card_id, "status": status, "kind": kind, "role": role,
+            "attempt": number, "started_at": started, "age_s": int(now - started),
+            "limit_s": int(runtimes.get(role) or 0), "deadline_s": int(deadline),
+            "grace_minutes": grace,
+        }
+    return facts
+
+
 def build_ctx(p: Paths) -> dict:
     state = load_state(p)
     ctx: dict = {"state": state, "stop": load_stop(p), "hold": _list_field(state.get("hold_steps")),
@@ -5196,6 +5289,9 @@ def build_ctx(p: Paths) -> dict:
     ctx["review_prefix"] = p.review_prefix
     # Файл плана: причина hold обязана ссылаться на раздел плана, а у `decide` нет `Paths`.
     ctx["plan_file"] = p.cfg.rel(Path(p.plan_file))
+    # Имя борды — в решении: команда снятия попытки в строке простоя обязана называть
+    # настоящую борду, а `decide` конфигурацию не читает (план 20, S3; Д8).
+    ctx["board"] = str(getattr(p.cfg, "board", "") or "")
     # Режимы плана 2 (S6) — в ctx, чтобы `decide` оставалась чистой функцией.
     ctx["prefetch"] = bool(p.cfg.prefetch_prompt)
     ctx["prompt_review"] = str(p.cfg.prompt_review)
@@ -5285,6 +5381,9 @@ def build_ctx(p: Paths) -> dict:
                    # 17-S4: правило повтора не должно падать на сбое сборщика — ключи есть,
                    # строк попыток не видно, и правило молчит (сравнивать нечего).
                    attempts=[], runtime_guard=dict(getattr(p.cfg, "runtime_guard", None) or {}),
+                   # 20-S3: фактов попыток без карточек не собрать — пустой ключ, а не
+                   # отсутствие: решение читает только `ctx` и падать не имеет права.
+                   run_facts={},
                    retro_rel="", retro_missing=False)
         return ctx
     step = pkg.get("next")
@@ -5321,6 +5420,10 @@ def build_ctx(p: Paths) -> dict:
     ctx["attempts"] = step_attempts(p, str(step["id"]), ctx["cards"]) if step else []
     ctx["prev_cards"] = (read_cards(p, f"planloop:{p.plan_id}:{ctx['prev_closed']}:")
                          if ctx.get("prev_closed") else [])
+    # Факты попыток (план 20, S3): одно чтение `task_runs` на план за тик, по карточкам
+    # текущего и прошлого шага — только по ним строятся ожидания «карточка в работе».
+    # `decide` получает готовые числа и борду не читает (Д1, Ф7).
+    ctx["run_facts"] = attempt_facts(p, list(ctx["cards"]) + list(ctx["prev_cards"]))
     # 13-S1: закрытие «с замечаниями» — штатное состояние при вердикте REQUEST_CHANGES.
     # Решение отличает его от расхождения «журнал закрыл, ревью требует правок» по строке
     # журнала: закрытие читается из четвёртой колонки, а не из вердикта отчёта.
@@ -5600,6 +5703,110 @@ def _legit_idle_wait(base: dict) -> bool:
     return any(bool(base.get(flag)) for flag in IDLE_WAIT_FLAGS)
 
 
+#: Префикс строки простоя в stdout. В решении причина идёт без него: у текста один
+#: источник, а украшение — дело печати (`stall_wait_line`).
+STALL_PREFIX = "⏳ простой: "
+
+
+def stall_wait_line(decision: dict | None) -> str:
+    """Строка простоя для stdout/cron: одна строка без переводов. Пусто — простоя нет.
+
+    Печатается каждый тик (это лог, его читают глазами), а уведомление владельцу
+    дедуплицируется отдельным ключом (`watch_idle`): иначе растущий возраст в тексте
+    будил бы владельца на каждом тике (Ф10, Д7).
+    """
+    if not isinstance(decision, dict) or not decision.get("stalled"):
+        return ""
+    reason = " ".join(str(decision.get("reason") or "").split())
+    return STALL_PREFIX + reason if reason else ""
+
+
+def _stall_reason(ctx: dict, idle: dict, facts: dict) -> str:
+    """Причина-строка ожидания: шаг, карточка, попытка, возраст, предел и команда снятия."""
+    card = str(facts.get("card") or idle.get("card") or "")
+    step_id = str(idle.get("step") or (ctx.get("next") or {}).get("id") or "?")
+    number = int(facts.get("attempt") or 0)
+    attempt = f"попытка {number}" if number else "попытка без строки"
+    board = str(ctx.get("board") or "")
+    target = f"--board {board} " if board else ""
+    grace = int(facts.get("grace_minutes") or 0)
+    return (f"шаг {step_id}, карточка {card} ({facts.get('status') or '?'}), {attempt} — "
+            f"идёт {_ago(facts.get('age_s') or 0)} при пределе "
+            f"{_ago(facts.get('deadline_s') or 0)} "
+            f"(лимит роли {_ago(facts.get('limit_s') or 0)} плюс {grace} мин); снять: "
+            f"hermes kanban {target}reclaim {card}, пока стоп не поставлен")
+
+
+def _stall_stop(ctx: dict, idle: dict, facts: dict) -> dict:
+    """Владельческий стоп за верхней границей окна простоя (Д2, Д8; шаг 19-S3).
+
+    Причина — **без живого возраста**: ветка стопа сравнивает предыдущую причину, и
+    меняющийся текст уведомлял бы заново каждый тик. Числа живут в подробностях. Поля
+    `card_deadline` здесь нет: оно принадлежит правилу 12 ч, и его отметка погасила бы
+    то правило для этой карточки (Д8).
+    """
+    card = str(facts.get("card") or "")
+    step_id = str(idle.get("step") or (ctx.get("next") or {}).get("id") or "?")
+    board = str(ctx.get("board") or "")
+    target = f"--board {board} " if board else ""
+    number = int(facts.get("attempt") or 0)
+    grace = int(facts.get("grace_minutes") or 0)
+    reason = (f"попытка карточки {card} вышла за предел ожидания (шаг {step_id}): "
+              f"конвейер не двигается, нужно решение владельца")
+    attempt = (f"попытка {number}" if number
+               else "строки попытки нет, возраст от старта карточки")
+    details = "\n".join([
+        f"- карточка {card}, статус {facts.get('status') or '—'}, {attempt};",
+        f"- идёт {_ago(facts.get('age_s') or 0)} при пределе "
+        f"{_ago(facts.get('deadline_s') or 0)} (лимит роли "
+        f"{_ago(facts.get('limit_s') or 0)} плюс {grace} мин, "
+        f"`watchdog.run_deadline_grace_minutes`);",
+        "Что сделать (одно из):",
+        f"  1) снять зависшую попытку — тик закажет новую: "
+        f"`hermes kanban {target}reclaim {card}`;",
+        f"  2) работа не пойдёт — заблокировать: "
+        f"`hermes kanban {target}block {card} \"причина\"`;",
+        "Стоп владельческий: снимается `python .pipeline/gate.py --resume`.",
+    ])
+    return {"action": "stop", "kind": "owner", "code": "card_deadline", "card": card,
+            "reason": reason, "details": details}
+
+
+def _stall_adjust(ctx: dict, idle: dict) -> dict:
+    """Ожидание карточки в работе: факты попытки всегда, окно простоя, стоп за границей.
+
+    Одна точка на все семь мест ожидания (шесть ветвей `_decide_base` и «повтор уже
+    заказан» в `decide`): второй разбор в другом месте дал бы владельцу два ответа на
+    вопрос «двигается ли попытка». Окно — `лимит роли < возраст <= предел` (Д3); за
+    пределом стоп, потому что двух сигналов об одном факте не бывает. Законное ожидание
+    (`_legit_idle_wait`) не украшается вовсе — ни флагом, ни стопом.
+    """
+    if not isinstance(idle, dict) or idle.get("action") != "idle":
+        return idle
+    if _legit_idle_wait(idle):
+        return idle
+    card = str(idle.get("card") or "")
+    if not card:
+        return idle                     # ожидание не про карточку — украшать нечего
+    facts = (ctx.get("run_facts") or {}).get(card)
+    if not isinstance(facts, dict):
+        return idle                     # фактов нет (нет таблицы/строки) — решение молчит
+    age = int(facts.get("age_s") or 0)
+    limit_s = int(facts.get("limit_s") or 0)
+    deadline_s = int(facts.get("deadline_s") or 0)
+    decorated = dict(idle, card=card, attempt=int(facts.get("attempt") or 0),
+                     age_s=age, limit_s=limit_s, deadline_s=deadline_s,
+                     card_status=str(facts.get("status") or ""))
+    if deadline_s > 0 and age > deadline_s:
+        return _stall_stop(ctx, idle, facts)
+    if limit_s > 0 and age > limit_s:
+        return dict(decorated, stalled=True,
+                    stall_key=f"stall:{ctx.get('plan_id') or '?'}:{card}",
+                    stall_since=int(facts.get("started_at") or 0),
+                    reason=_stall_reason(ctx, idle, facts))
+    return decorated
+
+
 #: Номер попытки в хвосте ключа карточки: `planloop:17:S4:step:2`.
 KEY_NUMBER_RE = re.compile(r":(\d+)$")
 
@@ -5835,6 +6042,15 @@ def decide(ctx: dict) -> dict:
     # по-прежнему сильнее: его отсекает первая ветка `decide`.
     guard = runtime_guard_decision(ctx)
     if guard:
+        # 20-S3 (Д5): ожидание «повтор уже заказан» — тоже карточка шага в работе, и
+        # украшение простоя у него своё, здесь: ниже `if stop:` это место недостижимо
+        # (ветка стоит выше по правилу 17-S4). Карточка и её факты берутся из `base`;
+        # законное ожидание (`question` и прочие флаги) простоя не даёт, а `clear_incident`
+        # решения сохраняется как есть — украшение ожидания не отменяет снятие инцидента.
+        if (guard.get("action") == "idle" and base.get("card")
+                and str(((ctx.get("attempts") or [{}])[-1] or {}).get("card_kind") or "") == "step"
+                and not _legit_idle_wait(base)):
+            return _stall_adjust(ctx, dict(guard, card=str(base["card"])))
         return guard
     if stop:
         if base["action"] == "stop":
@@ -5852,11 +6068,19 @@ def decide(ctx: dict) -> dict:
     deadline = _card_deadline_stop(ctx)
     if deadline and base["action"] == "idle" and not _legit_idle_wait(base):
         return deadline
+    # Простой попытки (план 20, S3): стоит рядом с правилом 12 ч, которое сохраняет
+    # приоритет на своей карточке. Окно — `лимит роли < возраст <= предел`, за пределом
+    # владельческий стоп; факты попытки решение несёт всегда (T2, T3).
+    if base["action"] == "idle":
+        base = _stall_adjust(ctx, base)
+        if base["action"] != "idle":
+            return base
     # Предзаказ постановки N+1 (правило 2): только поверх ожидания и без его блокировок.
     # `plan_clarify` — тоже блокировка (план 5, S10): у плана, остановленного вопросами
     # посередине, тик иначе заказал бы постановку следующего шага — работу, которую
-    # решение только что отложило.
-    if base["action"] == "idle" and not _legit_idle_wait(base):
+    # решение только что отложило. Простой сильнее предзаказа (20-S3, Д4): иначе окно
+    # простоя съедалось бы заказом и строки простоя не было бы вовсе.
+    if base["action"] == "idle" and not base.get("stalled") and not _legit_idle_wait(base):
         prefetch = _prefetch_decision(ctx)
         if prefetch:
             return prefetch
@@ -6318,7 +6542,7 @@ def _decide_base(ctx: dict) -> dict:
         prev_fix = card_of(prev_cards, "fix")
         if not rereviews:
             if prev_fix and prev_fix[-1]["status"] not in TERMINAL:
-                return {"action": "idle",
+                return {"action": "idle", "card": prev_fix[-1]["id"],
                         "reason": f"правки шага {prev} в работе: карточка {prev_fix[-1]['id']} "
                                   f"({prev_fix[-1]['status']})"}
             if prev_fix and prev_fix[-1]["status"] != "done":
@@ -6333,7 +6557,7 @@ def _decide_base(ctx: dict) -> dict:
                     "parent": parent,
                     "reason": f"шаг {prev} закрыт при REQUEST_CHANGES — ставится повторное ревью"}
         if rereviews[-1]["status"] not in TERMINAL:
-            return {"action": "idle",
+            return {"action": "idle", "card": rereviews[-1]["id"],
                     "reason": f"повторное ревью шага {prev} идёт: карточка {rereviews[-1]['id']}"}
         return {"action": "stop", "step": sid,
                 "reason": f"повторное ревью шага {prev} снова REQUEST_CHANGES "
@@ -6379,8 +6603,9 @@ def _decide_base(ctx: dict) -> dict:
         return {"action": "create_step", "step": sid, "data": step}
     last_step = steps[-1]
     if last_step["status"] not in TERMINAL:
-        return {"action": "idle", "reason": f"шаг {sid} в работе: карточка {last_step['id']} "
-                                           f"({last_step['status']})"}
+        return {"action": "idle", "card": last_step["id"],
+                "reason": f"шаг {sid} в работе: карточка {last_step['id']} "
+                          f"({last_step['status']})"}
     if last_step["status"] != "done":
         detail = card_failure_detail(last_step)
         retry = infra_retry_decision(ctx, "step", last_step, detail)
@@ -6396,7 +6621,7 @@ def _decide_base(ctx: dict) -> dict:
                if (c.get("key") or "").endswith(f":review:{attempt}")]
     if not reviews:
         if this_fix and this_fix[-1]["status"] not in TERMINAL:
-            return {"action": "idle",
+            return {"action": "idle", "card": this_fix[-1]["id"],
                     "reason": f"правки шага {sid} в работе: карточка {this_fix[-1]['id']} "
                               f"({this_fix[-1]['status']})"}
         if this_fix and this_fix[-1]["status"] != "done":
@@ -6417,7 +6642,7 @@ def _decide_base(ctx: dict) -> dict:
         if returns:
             last_return = returns[-1]
             if last_return["status"] not in TERMINAL:
-                return {"action": "idle",
+                return {"action": "idle", "card": last_return["id"],
                         "reason": f"возврат карточки правок {sid} в работе: "
                                   f"карточка {last_return['id']} "
                                   f"({last_return['status']})"}
@@ -6444,7 +6669,8 @@ def _decide_base(ctx: dict) -> dict:
             "parent": this_fix[-1]["id"] if this_fix else last_step["id"]}
     last_review = reviews[-1]
     if last_review["status"] not in TERMINAL:
-        return {"action": "idle", "reason": f"ревью {sid} идёт: карточка {last_review['id']}"}
+        return {"action": "idle", "card": last_review["id"],
+                "reason": f"ревью {sid} идёт: карточка {last_review['id']}"}
     if last_review["status"] != "done":
         detail = card_failure_detail(last_review)
         retry = infra_retry_decision(ctx, "review", last_review, detail)
@@ -8939,19 +9165,36 @@ def watch_idle(cfg: config_mod.Config, p: Paths, ctx: dict, decision: dict,
     state = ctx.get("state") or {}
     now = _now()
     reason = str(decision.get("reason") or "нет работы")
+    # Ключ сравнения — стабильный, а не текст причины: у простоя в причине живёт возраст
+    # («3 ч 10 мин» → «3 ч 11 мин»), и по тексту уведомление уходило бы каждый тик (Д7).
+    # Нет ключа — берётся причина, как было до 20-S3.
+    key = str(decision.get("stall_key") or reason)
+    previous = state.get("waiting_key") or state.get("waiting_reason")
     started = not isinstance(state.get("waiting_since"), (int, float))
     since = float(now if started else state["waiting_since"])
-    changed = state.get("waiting_reason") != reason
+    # Окно простоя попытки отсчитывается от начала попытки: возраст уже больше лимита
+    # роли, поэтому владелец узнаёт о нём на первом же тике, а не через `watchdog_hours`.
+    hint = decision.get("stall_since")
+    if isinstance(hint, (int, float)) and float(hint) > 0:
+        since = float(hint)
+    changed = previous != key
     state["waiting_since"] = since
     state["waiting_reason"] = reason
+    state["waiting_key"] = key
     hours = _positive(cfg.notify.get("watchdog_hours"), WATCHDOG_DEFAULT_HOURS)
     notice_at = state.get("watchdog_notice_at")
     gap_passed = (not isinstance(notice_at, (int, float))
                   or now - float(notice_at) >= WATCHDOG_NOTICE_GAP)
     notice = now - since >= hours * 3600 and (changed or gap_passed)
     if notice:
-        text = (f"⏳ простой {_ago(now - since)}: {reason} "
-                f"(план {p.plan_id}, ждём с {_local_stamp(since)})")
+        if decision.get("stalled"):
+            # Строка простоя уже несёт возраст, карточку и команду — второй раз их не
+            # повторяем; владельцу нужен id карточки и место (план и время ожидания).
+            text = (f"{STALL_PREFIX}{reason} "
+                    f"(план {p.plan_id}, ждём с {_local_stamp(since)})")
+        else:
+            text = (f"⏳ простой {_ago(now - since)}: {reason} "
+                    f"(план {p.plan_id}, ждём с {_local_stamp(since)})")
         (say or (lambda value: notify(cfg, value)))(text)
         state["watchdog_notice_at"] = now
         state["watchdog_notice_reason"] = reason
@@ -10034,7 +10277,7 @@ def run_gate(p: Paths, execute: bool = True, create_card=_create_card,
         state["last_action"] = action
         state["last_tick"] = time.strftime("%d.%m.%Y %H:%M:%S")
         # Первое же действие снимает ожидание: сторож начинает отсчёт заново.
-        for key in ("waiting_since", "waiting_reason",
+        for key in ("waiting_since", "waiting_reason", "waiting_key",
                     "watchdog_notice_at", "watchdog_notice_reason"):
             state.pop(key, None)
         save_state(p, state)
@@ -11605,6 +11848,9 @@ def tick(cfg: config_mod.Config, execute: bool = True,
     limit = max_actions if isinstance(max_actions, int) and max_actions >= 1 \
         else max_actions_of(cfg)
     status_by_plan: dict[str, str] = {}
+    # Строки простоя (план 20, S3): в общем тике их собирают все простаивающие планы —
+    # иначе `--run` из cron молчит там, где владельцу нужен id карточки и команда.
+    stall_by_plan: dict[str, str] = {}
     if execute:
         try:
             send_digest(cfg)
@@ -11669,6 +11915,9 @@ def tick(cfg: config_mod.Config, execute: bool = True,
                     break
             decision = decide(ctx)
             status_by_plan[spec.id] = status_text(ctx, decision)
+            line = stall_wait_line(decision)
+            if line:
+                stall_by_plan[spec.id] = line
             if decision["action"] == "idle":
                 if execute:
                     if decision.get("approval_blocked"):
@@ -11758,6 +12007,7 @@ def tick(cfg: config_mod.Config, execute: bool = True,
         "retried": retried_any,
         "status": ("\n\n".join(status_by_plan.values())
                    or "планов с распознанным журналом не найдено"),
+        "stalls": list(stall_by_plan.values()),
         "actions": actions,
         "actions_count": sum(1 for a in actions if a["applied"]),
         "reason": reason,
@@ -12050,7 +12300,13 @@ def main(argv: list[str] | None = None) -> int:
                         return 0
                     acted = bool(result.get("applied") or result.get("retried"))
                     if not acted and not args.status:
+                        # Простой попытки виден и без действия: в cron это единственный
+                        # способ узнать, что попытка не двигается (20-S3, T5).
+                        for line in result.get("stalls") or []:
+                            print(line)
                         return 0
+                    for line in result.get("stalls") or []:
+                        print(line)
                     print(result["status"])
                     if result.get("applied"):
                         print(f"Выполнено [{result.get('plan_id')}]: {result['detail']}")
@@ -12076,6 +12332,11 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         acted = args.run and (result["applied"] or retried)
         if not acted and not args.status:
+            # Предпросмотр и `--plan N --run` без действия: ожидание «карточка в работе»
+            # с вышедшей за лимит попыткой печатает строку простоя, а не молчит (T5).
+            line = stall_wait_line(result.get("decision") or {})
+            if line:
+                print(line)
             return 0
         print(result["status"])
         if retried:
