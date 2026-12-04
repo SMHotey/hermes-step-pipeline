@@ -6,6 +6,7 @@ import os
 import shutil
 import stat
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -69,11 +70,44 @@ def hermes_stub(tmp_path: Path, monkeypatch) -> Path:
 #: сессия пишет в свой каталог непрерывно (стенды создаются по ходу), её mtime свежий,
 #: а брошенная молчит. Параллельный прогон этим и защищён.
 STALE_SESSION_MINUTES = 30
-#: Сколько секунд сессия вправе тратить на уборку каталогов стендов — своей и чужих.
+#: Сколько секунд сессия вправе тратить на уборку каталогов стендов — своей и брошенных.
 #: Уборка — не работа тестов: прогон шага (таймаут 240 с) не должен краснеть из-за неё.
-#: Бюджет жёсткий — он режет и общий цикл, И каждое удаление, а не только переход между
-#: каталогами (9-S6, круг 3: одно удаление прожило все 240 с прогона).
 CLEANUP_BUDGET_SECONDS = 30
+#: Корень стендов ЭТОГО репозитория. Он свой, а не общий `<temp>/pytest-of-<user>`:
+#: в общем лежат стенды других проектов, и pytest снимает их на финише БЕЗ срока
+#: (`_exit_stack.close` → `make_numbered_dir_with_cleanup`). Замер 04.12.2026: чужой
+#: стенд на 3000 файлов (диск под антивирусом, ~14 мс на файл) добавлял к прогону
+#: 16 тестов минуту сверх их 31 с; на дереве в 2 ГБ прогон шага 21-S4 упёрся в таймаут
+#: 240 с именно на уборке чужого каталога — красным стал прогон, а не тесты.
+#: Свой корень режет и эту уборку pytest (numbered-каталогов у нас больше нет), и наш
+#: обход брошенных: в нём только сессии этого репозитория.
+BASETEMP_ROOT_NAME = "pytest-step-pipeline"
+
+
+def basetemp_root() -> Path:
+    """Корень стендов репозитория в системном temp (`TMPDIR`/`TEMP`)."""
+    return Path(tempfile.gettempdir()) / BASETEMP_ROOT_NAME
+
+
+def pytest_configure(config) -> None:
+    """Отдать прогону СВОЙ каталог стендов и запомнить, что он наш.
+
+    `--basetemp` от человека уважаем: его каталог не подменяем и не убираем. Иначе у
+    каждого прогона свой `run-<pid>-<мс>` внутри `basetemp_root()`, поэтому pytest не
+    заводит numbered-каталоги в общем temp и на финише ничего не снимает без срока:
+    уборкой владеет хук ниже, у неё бюджет.
+
+    Без этого прогон шага 21-S4 (16 тестов, 31 с работы) убивался таймаутом 240 с:
+    dots печатались, а финиш висел на удалении чужого стенда из общего `pytest-of-*`.
+    """
+    if getattr(config.option, "basetemp", None):
+        config._pipeline_own_basetemp = None       # каталог задал человек
+        return
+    base = basetemp_root() / f"run-{os.getpid()}-{int(time.time() * 1000)}"
+    base.parent.mkdir(parents=True, exist_ok=True)   # pytest создаёт только сам basetemp
+    config.option.basetemp = str(base)
+    config._pipeline_own_basetemp = base
+
 
 
 def _left(deadline: float) -> float:
@@ -128,25 +162,22 @@ def _rm_tree(path: Path, timeout: float = CLEANUP_BUDGET_SECONDS) -> bool:
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_sessionfinish(session, exitstatus) -> None:      # noqa: ARG001 - хук pytest
-    """Убрать каталоги стендов прогона: свою сессию — сразу, чужие брошенные — в бюджете.
+    """Убрать каталоги стендов прогона: свою сессию — сразу, брошенные — в бюджете.
 
-    Зачем: на финише pytest удаляет numbered-каталоги прошлых сессий, и на Windows это
-    не укладывается в таймаут прогона шага. Замер 02.12.2026: 45 неразобранных сессий по
-    848 подкаталогов и 2,1 ГБ — прогон из 16 тестов (1,6 с работы) убивался таймаутом
-    240 с на чужой уборке и краснел как прогон, хотя тесты зелёные (план 20, шаг S1).
-    Каталог упавшей сессии остаётся: по нему идёт разбор падения. `garbage-*` — каталоги,
-    которые pytest переименовал и не смог снести: в numbered-обход они уже не попадают,
-    поэтому копятся навсегда (на 02.12.2026 таких было два).
+    Стенды живут в СВОЁМ корне (`basetemp_root()`), а не в общем `pytest-of-<user>`:
+    в общем лежат деревья других проектов, которые pytest снимает на финише без срока.
+    Замер 04.12.2026: прогон шага 21-S4 (16 тестов, 31 с работы) печатал все точки и
+    умирал таймаутом 240 с на чужой уборке — красным становился прогон, а тесты были
+    зелёными. `pytest.ini` (`tmp_path_retention_policy = all`) снимает вторую половину
+    той же беды: pytest больше не удаляет basetemp сам, это делает хук — со сроком.
 
-    Бюджет ЖЁСТКИЙ и общий на весь хук (`CLEANUP_BUDGET_SECONDS`): раньше он проверялся
-    только между каталогами, и одно удаление съедало весь прогон — 04.12.2026 прогон
-    9-S6 (7 тестов, 3 с работы) убивался таймаутом 240 с на своей же уборке (F03 круга 3).
-    Срок передаётся в каждое удаление; что не успели — остаётся до следующей сессии.
+    Каталог упавшей сессии остаётся: по нему идёт разбор падения; его доберёт обход
+    брошенных в следующем прогоне. Каталог, заданный человеком (`--basetemp`), не
+    трогаем вовсе.
     """
-    factory = getattr(session.config, "_tmp_path_factory", None)
-    base = Path(str(getattr(factory, "_basetemp", "") or ""))
-    if not base.name or getattr(factory, "_given_basetemp", None):
-        return                              # `--basetemp` задал человек: его каталог не трогаем
+    base = getattr(session.config, "_pipeline_own_basetemp", None)
+    if base is None:
+        return                              # каталог задал человек или хук не звали
     root = base.parent
     if not root.is_dir():
         return
@@ -157,8 +188,6 @@ def pytest_sessionfinish(session, exitstatus) -> None:      # noqa: ARG001 - х�
     for old in sorted(root.iterdir()):
         if old == base or not old.is_dir():
             continue
-        if not old.name.startswith(("pytest-", "garbage-")):
-            continue                        # чужое в каталоге pytest не наше дело
         try:
             if old.stat().st_mtime > stale:
                 continue                    # возможно, живой параллельный прогон
@@ -168,3 +197,4 @@ def pytest_sessionfinish(session, exitstatus) -> None:      # noqa: ARG001 - х�
         if left <= 0:
             break                           # остальное доберёт следующая сессия
         _rm_tree(old, left)
+
