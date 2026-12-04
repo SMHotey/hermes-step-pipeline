@@ -115,6 +115,12 @@ DEFAULTS: dict = {
     # прогоне на 1800 с давали гарантированный стоп (находка 14-S3, 23.11.2026).
     # В `pipeline.json` проекта ключ не пишется вовсе: умолчание живёт в коде.
     "step_runs": {"timeout": 120, "budget": None},
+    # Авто-приём плана новичком (план 21, S4): дверь выключена по умолчанию — её открывает
+    # владелец ключом `auto_accept`. Принимается только план, прошедший тот же линтер, что
+    # `plan --check`, без риск-слов и без шагов класса `high`. `undo_hours` — окно, в
+    # которое приём отменяется одной командой (`start --undo N`); позже отмена остаётся
+    # ручной (правка файла и `plan --accept`), но не жестом новичка.
+    "novice": {"auto_accept": False, "undo_hours": 24},
     # Потолки попытки по роли карточки (план 17, S5): сколько вызовов модели и токенов
     # вывода допускается за одну попытку. Роли — `step`, `review`, `prompt` (в карточках
     # `step`/`fix`, `review`/`rereview`, `prompt`/`promptfix`/`promptreview`). Роль не
@@ -409,6 +415,41 @@ def _step_runs(value: object) -> dict:
         if raw < 1:
             raise ConfigError(f"step_runs.{key} должен быть ≥ 1, получено: {raw!r}")
         out[key] = raw
+    return out
+
+
+def _novice(value: object) -> dict:
+    """Ключи авто-приёма плана (план 21, S4): `auto_accept` и окно отмены `undo_hours`.
+
+    Строгий разбор по образцу `_step_runs`: неизвестное поле — `ConfigError` со списком
+    допустимых, `auto_accept` — только `bool`, `undo_hours` — целое не меньше 1. Причина:
+    дверь приёма — решение владельца, и опечатка в `pipeline.json` не должна ни молча
+    открывать её, ни молча закрывать без имени ключа в ошибке.
+    """
+    default = DEFAULTS["novice"]
+    if value is None:
+        return dict(default)
+    if not isinstance(value, dict):
+        raise ConfigError(f"novice должен быть объектом JSON, получено: {value!r}")
+    out = dict(default)
+    unknown = sorted(str(key) for key in value if key not in default)
+    if unknown:
+        raise ConfigError(f"novice: неизвестные поля {unknown}, "
+                          f"допустимы {sorted(default)}, получено: {value!r}")
+    raw = value.get("auto_accept")
+    if raw is not None:
+        if not isinstance(raw, bool):
+            raise ConfigError(f"novice.auto_accept должен быть true или false, "
+                              f"получено: {raw!r}")
+        out["auto_accept"] = raw
+    raw = value.get("undo_hours")
+    if raw is not None:
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            raise ConfigError(f"novice.undo_hours должен быть целым числом часов, "
+                              f"получено: {raw!r}")
+        if raw < 1:
+            raise ConfigError(f"novice.undo_hours должен быть ≥ 1, получено: {raw!r}")
+        out["undo_hours"] = raw
     return out
 
 
@@ -789,6 +830,7 @@ class Config:
     max_stale_rebuilds: int
     max_plan_growth: dict
     step_runs: dict
+    novice: dict
     tools: dict
     runtime_guard: dict
     watchdog: dict
@@ -1019,6 +1061,7 @@ def load(repo: Path | str | None = None) -> Config:
         max_stale_rebuilds=_stale_rebuilds(raw.get("max_stale_rebuilds")),
         max_plan_growth=_plan_growth(raw.get("max_plan_growth")),
         step_runs=_step_runs(raw.get("step_runs")),
+        novice=_novice(raw.get("novice")),
         tools=_tools(raw.get("tools")),
         runtime_guard=_runtime_guard(raw.get("runtime_guard")),
         watchdog=_watchdog(raw.get("watchdog")),

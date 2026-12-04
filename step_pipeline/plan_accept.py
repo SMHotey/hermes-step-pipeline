@@ -484,6 +484,37 @@ def drive_plan(project, number: str) -> str:
     return "added"
 
 
+def undrive_plan(project, number: str) -> str:
+    """Убрать номер плана из `driven_plans`: `removed` / `absent` / `all` / `no-config`.
+
+    Симметрия `drive_plan`: `all` — списка нет вовсе или в нём `*` (движок читает и то и
+    другое как «все планы ведомы»), `absent` — номера и так нет, `no-config` — файл не
+    читается. Каноничность `*` и отсутствующего ключа сохраняется: конфиг не
+    «нормализуется», пишется ровно то, что было, минус номер.
+    """
+    project = Path(project)
+    try:
+        cfg = proj.read_config(project)
+    except Exception:  # noqa: BLE001 — диагноз вместо падения отмены
+        return "no-config"
+    if not cfg:
+        return "no-config"
+    if "driven_plans" not in cfg:
+        return "all"
+    driven = _driven_list(cfg.get("driven_plans"))
+    if driven is None:
+        return "no-config"
+    if "*" in driven:
+        return "all"
+    want = _normalize(number)
+    if want not in driven:
+        return "absent"
+    cfg["driven_plans"] = [value for value in driven if value != want]
+    _atomic_write_text(project / proj.MARKER,
+                       json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
+    return "removed"
+
+
 def _apply_drive(project: Path, number: str, result: dict) -> None:
     """Дописать в ответ утверждения исход ведения и строку для человека."""
     outcome = drive_plan(project, number)

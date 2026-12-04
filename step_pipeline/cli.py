@@ -12,6 +12,7 @@ try:
     from . import architect
     from . import brief as brief_mod
     from . import doctor
+    from . import novice
     from . import plan_accept
     from . import plan_mode
     from . import project as proj
@@ -24,6 +25,7 @@ except ImportError:  # pragma: no cover - отладка файлом
     import architect  # type: ignore
     import brief as brief_mod  # type: ignore
     import doctor  # type: ignore
+    import novice  # type: ignore
     import plan_accept  # type: ignore
     import plan_mode  # type: ignore
     import project as proj  # type: ignore
@@ -162,6 +164,12 @@ def build_parser(sp: argparse.ArgumentParser) -> None:
     start.add_argument("--force", action="store_true", help="перезаписать существующий бриф")
     start.add_argument("--plan", action="store_true",
                        help="заказать карточку автора плана по готовому брифу")
+    start.add_argument("--auto-accept", default="", metavar="N",
+                       help="принять линтер-чистый черновик одной кнопкой: перенос, "
+                            "утверждение, ведение и строка в журнале решений")
+    start.add_argument("--undo", default="", metavar="N",
+                       help="отменить авто-приём: план вернётся в черновики, ведение "
+                            "снимется (пока не истекло novice.undo_hours)")
     start.set_defaults(handler=cmd_start)
 
     upd = sub.add_parser("update", help="проверить GitHub-релиз и обновить плагин")
@@ -616,6 +624,31 @@ def _cmd_start_scaffold(args) -> int:
     return 0
 
 
+def _cmd_start_auto(args, value: str) -> int:
+    """Ветка `start --auto-accept N`: приём линтер-чистого черновика одной кнопкой.
+
+    Решение и журнал — работа `novice.accept`; CLI только печатает исход и путь журнала,
+    чтобы новичок видел, где лежит след решения.
+    """
+    return _print_novice(novice.accept(_project(args.project), value))
+
+
+def _cmd_start_undo(args, value: str) -> int:
+    """Ветка `start --undo N`: отмена приёма одной командой (окно `novice.undo_hours`)."""
+    return _print_novice(novice.undo(_project(args.project), value))
+
+
+def _print_novice(result: dict) -> int:
+    """Печать исхода приёма/отмены: отказ в stderr, успех — с путём журнала решений."""
+    message = str(result.get("message") or "")
+    if message:
+        stream = sys.stdout if result.get("ok") else sys.stderr
+        print(message, file=stream)
+    if result.get("ok"):
+        print(f"Журнал решений: {novice.DECISIONS_REL}")
+    return int(result.get("code") or 0)
+
+
 def _cmd_start_plan(args, project: Path) -> int:
     """Ветка `--plan`: заказать карточку автора плана по готовому брифу (план 21, S3).
 
@@ -668,6 +701,21 @@ def cmd_start(args) -> int:
     """
     if getattr(args, "plan", False):
         return _cmd_start_plan(args, _project(args.project))
+    undo_value = getattr(args, "undo", "")
+    auto_value = getattr(args, "auto_accept", "")
+    if undo_value and auto_value:
+        print("ошибка: --undo не сочетается с --auto-accept — это два разных жеста",
+              file=sys.stderr)
+        return 2
+    if (undo_value or auto_value) and getattr(args, "scaffold", ""):
+        flag = "--undo" if undo_value else "--auto-accept"
+        print(f"ошибка: {flag} не сочетается с --scaffold: каркас ставится в пустой "
+              f"каталог, а приём и отмена работают с планом проекта", file=sys.stderr)
+        return 2
+    if undo_value:
+        return _cmd_start_undo(args, undo_value)
+    if auto_value:
+        return _cmd_start_auto(args, auto_value)
     if getattr(args, "scaffold", ""):
         return _cmd_start_scaffold(args)
     project = _project(args.project)
