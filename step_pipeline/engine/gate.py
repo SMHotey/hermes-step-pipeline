@@ -4303,6 +4303,31 @@ def open_step_findings(ctx: dict) -> list[dict]:
             if str(item.get("status") or "") == "открыто"]
 
 
+def closed_step_finding_codes(ctx: dict) -> set[str]:
+    """Коды находок, закрытые в реестре шага фактом: `закрыто` снимает код с держания шага.
+
+    Реестр — тот же носитель статуса, что и у решения `_step_registry_decision`, поэтому
+    второго правила «что значит закрыто» здесь нет: код берётся из текста строки тем же
+    `registry.finding_code`, каким его печатает карточка правок.
+
+    `не блокирует` код НЕ снимает: так строка помечается автоматически по классу находки, и
+    правило «находка с кодом держит шаг при любом риске и вердикте» (9-S3) остаётся в силе.
+    Снимает только явное `закрыто` — утверждение о факте правки (13-S2), которое ревьюер или
+    владелец ставит рукой. Без этого APPROVE с уже закрытой находкой F01 упирался в лимит
+    кругов и вставал стопом владельцу навсегда (план 19, шаг S1, 05.12.2026).
+    """
+    closed: set[str] = set()
+    for item in (ctx.get("step_findings") or []):
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("status") or "") != "закрыто":
+            continue
+        code = registry.finding_code(str(item.get("text") or ""))
+        if code:
+            closed.add(code)
+    return closed
+
+
 def round_cause_of(counts: dict) -> str:
     """Старший присутствующий класс находки — причина открытого круга (13-S5, §4.2).
 
@@ -6386,6 +6411,13 @@ def _code_findings_decision(ctx: dict, sid: str, step: dict, verdict: dict | Non
     codes = report_finding_codes_at(path)
     if not codes:
         return None
+    # Код, закрытый в реестре шага фактом, шаг не держит (19-S1, F01): без этого APPROVE с
+    # уже закрытой находкой тратил все круги правок и вставал стопом владельцу навсегда.
+    closed = closed_step_finding_codes(ctx)
+    if closed:
+        codes = [code for code in codes if code not in closed]
+        if not codes:
+            return None
     named = ", ".join(codes)
     limit = step_fix_limit(ctx, step)
     if len(fixes) >= limit:
@@ -7713,11 +7745,45 @@ def _prompt_latest_card(fixes: list[dict], stales: list[dict]) -> tuple[dict, st
                                              _round_of_key(item[0])))
 
 
+#: Сколько раз повторяется ревью одной редакции постановки, если карточка круга закрылась
+#: без отчёта (отчёт переименован в `.stale{N}.md` чужой пересборкой). После предела —
+#: стоп владельцу: повтор без ограничения крутил бы конвейер на одном месте.
+PROMPT_REVIEW_REPEAT_LIMIT = 2
+
+
+def _prompt_review_repeat_key(sid: str, round_no: int, repeat: int) -> str:
+    """Ключ повтора ревью редакции: `:promptreview[:N]:r{k}` — серия отдельная и считаемая."""
+    base = f":{sid}:promptreview" + ("" if round_no <= 1 else f":{round_no}")
+    return f"{base}:r{int(repeat)}"
+
+
+def _prompt_review_repeat_cards(ctx: dict, sid: str, round_no: int) -> list[dict]:
+    """Повторы ревью этой редакции по возрастанию номера повтора.
+
+    Повтор — карточка, чей ключ кончается на `:r{k}` серии этой редакции. Отдельная серия
+    нужна потому, что ключ первой ревью уже занят: идемпотентная карточка вернула бы прежнюю,
+    закрытую без отчёта, и решение стояло бы на месте.
+    """
+    base = f":{sid}:promptreview" + ("" if round_no <= 1 else f":{round_no}")
+    pattern = re.compile(re.escape(base) + r":r(\d+)$")
+    rows = [card for card in _prompt_review_cards(ctx, sid)
+            if pattern.search(str(card.get("key") or ""))]
+    return sorted(rows, key=lambda card: int(pattern.search(str(card.get("key"))).group(1)))
+
+
 def _prompt_review_of_round(ctx: dict, sid: str, round_no: int) -> dict | None:
-    """Карточка ревью именно этого круга: первый круг — ключ без номера (так жили до правки)."""
-    suffix = f":{sid}:promptreview" + ("" if round_no <= 1 else f":{round_no}")
+    """Самая свежая карточка ревью этой редакции: первая, а если была — её повтор.
+
+    Первый круг живёт с ключом без номера (`:promptreview`), повтор — серией `:r{k}`.
+    Берётся самая свежая: первая карточка могла закрыться без отчёта (его переименовала
+    пересборка постановки), и тогда решение обязан вести повтор, а не она.
+    """
+    base = f":{sid}:promptreview" + ("" if round_no <= 1 else f":{round_no}")
+    repeats = _prompt_review_repeat_cards(ctx, sid, round_no)
+    if repeats:
+        return repeats[-1]                 # повтор всегда позже первой карточки круга
     for card in _prompt_review_cards(ctx, sid):
-        if (card.get("key") or "").endswith(suffix):
+        if str(card.get("key") or "").endswith(base):
             return card
     return None
 
@@ -7850,8 +7916,21 @@ def _prompt_review_decision(ctx: dict, step: dict) -> dict | None:
                 "reason": f"ревью постановки {sid} упало ({card['status']}): {detail}"}
     verdict = ctx.get("prompt_verdict")
     if verdict is None:
-        return {"action": "stop", "step": sid,
-                "reason": f"ревью постановки {sid} закрыто, но отчёта {report_rel} нет"}
+        # Карточка круга закрыта, а отчёта нет: его переименовала пересборка постановки
+        # (`.stale{N}.md`), и вердикта читать не из чего. Это карточка с дефектом, а не
+        # решение владельца: ставим повтор ревью той же редакции — счёт повторов ограничен,
+        # иначе конвейер стоял бы на этом месте вечно (шаг 17-S7, 05.12.2026).
+        repeats = _prompt_review_repeat_cards(ctx, sid, round_no)
+        if len(repeats) >= PROMPT_REVIEW_REPEAT_LIMIT:
+            return {"action": "stop", "step": sid, "kind": "owner",
+                    "reason": (f"ревью постановки {sid} закрыто без отчёта {report_rel} "
+                               f"{len(repeats)} повтора из {PROMPT_REVIEW_REPEAT_LIMIT} — "
+                               f"решает владелец")}
+        return {"action": "create_prompt_review", "step": sid, "data": step,
+                "round": round_no, "repeat": len(repeats) + 1,
+                "reason": (f"ревью постановки {sid} закрыто без отчёта {report_rel} — "
+                           f"ставлю повтор ревью той же редакции "
+                           f"(повтор {len(repeats) + 1} из {PROMPT_REVIEW_REPEAT_LIMIT})")}
     if verdict["verdict"] in ("NONE", "AMBIGUOUS"):
         what = "строки вердикта нет" if verdict["verdict"] == "NONE" else "строк вердикта несколько"
         return {"action": "stop", "step": sid,
@@ -10765,9 +10844,15 @@ def run_gate(p: Paths, execute: bool = True, create_card=_create_card,
     if action == "create_prompt_review":
         step = decision["data"]
         round_no = int(decision.get("round") or 1)
-        key = f"planloop:{plan_id}:{step['id']}:promptreview"
-        if round_no > 1:
-            key += f":{round_no}"
+        repeat = int(decision.get("repeat") or 0)
+        if repeat > 0:
+            # Повтор ревью редакции: ключ первой ревью занят, идемпотентная карточка вернула бы
+            # закрытую без отчёта (см. `_prompt_review_repeat_key`).
+            key = f"planloop:{plan_id}{_prompt_review_repeat_key(step['id'], round_no, repeat)}"
+        else:
+            key = f"planloop:{plan_id}:{step['id']}:promptreview"
+            if round_no > 1:
+                key += f":{round_no}"
         report_rel = prompt_review_rel(p, step["id"])
         cid = create_card(p, f"[ревью постановки {plan_id} {step['id']}] {step['title']}",
                           prompt_review_card_body(p, step, report_rel,

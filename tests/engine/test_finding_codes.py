@@ -255,6 +255,33 @@ def test_plan7_registry_without_codes_still_reads(tmp_path):
     assert all(registry.finding_code(row["text"]) == "" for row in rows), "код появился из ниоткуда"
 
 
+def test_closed_code_row_releases_step(tmp_path):
+    """Код, закрытый в реестре шага фактом, шаг не держит; `не блокирует` — держит.
+
+    План 19, шаг S1 (05.12.2026): ревьюер вернул APPROVE, находку F01 оставил «не блокирует»,
+    и план навсегда встал стопом «круги правок исчерпаны». Закрытая строка реестра — это
+    утверждение о факте правки (13-S2), и она снимает код с держания шага; авто-статус
+    `не блокирует` (он ставится по классу) код не снимает — правило 9-S3 остаётся в силе.
+    """
+    report = tmp_path / "1-S1.md"
+    report.write_text("## ВЕРДИКТ: APPROVE\n\n## Находки\n\n"
+                      "- [значимая] F01 `app/x.py` — правка вне объявленных файлов\n",
+                      encoding="utf-8")
+    step = dict(STEP, risk="normal")
+    verdict = {"verdict": "APPROVE", "path": str(report)}
+    row = {"id": "F1", "kind": "значимая", "status": "не блокирует",
+           "text": "F01 `app/x.py` — правка вне объявленных файлов"}
+    held = gate._code_findings_decision({"step_findings": [row], "max_fix_rounds": 3},
+                                        "S1", step, verdict, [], "t_review")
+    assert held and held["action"] == "create_fix", held
+
+    closed = dict(row, status="закрыто")
+    assert gate._code_findings_decision({"step_findings": [closed], "max_fix_rounds": 3},
+                                        "S1", step, verdict, [], "t_review") is None
+    assert gate.closed_step_finding_codes({"step_findings": [closed]}) == {"F01"}
+    assert gate.closed_step_finding_codes({"step_findings": [row]}) == set()
+
+
 def test_empty_registry_does_not_crash(project):
     """Ни файла, ни отчёта: печать строк даёт служебную строку, проверки не падают."""
     p = paths(project)

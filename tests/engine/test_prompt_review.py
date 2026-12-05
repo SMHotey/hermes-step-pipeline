@@ -257,6 +257,54 @@ def test_prompt_fix_rounds_exhausted_stops(stand):
     assert "planloop:1:S1:promptfix:3" not in keys_of(db)
 
 
+def test_prompt_review_without_report_orders_repeat(stand):
+    """Карточка ревью постановки закрыта без отчёта → повтор ревью, а не вечный стоп.
+
+    Шаг 17-S7 (05.12.2026): пересборка постановки переименовала отчёт ревьюера в
+    `.stale6.md`, карточка круга осталась `done`, и тик вставал стопом «ревью постановки
+    закрыто, но отчёта нет» на каждом обходе — выйти из этого состояния было нечем. Теперь
+    ставится повтор ревью той же редакции (ключ `:r{k}`), предел повторов — стоп владельцу.
+    """
+    root, p, db = stand
+    write_plan(root, plan_body(3))
+    write_prompt(root, "S1", recon="1111111")
+    first = gate.run_gate(p, execute=True, notify_fn=quiet)
+    assert first["decision"]["action"] == "create_prompt_review", first["decision"]
+    complete(db, ":promptreview")                       # ревьюер закрылся, отчёта нет
+
+    again = gate.run_gate(p, execute=True, notify_fn=quiet)
+    assert again["decision"]["action"] == "create_prompt_review", again["decision"]
+    assert again["decision"]["repeat"] == 1
+    assert "planloop:1:S1:promptreview:r1" in keys_of(db)
+    assert gate.load_stop(p) is None                    # конвейер не встал
+
+    waiting = gate.run_gate(p, execute=True, notify_fn=quiet)
+    assert waiting["decision"]["action"] == "idle", waiting["decision"]
+
+    write_report(root, "APPROVE", recon="1111111")      # повтор написал отчёт
+    complete(db, ":promptreview:r1")
+    started = gate.run_gate(p, execute=True, notify_fn=quiet)
+    assert started["decision"]["action"] == "create_step", started["decision"]
+    assert "planloop:1:S1:step" in keys_of(db)
+
+
+def test_prompt_review_repeat_limit_stops_for_owner(stand):
+    """Два повтора без отчёта — стоп владельцу: повторы кончились, а вердикта нет."""
+    root, p, db = stand
+    write_plan(root, plan_body(3))
+    write_prompt(root, "S1", recon="1111111")
+    gate.run_gate(p, execute=True, notify_fn=quiet)
+    complete(db, ":promptreview")
+    for repeat in (1, 2):
+        gate.run_gate(p, execute=True, notify_fn=quiet)
+        assert f"planloop:1:S1:promptreview:r{repeat}" in keys_of(db)
+        complete(db, f":promptreview:r{repeat}")
+    stopped = gate.run_gate(p, execute=True, notify_fn=quiet)
+    assert stopped["decision"]["action"] == "stop", stopped["decision"]
+    assert "решает владелец" in stopped["decision"]["reason"]
+    assert "planloop:1:S1:step" not in keys_of(db)
+
+
 def test_prompt_review_modes(stand):
     """`always` ревьюит свежую постановку, `never` пропускает заведомо устаревшую.
 
