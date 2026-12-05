@@ -53,6 +53,24 @@ STOP_AGE_MINUTES = 60
 #: Сколько назад смотрим инциденты cron: «cron incidents за 24 ч» по плану.
 CRON_WINDOW_HOURS = 24
 
+#: Окно сигнала диспетчера шлюза (план 20, S5). Ключа конфига нет — Д1 постановки:
+#: третий ключ поведения противоречил бы §Допущениям 7 плана, а ключ без строки в
+#: `DEFAULTS` — мёртвая настройка (`config._watchdog` отбрасывает незнакомый ключ).
+DISPATCH_WINDOW_MINUTES = 30
+
+#: Сколько последних строк журнала шлюза читать: сегодня файл 3,1 МБ и 21 715 строк
+#: (снимок Ф3), целиком его читать на каждом проходе сканера незачем.
+DISPATCH_TAIL_LINES = 400
+
+#: Точная фраза строки, которую пишет диспетчер шлюза (Д4): тегированная форма
+#: (`kanban dispatcher [имя]: …`) и служебные строки (`reaped …`, `max_in_progress=`)
+#: находкой не считаются — это другая борда или другой смысл строки.
+DISPATCH_MARK = "gateway.run: kanban dispatcher stuck: ready queue non-empty"
+
+#: Метка времени в начале строки журнала: `%Y-%m-%d %H:%M:%S`, миллисекунды после
+#: запятой допускаются.
+LOG_STAMP_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})(?:[,.]\d+)?")
+
 #: Остальные статусы борды нетерминальны: `blocked` висит так же, как `todo`.
 TERMINAL_STATUSES = ("done", "archived")
 
@@ -87,14 +105,19 @@ KIND_RULES = {
     # живым. Починки у вида нет: лечится не карточкой, а окружением (бюджет квитанции,
     # снапшоты чекпоинтов, размер state.db), поэтому `healable` — False.
     "worker_crash_loop": ("high", False),
+    # План 20, S5. Диспетчер шлюза не поднимает воркеров: очередь `ready` непустая,
+    # а воркеров ноль. Починки у вида нет осознанно: рестарт шлюза — решение
+    # владельца (§Допущение 6 плана), в `keeper_heal.ACTIONS` вид не попадает, а
+    # строка `KIND_HINTS` называет ему команду рестарта.
+    "dispatch_stuck": ("high", False),
 }
 
 #: Статусы попытки, которыми борда сообщает о падении воркера, а не о работе шага.
 CRASH_STATUSES = ("crashed", "failed")
 
 #: Порядок источников в выводе: два прогона отличаются только временем и находками.
-SOURCE_NAMES = ("cron", "board", "attempts", "stop_flags", "tick_lock", "panel", "git",
-                "engine", "version", "skills")
+SOURCE_NAMES = ("cron", "board", "attempts", "dispatcher", "stop_flags", "tick_lock", "panel",
+                "git", "engine", "version", "skills")
 
 #: Ровно эти три статуса источника (D4): нечитаемый источник — строка, не симптом.
 SOURCE_STATUSES = ("ok", "skipped", "error")
@@ -242,6 +265,63 @@ def _read_json(path: Path) -> dict:
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
+
+
+# ───────────────────────────── дом установки и журнал ─────────────────────────────
+
+def install_home() -> Path:
+    """Корень установки Hermes — зеркало `step_pipeline.project.install_home` (Ф5).
+
+    Импорт `step_pipeline.project` из движка запрещён: его нет в `ENGINE_FILES`, в
+    копии `.pipeline/` он не появится, и импорт уронил бы источник в проекте. Поэтому
+    правила повторены здесь, а паритет двух реализаций стережёт тест
+    `test_install_home_matches_project_module` — как `engine_digest` против `gate`.
+
+    `HERMES_HOME` в кроне и в панели, запущенной из профиля, указывает на
+    `<корень>/profiles/<имя>`; всё, что принадлежит установке (журнал шлюза), живёт
+    в корне. Профиль поэтому схлопывается до корня — ровно как у мастера установки.
+    """
+    env = os.environ.get("HERMES_HOME")
+    if env:
+        home = Path(env).expanduser()
+        return home.parent.parent if home.parent.name == "profiles" else home
+    local = os.environ.get("LOCALAPPDATA")
+    base = Path(local) / "hermes" if local else Path.home() / ".hermes"
+    profile = os.environ.get("HERMES_PROFILE")
+    if profile and (base / "profiles" / profile).is_dir():
+        base = base / "profiles" / profile
+    return base.parent.parent if base.parent.name == "profiles" else base
+
+
+def _tail_lines(path: Path, limit: int) -> list[str]:
+    """Последние `limit` строк файла: чтение блоками от конца, а не `read_text()`.
+
+    Журнал шлюза — 3,1 МБ и десятки тысяч строк (снимок Ф3), сканер идёт каждый час
+    и читать его целиком незачем. Байты декодируются с `errors="replace"`: битая
+    кодировка в середине файла не роняет проход (требование тестов плана).
+    """
+    block = 64 * 1024
+    with Path(path).open("rb") as fh:
+        fh.seek(0, os.SEEK_END)
+        position = fh.tell()
+        data = b""
+        while position > 0 and data.count(b"\n") <= limit:
+            step = min(block, position)
+            position -= step
+            fh.seek(position)
+            data = fh.read(step) + data
+    return data.decode("utf-8", errors="replace").splitlines()[-limit:]
+
+
+def _log_stamp(line: str) -> float | None:
+    """Метка времени строки журнала в epoch; строка без неё — `None`, не исключение."""
+    match = LOG_STAMP_RE.match(line)
+    if not match:
+        return None
+    try:
+        return datetime.strptime(match.group(1), "%Y-%m-%d %H:%M:%S").timestamp()
+    except ValueError:
+        return None
 
 
 # ───────────────────────────── источники ─────────────────────────────
@@ -556,6 +636,48 @@ def _src_attempts(s: _Scan) -> None:
     s.source("attempts", "ok", detail)
 
 
+def _src_dispatcher(s: _Scan) -> None:
+    """Диспетчер шлюза не поднимает воркеров (план 20, S5).
+
+    Журнал шлюза — единственный источник сигнала: борда о молчащем диспетчере не
+    пишет, а строки `stuck` в журнале уже есть. Читается хвост (`DISPATCH_TAIL_LINES`),
+    находкой считается только точная фраза `DISPATCH_MARK` в окне
+    `DISPATCH_WINDOW_MINUTES` (Д4). Один симптом на проход (Д3): причина одна, а строк
+    в окне было 147 на снимке Ф3 — симптом на строку забил бы реестр находок.
+
+    Адрес — стабильный `gateway.log`, а не «число строк и время последней» (Д2):
+    `symptom_id` считается от адреса, и время в нём ломало бы кулдаун смотрителя.
+    """
+    path = install_home() / "logs" / "gateway.log"
+    if not path.is_file():
+        s.source("dispatcher", "skipped", "журнала шлюза нет: logs/gateway.log")
+        return
+    try:
+        lines = _tail_lines(path, DISPATCH_TAIL_LINES)
+    except OSError as exc:
+        s.source("dispatcher", "error", f"журнал шлюза не читается: {exc}")
+        return
+    window = DISPATCH_WINDOW_MINUTES * 60
+    inside = 0
+    last = 0.0
+    for line in lines:
+        if DISPATCH_MARK not in line:
+            continue
+        stamp = _log_stamp(line)
+        if stamp is None or s.now - stamp > window:
+            continue
+        inside += 1
+        last = max(last, stamp)
+    if inside <= 0:
+        s.source("dispatcher", "ok", "строк stuck в окне нет")
+        return
+    moment = datetime.fromtimestamp(last).strftime("%d.%m.%Y %H:%M")
+    s.add("dispatch_stuck", "gateway.log",
+          f"строк stuck в окне {inside} (порог {DISPATCH_WINDOW_MINUTES} мин),"
+          f" последняя {moment} — рестарт: hermes gateway restart")
+    s.source("dispatcher", "ok", f"строк stuck в окне: {inside}")
+
+
 def _src_stop_flags(s: _Scan) -> None:
     """Стоп-флаги планов старше `STOP_AGE_MINUTES` — забытый стоп, а не свежий.
 
@@ -785,6 +907,7 @@ _SOURCES = {
     "cron": _src_cron,
     "board": _src_board,
     "attempts": _src_attempts,
+    "dispatcher": _src_dispatcher,
     "stop_flags": _src_stop_flags,
     "tick_lock": _src_tick_lock,
     "panel": _src_panel,
