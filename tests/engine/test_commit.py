@@ -197,3 +197,37 @@ def test_push_runs_when_upstream_configured(tmp_path: Path) -> None:
     assert "нечего коммитить" in detail
     assert "пуш выполнен" in detail
     assert git(root, "rev-parse", "origin/main") == git(root, "rev-parse", "HEAD")
+
+
+def test_broken_pending_commit_does_not_crash_tick(tmp_path: Path) -> None:
+    """Кривой тип `pending_commit` не роняет тик и не выдумывает коммит (F04/F21, 19-S1).
+
+    Файл состояния — внешние данные. `pending_commit: 5` давал `AttributeError` в
+    `retry_pending`, а запись без `files`/`step` — `KeyError`; обе валили тик. Класс
+    тот же, что закрытый F2 (`_list_field`/`_dict_field`): восстанавливать из такой
+    записи нечего, поэтому она снимается с сообщением, а HEAD не двигается.
+    """
+    root = make_repo(tmp_path)
+    p = paths(root)
+    head_before = git(root, "rev-parse", "HEAD")
+    says: list[str] = []
+
+    for broken in (5, "abc", ["docs/plans/1-demo.md"], {"step": "S1"}, {"files": []}):
+        gate.save_state(p, {"pending_commit": broken, "stall_reported": 1})
+        said_before = len(says)
+        result = gate.retry_pending(p, notify_fn=says.append)
+
+        assert result is not None and result["applied"] is False, (broken, result)
+        assert gate.load_state(p) == {"stall_reported": 1}, broken   # соседние поля целы
+        assert git(root, "rev-parse", "HEAD") == head_before, broken
+        assert len(says) == said_before + 1, says[said_before:]
+        assert "отложенный коммит не читается" in says[-1], says[-1]
+
+    # Здоровая запись по-прежнему доходит до коммита: ветка не глушит штатный повтор.
+    touch_plan(root)
+    gate.save_state(p, {"pending_commit": {"files": [PLAN_REL], "step": "S1"}})
+    result = gate.retry_pending(p, notify_fn=says.append)
+
+    assert result is not None and result["applied"] is True, result
+    assert head_files(root) == [PLAN_REL]
+    assert gate.load_state(p) == {}

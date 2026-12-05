@@ -594,7 +594,13 @@ def _reported_field(value) -> list[str]:
     сортировкой и `upper()` здесь сломала бы и узнавание повтора, и выбор хвоста.
     Кривой тип (`stall_reported: 5`) читается пустым списком, а не `TypeError` в тике
     (тот же класс, что F4 шага 19-S1: файл состояния — внешние данные).
+
+    Пустое значение (в том числе `""`) — пустой список, как у прежнего
+    `state.get(...) or []`: пустая строка не id прогона и не должна давать отметку `""`
+    (F17/F22 шага 19-S1).
     """
+    if not value:
+        return []
     if isinstance(value, str):
         items: list = [value]
     elif isinstance(value, (list, tuple)):
@@ -11242,9 +11248,24 @@ def retry_pending(p: Paths, notify_fn=None) -> dict | None:
     pending = state.get("pending_commit")
     if not pending:
         return None
+    if not isinstance(pending, dict):
+        files, step = None, ""
+    else:
+        files, step = pending.get("files"), pending.get("step")
+    if not isinstance(files, (list, tuple)) or not files or not step:
+        # Файл состояния — внешние данные: запись с кривым типом (`pending_commit: 5`)
+        # или без обязательных полей валила тик `AttributeError`/`KeyError`. Восстановить
+        # из такой записи нечего (нет ни файлов, ни шага), поэтому она снимается с
+        # сообщением владельцу, а не молча копится и не выдумывает коммит.
+        state.pop("pending_commit", None)
+        save_state(p, state)
+        say = notify_fn or (lambda text: notify(p.cfg, text))
+        say(f"⚠️ отложенный коммит не читается ({type(pending).__name__}) — запись снята, "
+            f"коммит шага не выполнен; проверьте журнал плана {p.plan_id}")
+        return {"applied": False, "detail": f"pending commit broken: {type(pending).__name__}"}
     message = str(pending.get("message") or
-                  f"docs(plan): закрыт шаг {pending['step']} плана {p.plan_id} (ревью APPROVE)")
-    ok, detail = commit_and_push(p, pending["files"], message)
+                  f"docs(plan): закрыт шаг {step} плана {p.plan_id} (ревью APPROVE)")
+    ok, detail = commit_and_push(p, list(files), message)
     if ok:
         state.pop("pending_commit", None)
         save_state(p, state)

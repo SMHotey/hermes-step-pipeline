@@ -318,3 +318,20 @@ def test_wrong_type_stall_reported_does_not_crash(stand: Path):
     state = {"stall_reported": 5}
     assert gate.report_stalls(p, {"step": {"id": "S1"}, "state": state}) == 0
     assert state == {"stall_reported": 5}               # кривое поле не переписано
+
+
+def test_empty_reported_field_reads_empty_list(stand: Path):
+    """Пустая строка отмечает пустой список, а не отметку `""` (F17/F22 шага 19-S1).
+
+    Прежнее `state.get(...) or []` на пустой строке давало `[]`; `_reported_field`
+    вернул `[""]` — форма значения разошлась с прежней. Такая отметка ни с чем не
+    совпадёт, но «отметка есть» ошибочно видно в состоянии. Порядок и регистр
+    непустых отметок при этом сохранены.
+    """
+    assert gate._reported_field("") == []
+    assert gate._reported_field("  ") == ["  "]          # непустая строка — прежняя форма
+    assert gate._reported_field(None) == []
+    assert gate._reported_field(0) == []
+    assert gate._reported_field([]) == []
+    assert gate._reported_field(["Run-1", "run-2"]) == ["Run-1", "run-2"]
+    assert gate._reported_field(5) == []
