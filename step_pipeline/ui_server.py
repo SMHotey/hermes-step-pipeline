@@ -19,13 +19,17 @@
     GET  /api/setup        мастер установки: шаги, следующий шаг, значения формы (без токена)
     GET  /api/config       конфигурация проекта: pipeline.json, ошибки его разбора и
                            резервная копия (?project=<id> — проект реестра); только чтение
+    GET  /api/novice       наставник: текущий шаг простым языком (четыре строки), последний
+                           прогон сборки, журнал авто-приёмов и доступность отмены
+                           (?plan=<N>&project=<id>); при отсутствии брифа или шага —
+                           пустое состояние с причиной и код 200, а не ошибка
     POST /api/setup        один шаг мастера: {"step": ..., "values": {...}},
                            заголовок X-Pipeline-Panel; токен уходит в .env профиля
                            и обратно в браузер не возвращается
     POST /api/action       действия: tick, stop, resume, hold, unhold, answer,
                            pause_all, resume_all, autostart,
                            preview_config, save_config, revert_config,
-                           save_telegram, test_telegram
+                           save_telegram, test_telegram, novice_undo
     POST /api/plan-mode    режим планировщика: {"on": true|false}, заголовок X-Pipeline-Panel
     POST /api/plan/accept  утвердить план: {"plan": "<номер>"}, заголовок X-Pipeline-Panel;
                            проверки → перенос черновика → запись утверждения с sha256
@@ -89,8 +93,10 @@ import urllib.request
 
 try:
     from . import autostart
+    from . import brief
     from . import dispatcher as disp
     from . import doctor
+    from . import novice
     from . import panel_pause
     from . import plan_accept
     from .engine import plan_lint
@@ -104,8 +110,10 @@ try:
     from . import update
 except ImportError:  # pragma: no cover
     import autostart  # type: ignore
+    import brief  # type: ignore
     import dispatcher as disp  # type: ignore
     import doctor  # type: ignore
+    import novice  # type: ignore
     import panel_pause  # type: ignore
     import plan_accept  # type: ignore
     from engine import plan_lint  # type: ignore
@@ -423,6 +431,19 @@ def act_unhold(state: State, payload: dict) -> dict:
     plan = str(payload.get("plan") or "").strip()
     extra = ["--plan", plan] if plan else []
     return _run_engine(state, "--unhold", step, *extra)
+
+
+def act_novice_undo(state: State, payload: dict) -> dict:
+    """Отменить авто-приём плана — тем же `novice.undo`, что у CLI (Д8).
+
+    Панель не переписывает отказ и статусы (`undone/not-accepted/expired/started/conflict`):
+    это контракт CLI и панели, второй его расчёт разошёлся бы с командой. Нет номера плана —
+    ошибка ввода, общая ветка `POST /api/action` превратит её в код 400.
+    """
+    plan = str(payload.get("plan") or "").strip()
+    if not plan.isdecimal():
+        return {"ok": False, "error": "нужно поле plan: номер плана"}
+    return novice.undo(state.project, plan)
 
 
 def act_dispatcher(state: State, payload: dict) -> dict:
@@ -1251,6 +1272,7 @@ ACTIONS = {
     "revert_config": act_revert_config,
     "save_telegram": act_save_telegram,
     "test_telegram": act_test_telegram,
+    "novice_undo": act_novice_undo,
     "update": act_update,
 }
 
@@ -1266,6 +1288,147 @@ def _display_name(root: Path) -> str:
     """Имя проекта для панели: `project` из `pipeline.json`, иначе имя каталога."""
     name = str(proj.read_config(root).get("project") or "").strip()
     return name or Path(root).name
+
+
+# ───────────────────────── наставник (план 21, S6) ─────────────────────────
+
+def _novice_plan_id(root: Path, cfg: dict, raw: Any) -> str:
+    """Какой план показывает наставник (Д7): `?plan=N`, первый ведомый, первый файл.
+
+    Порядок такой, что вкладка без номера в адресе открывает не пустоту: сначала явный
+    номер, потом первый ведомый план с файлом на диске, потом первый файл каталога планов.
+    Своего списка планов здесь нет — каталог и номер берутся из `plan_accept`.
+    """
+    text = str(raw or "").strip()
+    if text.isdecimal():
+        return str(int(text))
+    for item in cfg.get("driven_plans") or []:
+        number = str(item).strip()
+        if number.isdecimal() and plan_accept.find_plan(root, number) is not None:
+            return str(int(number))
+    try:
+        files = sorted(plan_accept.plans_dir(root).glob("*.md"))
+    except OSError:
+        return ""
+    for path in files:
+        number = plan_accept.plan_number(path.name)
+        if number:
+            return number
+    return ""
+
+
+def _empty_build() -> dict:
+    """Пустая форма прогона (Д13): панель отвечает на вопрос «что гонялось», а не падает."""
+    return {"found": False, "step": "", "sha": "", "total": 0, "green": 0,
+            "seconds": 0.0, "text": "", "when": ""}
+
+
+def _seconds_text(seconds: float) -> str:
+    """`41 с` / `1 мин 20 с` — тот же текст, что пишет страж в журнал.
+
+    Движок в проект вендорится, импортировать `gate.runs_counter` из плагина нельзя,
+    поэтому строка повторяется здесь слово в слово: расхождение читалось бы как разные
+    прогоны у панели и журнала.
+    """
+    total = int(round(float(seconds or 0)))
+    if total >= 60:
+        return f"{total // 60} мин {total % 60} с"
+    return f"{total} с"
+
+
+def _proof_when(root: Path, plan_id: str, step_id: str) -> str:
+    """Когда был прогон: mtime свежайшего доказательства — в доказательстве времени нет."""
+    folder = proj.state_dir(root) / "runs"
+    prefix = f"plan-{plan_id}-{str(step_id).upper()}-"
+    try:
+        files = sorted((path for path in folder.glob(f"{prefix}*.json")),
+                       key=lambda path: path.stat().st_mtime, reverse=True)
+        if not files:
+            return ""
+        return time.strftime("%d.%m.%Y %H:%M", time.localtime(files[0].stat().st_mtime))
+    except OSError:
+        return ""
+
+
+def _build_view(root: Path, plan_id: str, step_id: str) -> dict:
+    """Последний прогон шага одной строкой и четырьмя числами (Д13).
+
+    Читатель — `snapshot._step_runs`, уже написанный к снимку: второго разбора
+    доказательства панель не заводит. Файла нет — пустая форма, а не ошибка.
+    """
+    view = _empty_build()
+    if not plan_id or not step_id:
+        return view
+    proof = snap._step_runs(root, plan_id, step_id)
+    total = int(proof.get("total") or 0)
+    if not proof.get("sha") and not total:
+        return view
+    green = int(proof.get("green") or 0)
+    seconds = float(proof.get("seconds") or 0)
+    view.update(found=True, step=str(step_id), sha=str(proof.get("sha") or ""),
+                total=total, green=green, seconds=seconds,
+                text=f"Прогоны: {green}/{total}, {_seconds_text(seconds)}" if total else "",
+                when=_proof_when(root, plan_id, step_id))
+    return view
+
+
+def _novice_empty(view: dict, reason: str) -> dict:
+    """Пустое состояние — не ошибка (Д6): план, шаг и объяснение отсутствуют честно."""
+    view.update(empty=True, reason=str(reason), plan=None, step=None, explain=None)
+    view["build"] = _empty_build()
+    return view
+
+
+def novice_view(state: "State", plan_raw: Any = "") -> dict:
+    """Ответ `GET /api/novice`: шаг, четыре строки, прогон, журнал и отмена (Д5–Д7).
+
+    Текущий шаг отдаёт движок (`next_step.py --json`), второго парсера плана в панели нет:
+    второй разбор разошёлся бы со стражем. Порядок пустых состояний — первое недостающее
+    звено: нет брифа → нет плана → все шаги закрыты. Ответ всегда 200: причина — данные,
+    а не сбой.
+    """
+    root = Path(state.project)
+    cfg = proj.read_config(root)
+    brief_path = root / brief.BRIEF_REL
+    journal = novice.read_decisions(root)
+    view = {
+        "ok": True, "empty": False, "reason": "",
+        "preview": bool(getattr(state, "preview", False)),
+        "project": {"id": state.id, "name": state.name},
+        "brief": {"path": brief.BRIEF_REL.as_posix(), "present": brief_path.is_file()},
+        "plan": None, "step": None, "explain": None, "build": _empty_build(),
+        "labels": dict(novice.EXPLAIN_LABELS),
+        "journal": journal,
+        "undo": {"plan": "", "available": False, "reason": "плана нет", "command": ""},
+    }
+    plan_id = _novice_plan_id(root, cfg, plan_raw)
+    if plan_id:
+        view["undo"] = novice.undo_status(root, plan_id)
+    if not brief_path.is_file():
+        return _novice_empty(view, "нет docs/BRIEF.md — начни с брифа")
+    if not plan_id:
+        return _novice_empty(view, "плана нет — закажи его")
+    try:
+        package = proj.engine_json(root, "next_step.py", "--plan", plan_id)
+    except Exception as exc:                                # noqa: BLE001
+        reason = (f"плана {plan_id} нет — закажи его"
+                  if plan_accept.find_plan(root, plan_id) is None
+                  else f"план {plan_id} не читается движком: {exc}")
+        return _novice_empty(view, reason)
+    package = package if isinstance(package, dict) else {}
+    step = package.get("next")
+    if not isinstance(step, dict) or not step:
+        return _novice_empty(view, f"все шаги плана {plan_id} закрыты")
+    step_id = str(step.get("id") or "")
+    view["plan"] = {"id": plan_id, "file": str(package.get("plan_file") or ""),
+                    "steps_total": int(package.get("steps_total") or 0),
+                    "closed": [str(item) for item in package.get("closed") or []]}
+    view["step"] = {"id": step_id, "title": str(step.get("title") or ""),
+                    "risk": str(step.get("risk") or "normal"),
+                    "owner": str(step.get("owner") or "")}
+    view["explain"] = novice.explain(package, step)
+    view["build"] = _build_view(root, plan_id, step_id)
+    return view
 
 
 def _registry_rows(project: Path, extra_projects: list[str | Path] | None) -> list[dict]:
@@ -2619,6 +2782,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/config":
             self._get_config()
             return
+        if path == "/api/novice":
+            self._get_novice()
+            return
         if path == "/api/health":
             self._json(200, {"ok": True, "root": str(self.state.project),
                                    "version": plugin_version(), "ui_sha": ui_sha()})
@@ -2676,6 +2842,28 @@ class Handler(BaseHTTPRequestHandler):
             self._json(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
             return
         self._json(200, {"ok": True, **data})
+
+    # ── наставник (план 21, S6) ──
+    def _get_novice(self) -> None:
+        """Наставник: шаг, четыре строки, прогон, журнал авто-приёмов и отмена.
+
+        Только чтение: действий маршрут не выполняет, отмена — отдельный жест
+        `novice_undo` в `POST /api/action` (Д8). Пустое состояние отвечает 200 и причиной:
+        отсутствие брифа или открытого шага — не сбой панели (§6.3).
+        """
+        if not self._local_only():
+            self._json(403, {"ok": False, "error": "только localhost"})
+            return
+        query = self._query()
+        state = self._choose_project(query.get("project"))
+        if state is None:
+            return
+        try:
+            data = novice_view(state, query.get("plan"))
+        except Exception as exc:                                # noqa: BLE001
+            self._json(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+            return
+        self._json(200, data)
 
     # ── проверки (план 3 S5) ──
     def _get_checks(self) -> None:

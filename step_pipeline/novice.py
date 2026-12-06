@@ -42,6 +42,12 @@ DECISIONS_REL = "docs/reports/novice-decisions.md"
 RISK_WORDS = ("деплой", "миграц", "удал", "деньг", "оплат")
 DECISION_COLUMNS = ("Дата", "План", "Решение", "Причина", "Что проверено", "Как отменить")
 
+#: Четыре строки объяснения шага: ключи в порядке показа и подписи рядом с ними.
+#: Объяснение — функция от полей шага: ни файлов, ни сети, ни модели (Д1).
+EXPLAIN_KEYS = ("what", "why", "check", "skip")
+EXPLAIN_LABELS = {"what": "Что делаем", "why": "Зачем", "check": "Чем проверим",
+                  "skip": "Что будет, если не делать"}
+
 #: Что именно проверяет дверь — эта же строка уходит в журнал решений.
 CHECKS = "линтер плана (plan_lint), риск-слова, шаги риска high"
 #: Причина приёма в журнале: дверь не «молча пропустила», а перечислила, что проверено.
@@ -272,7 +278,156 @@ def append_decision(project, record: dict) -> Path:
     return path
 
 
+# ───────────────────────────── наставник: строки шага ─────────────────────────────
+
+def explain(plan, step) -> dict[str, str]:
+    """Четыре строки объяснения шага простым языком (Д1, Д2).
+
+    Вход — словари от `next_step.build_package` (`plan` и `step`), выход — ровно
+    `EXPLAIN_KEYS` строк в этом порядке. Возможности модели здесь нет и быть не должно:
+    объяснение — функция от полей шага, поэтому одинаковый вход даёт одинаковый ответ.
+    Пустые поля не ломают: каждая строка остаётся непустой и честной — «проверок в плане
+    не объявлено» лучше выдуманного гейта.
+    """
+    plan = plan if isinstance(plan, dict) else {}
+    step = step if isinstance(step, dict) else {}
+    step_id = _line(step.get("id"))
+    title = _line(step.get("title"))
+    files = [_line(item) for item in step.get("files") or [] if _line(item)]
+    plan_id = _line(plan.get("plan_id"))
+
+    if step_id and title:
+        what = f"Шаг {step_id} «{title}»"
+    elif step_id:
+        what = f"Шаг {step_id}"
+    elif title:
+        what = f"Шаг «{title}»"
+    else:
+        what = f"Шаг плана {plan_id}" if plan_id else "Шаг плана без названия"
+    if files:
+        shown = ", ".join(files[:3])
+        rest = f" и ещё {len(files) - 3}" if len(files) > 3 else ""
+        what = f"{what} · файлы: {shown}{rest}"
+
+    why = _line(step.get("goal")) or "цель шага в плане не записана"
+
+    check = _check_line(step)
+
+    dod = _line(step.get("dod"))
+    tail = ("шаг не закроется, следующий не начнётся, журнал плана останется без строки")
+    skip = f"Готово = {dod}. Без этого: {tail}" if dod else f"Без этого шага: {tail}"
+
+    return {key: _line(value) for key, value in
+            {"what": what, "why": why, "check": check, "skip": skip}.items()}
+
+
+def read_decisions(project, limit: int = 20) -> dict:
+    """Последние `limit` строк журнала решений (Д3): формат — собственность этого модуля.
+
+    Возвращает `{"path", "exists", "columns", "rows"}`: `path` относительный (ту же строку
+    печатает CLI после приёма), `columns` — `DECISION_COLUMNS`, `rows` — строки таблицы
+    списками ячеек, старые сверху. Шапка, разделитель и строки с другим числом ячеек
+    пропускаются; битый или нечитаемый файл — пустые `rows`, а не исключение: панель
+    отвечает на вопрос «что решали», а не падает на испорченном журнале.
+    """
+    path = decisions_path(project)
+    result = {"path": DECISIONS_REL, "exists": path.is_file(),
+              "columns": list(DECISION_COLUMNS), "rows": []}
+    if not result["exists"]:
+        return result
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return result
+    rows: list[list[str]] = []
+    width = len(DECISION_COLUMNS)
+    for line in lines:
+        text = line.strip()
+        if not text.startswith("|") or not text.endswith("|"):
+            continue
+        cells = [cell.strip() for cell in text.strip("|").split("|")]
+        if len(cells) != width or cells[0] == DECISION_COLUMNS[0]:
+            continue
+        if all(set(cell) <= {"-", ":", " "} for cell in cells):
+            continue
+        rows.append(cells)
+    if limit and limit > 0:
+        rows = rows[-int(limit):]
+    result["rows"] = rows
+    return result
+
+
+def undo_status(project, plan) -> dict:
+    """Доступна ли отмена приёма — тем же расчётом, что у `undo` (Д4).
+
+    Второй проверки окна быть не может: расхождение «кнопка разрешает, команда отказывает» —
+    худший вид расхождения панели и CLI. Поэтому причины те же, что в `undo`, слово в слово
+    по смыслу: «плана нет», «не утверждён», окно истекло, «план уже начат».
+    """
+    project = Path(project)
+    text = _line(plan)
+    result = {"plan": "", "available": False, "reason": "", "command": ""}
+    if not text.isdecimal():
+        result["reason"] = "номер плана должен быть числом"
+        return result
+    number = str(int(text))
+    result["plan"] = number
+    final = plan_accept.find_plan(project, number)
+    if final is None:
+        result["reason"] = f"плана {number} нет в каталоге планов"
+        return result
+    record = _read_approval(project, number)
+    if record is None:
+        result["reason"] = f"план {number} не утверждён — отменять нечего"
+        return result
+    cfg = _load_config(project)
+    hours = 24
+    if cfg is not None:
+        hours = int((getattr(cfg, "novice", None) or {}).get("undo_hours", 24))
+    stamp = _approved_timestamp(record)
+    if stamp is None:
+        result["reason"] = f"в записи утверждения плана {number} нет даты — окно не проверить"
+        return result
+    if datetime.now().timestamp() - stamp > hours * 3600:
+        result["reason"] = f"окно отмены плана {number} истекло ({hours} ч с утверждения)"
+        return result
+    if (proj.state_dir(project) / f"plan_{number}_state.json").is_file():
+        result["reason"] = f"план {number} уже начат — отмена доступна только до первого шага"
+        return result
+    result.update(available=True,
+                  command=f"hermes pipeline start --undo {number}")
+    return result
+
+
 # ───────────────────────────── внутреннее ─────────────────────────────
+
+def _check_line(step: dict) -> str:
+    """Строка «чем проверим»: первый прогон, иначе первый гейт, иначе честный отказ."""
+    for run in step.get("runs") or []:
+        if not isinstance(run, dict):
+            continue
+        command = _line(run.get("command"))
+        if not command:
+            continue
+        expect = _line(run.get("expect")) or "exit"
+        value = _line(run.get("value"))
+        if expect == "exit":
+            return f"Прогон: {command} — ждём код {value or '0'}"
+        if expect == "contains":
+            return f"Прогон: {command} — ждём в выводе «{value}»"
+        if expect == "regex":
+            return f"Прогон: {command} — ждём совпадение с «{value}»"
+        return f"Прогон: {command}"
+    gates = [_line(gate) for gate in step.get("gates") or [] if _line(gate)]
+    if gates:
+        return f"Гейт: {gates[0]}"
+    return "проверок в плане не объявлено — шаг закроется по отчёту, а не по зелёному прогону"
+
+
+def _line(value: object) -> str:
+    """Строка в одну линию: объяснение живёт строкой панели, переводы строк ей чужие."""
+    return " ".join(str(value if value is not None else "").split())
+
 
 def _blank(project: Path) -> dict:
     """Заготовка ответа: панель и CLI читают одни и те же ключи."""

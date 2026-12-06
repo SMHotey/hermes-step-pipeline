@@ -399,6 +399,8 @@
   <nav class="tabs" role="tablist" aria-label="Разделы панели">
     <button class="tab active" data-tab="overview" id="tab-btn-overview" role="tab"
             aria-selected="true" aria-controls="tab-overview">Обзор</button>
+    <button class="tab" data-tab="novice" id="tab-btn-novice" role="tab"
+            aria-selected="false" aria-controls="tab-novice">Наставник</button>
     <button class="tab" data-tab="plans" id="tab-btn-plans" role="tab"
             aria-selected="false" aria-controls="tab-plans">Планы</button>
     <button class="tab" data-tab="step" id="tab-btn-step" role="tab"
@@ -517,6 +519,27 @@
     </section>
   </div>
   </div>
+  </div>
+
+  <!-- Вкладка «Наставник» (план 21 S6): текущий шаг простым языком, последний прогон
+       сборки и одна кнопка решения. Объяснение собирает сервер из полей шага
+       (`/api/novice`): модель здесь не участвует, поэтому строки одинаковы при повторе. -->
+  <div class="tab-panel" id="tab-novice">
+    <section>
+      <div class="ov-head">Наставник <span class="muted" id="novice-when"></span></div>
+      <div id="novice-empty" class="muted" hidden>шаг не загружен</div>
+      <div id="novice-body">
+        <div class="ov-head" id="novice-step">шаг не загружен</div>
+        <div id="novice-explain" class="cards"></div>
+        <div class="ov-reason" id="novice-build">прогонов ещё не было</div>
+        <div class="step-actions">
+          <button type="button" id="novice-undo">Отменить приём</button>
+          <span class="muted" id="novice-undo-note"></span>
+        </div>
+        <div class="plans-title">История авто-приёмов</div>
+        <div id="novice-journal" class="clip"></div>
+      </div>
+    </section>
   </div>
 
   <!-- Вкладка «Планы» (0.33): черновики сверху, планы — карточками. Поля прежние, но
@@ -1027,7 +1050,8 @@ function actionLabel(action) {
           autostart: "Автозагрузка",
           pause: "Пауза", resume: "Продолжить", reclaim: "Пауза процесса",
           unblock: "Продолжить работу", archive: "Завершение процесса",
-          plan_accept: "Утверждение плана"}[action] || action;
+          plan_accept: "Утверждение плана",
+          novice_undo: "Отмена приёма"}[action] || action;
 }
 
 // ── утверждение плана (S13): решение владельца, панель только убирает команду ──
@@ -2355,6 +2379,83 @@ document.addEventListener("click", (event) => {
 });
 $("disp-refresh").addEventListener("click", loadDispatcher);
 
+// ── наставник (план 21 S6): шаг простым языком, прогон и один жест решения ──
+// Объяснение приходит готовым из `/api/novice`: страница не собирает свои слова о шаге,
+// иначе подпись «зачем» расходилась бы с тем, что видит CLI.
+let noviceRequest = 0; // номер запроса: поздний ответ прежней вкладки не перетирает новый
+
+function noviceText(value) {
+  return String(value ?? "").replace(/\s+/g, " ").trim();
+}
+
+async function loadNovice() {
+  const stamp = ++noviceRequest;
+  let data;
+  try {
+    data = await api(withProject("/api/novice"));
+  } catch (err) {
+    toast(String(err), true);
+    return;
+  }
+  if (stamp !== noviceRequest) return; // вкладку уже перерисовали: ответ устарел
+  if (!data.ok) {
+    // Отказ сети — не «делать нечего»: прежнее состояние остаётся, ошибка уходит в тост.
+    toast(data.error || "наставник недоступен", true);
+    return;
+  }
+  renderNovice(data);
+}
+
+function renderNovice(data) {
+  const empty = $("novice-empty");
+  const body = $("novice-body");
+  empty.hidden = !data.empty;
+  body.hidden = !!data.empty;
+  $("novice-when").textContent = data.brief && data.brief.present ? "" : "брифа нет";
+  empty.textContent = data.empty ? (data.reason || "делать пока нечего") : "";
+  const step = data.step || {};
+  const plan = data.plan || {};
+  $("novice-step").textContent = data.empty ? "" :
+    `Шаг ${step.id || "?"} · ${noviceText(step.title) || "без названия"}`
+    + ` · риск ${step.risk || "normal"} · план ${plan.id || "?"}`
+    + `: закрыто ${(plan.closed || []).length} из ${plan.steps_total || 0}`;
+  const explain = data.explain || {};
+  const labels = data.labels || {};
+  $("novice-explain").innerHTML = Object.keys(explain).map((key) =>
+    `<div class="ov-reason"><b>${esc(labels[key] || key)}:</b> ${esc(explain[key])}</div>`
+  ).join("");
+  const build = data.build || {};
+  $("novice-build").textContent = build.text
+    ? `${build.text}${build.when ? " · " + build.when : ""}`
+    : "прогонов ещё не было: сборку этого шага никто не запускал";
+  const undo = data.undo || {};
+  const button = $("novice-undo");
+  button.disabled = !undo.available || !!window.__preview;
+  button.dataset.plan = undo.plan || plan.id || "";
+  $("novice-undo-note").textContent = undo.available
+    ? (undo.command || "") : (undo.reason || "отменять нечего");
+  const journal = data.journal || {};
+  const rows = journal.rows || [];
+  const columns = journal.columns || [];
+  $("novice-journal").innerHTML = rows.length
+    ? `<table><thead><tr>${columns.map((cell) => `<th scope="col">${esc(cell)}</th>`).join("")}`
+      + `</tr></thead><tbody>${rows.map((row) =>
+        `<tr>${row.map((cell) => `<td>${esc(cell)}</td>`).join("")}</tr>`).join("")}`
+      + "</tbody></table>"
+    : `<div class="muted">${journal.exists ? "решений пока не было"
+        : "журнала решений нет — приёмов не было"}</div>`;
+}
+
+function undoNovice() {
+  if (window.__preview) { toast("предпросмотр только читает", true); return; }
+  const plan = $("novice-undo").dataset.plan || "";
+  if (!plan) { toast("нечего отменять: номер плана неизвестен", true); return; }
+  // Тот же жест, что `hermes pipeline start --undo N`: история и шаг меняются им же.
+  act("novice_undo", {plan}).then(loadNovice);
+}
+
+$("novice-undo").addEventListener("click", undoNovice);
+
 function showTab(name) {
   document.querySelectorAll(".tab").forEach((tab) => {
     const active = tab.dataset.tab === name;
@@ -2366,6 +2467,7 @@ function showTab(name) {
     panel.classList.toggle("active", panel.id === "tab-" + name);
   });
   if (name === "step") loadStep();
+  if (name === "novice") loadNovice();
   if (name === "setup") loadSetup();
   if (name === "checks") loadChecks(false);
   if (name === "notify") {
