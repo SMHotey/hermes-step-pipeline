@@ -73,6 +73,21 @@ QUESTION_LINE = ("Q1: копия равна выпуску — A) да, равн
                  "`grep -c 'v0.37' plugin.yaml`")
 
 
+# Строка таблицы реестра находок «по тексту»: подсчёт, независимый от `gate.load_findings`.
+# Дефис после `F` допускается наравне с `F1`: `gate.FINDING_ID_RE` (`F-?(\d+)`) читает оба
+# вида и канонизирует `F-1` в `F1`, а автор реестра пишет дефис по привычке из `Q-1`
+# (реестр плана 22, 06.12.2026 — id `F-1`…`F-7`). Узкий регэксп `F\d+` давал там 1 строку
+# из 8 и краснил `test_repo_plan_registries_have_no_blocking_style` на ровном месте.
+RAW_FINDING_ROW_RE = re.compile(r"(?m)^\|\s*F-?\d+")
+
+# Реестр находок с обоими видами id: дефис у одной строки, канон у другой.
+MIXED_ID_REGISTRY = """| ID | Шаг | Класс | Находка | Что сделать | Статус |
+|---|---|---|---|---|---|
+| F-1 | S1 | двусмысленность | находка с дефисом в id | учесть | закрыто |
+| F2 | S2 | стиль | находка с каноническим id | учесть | не блокирует |
+"""
+
+
 def quiet(_text: str) -> None:
     """Заглушка уведомлений: тексты проверяются там, где они обязательны."""
 
@@ -356,7 +371,7 @@ def test_repo_plan_registries_have_no_blocking_style():
     raw_rows = 0
     rows: list[dict] = []
     for path in files:
-        raw_rows += len(re.findall(r"(?m)^\|\s*F\d+", path.read_text(encoding="utf-8")))
+        raw_rows += len(RAW_FINDING_ROW_RE.findall(path.read_text(encoding="utf-8")))
         rows.extend(gate.load_findings(path))
     assert len(rows) == raw_rows and raw_rows > 0, (len(rows), raw_rows)
 
@@ -367,6 +382,24 @@ def test_repo_plan_registries_have_no_blocking_style():
                 and row.get("kind") in ("стиль", "формат-стража")
                 and row["id"] in (view["open"] or [])]
     assert blocking == [], blocking
+
+
+def test_raw_row_count_reads_dash_and_plain_finding_ids(tmp_path):
+    """Реестр с id `F-1` и `F2`: сырой подсчёт теста и разбор движка сходятся (2/2).
+
+    Регрессия 06.12.2026: реестр плана 22 писал идентификаторы с дефисом (`F-1`…`F-7`),
+    а сырой регэксп теста ждал `F\\d+` — на живом дереве 1 строка из 8 и красный
+    `test_repo_plan_registries_have_no_blocking_style` при зелёном коде движка. Случай
+    держит оба вида id в одном файле: сузь регэксп обратно — упадёт здесь, а не на реестрах
+    прогона, которые в `.gitignore`.
+    """
+    path = tmp_path / "plan-1-findings.md"
+    path.write_text(MIXED_ID_REGISTRY, encoding="utf-8")
+
+    rows = gate.load_findings(path)
+
+    assert [row["id"] for row in rows] == ["F1", "F2"], rows
+    assert len(RAW_FINDING_ROW_RE.findall(MIXED_ID_REGISTRY)) == len(rows) == 2
 
 
 def test_second_tick_does_not_measure_again(q_stand, monkeypatch):
