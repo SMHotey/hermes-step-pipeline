@@ -109,6 +109,11 @@ KIND_HINTS = {
     # называет команду: иначе владелец читает «вид вне белого списка» без выхода.
     "dispatch_stuck": ("диспетчер шлюза не поднимает воркеров: очередь ready непустая,"
                        " рестарт — `hermes gateway restart`"),
+    # План 20, S6: карточка заблокирована и ждёт человека. Починки у вида нет —
+    # разблокировка это решение владельца, — но строка называет выход, а не
+    # «вид вне белого списка». Адресное уведомление шлёт `notify_blocked`.
+    "card_blocked_owner": ("карточка заблокирована и ждёт решения владельца: разблокировать —"
+                           " `hermes kanban --board <борда> unblock <id>`"),
 }
 
 #: Белый список — единственный источник права на действие: вид → действие.
@@ -164,6 +169,13 @@ DEFAULT_FRESH_MINUTES = 30
 CARD_TITLE_LIMIT = 90       # заголовок карточки — одна строка борды
 NOTIFY_TEXT_LIMIT = 300     # сообщение владельцу — одна строка
 NOTIFY_HIGH_LIMIT = 3       # сколько high-симптомов перечислять в сообщении
+
+#: Вид симптома «карточку заблокировали и забыли» (план 20, S6) и журнал суточного
+#: дедупа: `{"date": "ГГГГ-ММ-ДД", "ids": [symptom_id, …]}` в каталоге состояния.
+#: Отметка ставится только при успешной отправке: иначе ночная пауза или сбой канала
+#: съели бы уведомление навсегда (Д8). Смена даты обнуляет список.
+BLOCKED_KIND = "card_blocked_owner"
+NOTIFIED_NAME = "keeper-notified.json"
 
 SEVERITY_HIGH = "high"
 
@@ -1336,6 +1348,97 @@ def escalate(cfg: config_mod.Config, findings: list[dict], card_id: str,
     return notify_owner(cfg, escalation_text(cfg, findings, card_id))
 
 
+# ───────────────── уведомление о заблокированной карточке (S6) ─────────────────
+
+def notified_path(state_dir) -> Path:
+    """Путь журнала суточного дедупа уведомлений о блокировке (Д8)."""
+    return Path(state_dir) / NOTIFIED_NAME
+
+
+def blocked_day(moment: float) -> str:
+    """Календарные сутки момента: смена даты обнуляет список отмеченных карточек."""
+    return datetime.fromtimestamp(float(moment)).strftime("%Y-%m-%d")
+
+
+def notified_ids(path) -> tuple[str, set[str]]:
+    """`(дата журнала, отмеченные за неё symptom_id)`; чужая дата — пустой список.
+
+    Журнал читается терпимо: битый файл — «сегодня ещё не уведомляли», а не падение
+    обхода. Второго уведомления от этого не появится — отправка всё равно одна за прогон
+    на карточку, а отметка перезапишет мусор.
+    """
+    data = _read_json(Path(path))
+    ids = data.get("ids")
+    if not isinstance(ids, list):
+        return "", set()
+    return str(data.get("date") or ""), {str(item) for item in ids if str(item)}
+
+
+def mark_notified(path, day: str, ids: set[str]) -> Path:
+    """Записать отметку атомарной заменой: журнал — один объект с датой и списком."""
+    target = Path(path)
+    state_io.save_json(target, {"date": day, "ids": sorted(ids)})
+    return target
+
+
+def blocked_text(cfg: config_mod.Config, symptom: dict) -> str:
+    """Одна строка владельцу: карточка, доказательство смотрителя и команда `unblock`.
+
+    Причины в тексте нет осознанно (Д6): её собирает `gate.card_failure_detail` по
+    порядку источников, а второе правило «что считать причиной» разъехалось бы с первым.
+    Владелец читает причину командой из того же сообщения.
+    """
+    card_id = str(symptom.get("address") or "")
+    evidence = " ".join(str(symptom.get("evidence") or "").split())
+    text = (f"смотритель {cfg.project}: заблокирована карточка {card_id} — {evidence};"
+            f" разблокировать: hermes kanban --board {cfg.board} unblock {card_id}")
+    return text[:NOTIFY_TEXT_LIMIT]
+
+
+def notify_blocked(cfg: config_mod.Config, symptoms: list[dict], state: HealState,
+                   moment: float) -> list[dict]:
+    """Уведомить владельца о заблокированных карточках: не чаще раза в сутки на каждую.
+
+    Причины записи: `sent`, `already_today`, `dry_run`, `paused`, `failed`. Отметка в
+    журнале ставится только при `sent`: иначе пауза или сбой канала съели бы уведомление.
+    В dry-run сообщение строится и печатается строкой, но не отправляется (Д8); окно
+    тишины соблюдается как у `escalate`.
+    """
+    items = [item for item in (symptoms or []) if str(item.get("kind")) == BLOCKED_KIND]
+    if not items:
+        return []
+    path = notified_path(cfg.state_dir)
+    day = blocked_day(moment)
+    stored_day, seen = notified_ids(path)
+    if stored_day != day:
+        seen = set()
+    pause = config_mod.pause_state(cfg, moment)
+    records: list[dict] = []
+    for item in items:
+        sid = str(item.get("symptom_id") or "")
+        text = blocked_text(cfg, item)
+        record = {"card": str(item.get("address") or ""), "symptom_id": sid, "text": text,
+                  "sent": False, "reason": ""}
+        if sid and sid in seen:
+            record["reason"] = "already_today"
+        elif state.dry_run:
+            record["reason"] = "dry_run"
+            print(f"[notify] не отправлено (dry-run): {text}", file=sys.stderr)
+        elif pause.get("paused"):
+            record["reason"] = "paused"
+            print(f"[notify] отложено до {pause.get('until') or '—'}:"
+                  f" карточка {record['card']}", file=sys.stderr)
+        elif notify_owner(cfg, text):
+            record["sent"] = True
+            record["reason"] = "sent"
+            seen.add(sid)
+            mark_notified(path, day, seen)
+        else:
+            record["reason"] = "failed"
+        records.append(record)
+    return records
+
+
 # ───────────────────────────── API часового обхода ─────────────────────────────
 
 def _result_stub(cfg: config_mod.Config, moment: float) -> dict:
@@ -1355,6 +1458,9 @@ def _result_stub(cfg: config_mod.Config, moment: float) -> dict:
         "mode": "",
         "heal": {},
         "notified": False,
+        # План 20, S6: адресные уведомления о заблокированных карточках за прогон
+        # (не путать с `notified` — эскалацией `high`). Ключ есть всегда, как у схемы.
+        "blocked_notify": [],
         # Расширение схемы: готовая строка итога для истории cron (одна строка).
         "line": "",
         "detail": "",
@@ -1441,6 +1547,10 @@ def hourly(cfg: config_mod.Config | None = None, *, symptoms: list[dict] | None 
         card_id, detail = create_card(cfg, healed, symptoms, state, result["profile"])
         result.update(status="carded", card=card_id, detail=detail)
         result["line"] = _findings_line(cfg, result, detail)
+        # План 20, S6: адресное уведомление владельцу о карточках, заблокированных
+        # дольше суток. Идёт после строки итога и до эскалации `high`: это отдельный
+        # получатель и отдельный дедуп, `notified` не трогается (Д7/Д8).
+        result["blocked_notify"] = notify_blocked(cfg, symptoms, state, moment)
         findings = [item for item in symptoms
                     if str(item.get("severity")) == SEVERITY_HIGH]
         if findings:

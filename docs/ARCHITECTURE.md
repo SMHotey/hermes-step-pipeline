@@ -559,6 +559,7 @@ cron 5 * * * *  →  scripts/pipeline_keeper.py (профиль-драйвер, 
                    ├ скан одиннадцати источников: cron, board, attempts, dispatcher,
                    │  stop_flags, tick_lock, panel, git, engine, version, skills (только чтение)
                    ├ белый список шести видов → четыре действия, одна команда на прогон
+                   ├ уведомление владельцу о карточке в blocked старше суток (раз в сутки)
                    └ карточка pipeline-keeper + журнал + реестр находок + сообщение владельцу
 ```
 
