@@ -262,6 +262,63 @@ def test_input_change_is_second_sign(stand):
     assert "planloop:1:S1:step" not in keys_of(db)
 
 
+def test_prompt_only_edit_goes_to_review_not_rebuild(stand):
+    """Переписанная постановка идёт на ревью новой редакции, а не в новую пересборку.
+
+    Живой цикл 06.12.2026 (self-analyzer, 4-S8): промптер переписал постановку после того,
+    как ревью было заказано, отпечаток постановки разошёлся — и страж вместо ревью новой
+    редакции заказывал очередное переписывание. Шаг не стартовал неделю.
+    """
+    root, p, db = stand
+    write_plan(root, plan_body(3))
+    write_prompt(root, "S1")
+    head = init_repo(root)
+    write_prompt(root, "S1", recon=head)
+    (root / "app").mkdir()
+    (root / "app" / "s1.py").write_text("x = 1\n", encoding="utf-8")
+    commit_all(root, "код после снятия постановки")
+
+    p = paths(root)
+    tick(p)                                        # ревью заказано, опора записана
+    write_report(root, "APPROVE", recon=head)
+    complete(db, ":promptreview")
+    prompt_path = root / PROMPT_REL
+    prompt_path.write_text(prompt_path.read_text(encoding="utf-8") + "\n## Правка\n\nуточнение\n",
+                           encoding="utf-8")
+
+    res = tick(p)
+    decision = res["decision"]
+    assert decision["action"] == "create_prompt_review", decision
+    assert decision.get("repeat") == 1, decision
+    assert not any("promptfix-stale" in k for k in keys_of(db)), keys_of(db)
+    assert "planloop:1:S1:promptreview:r1" in keys_of(db), keys_of(db)
+    assert "planloop:1:S1:step" not in keys_of(db)
+
+
+def test_generated_inputs_are_not_fingerprinted(stand):
+    """Служебный файл из «Файл:» шага не держит постановку протухшей (план 17, S7).
+
+    `.pipeline/state/metrics.jsonl` растёт на каждом тике: пока он в отпечатке, постановка
+    протухает сразу после заказа ревью, и шаг не стартует никогда.
+    """
+    root, p, db = stand
+    write_plan(root, plan_body(3, files="`app/s1.py`, `.pipeline/state/metrics.jsonl`"))
+    write_prompt(root, "S1")
+    init_repo(root)
+    (root / "app").mkdir()
+    (root / "app" / "s1.py").write_text("x = 1\n", encoding="utf-8")
+    (root / ".pipeline" / "state").mkdir(parents=True, exist_ok=True)
+    metrics = root / ".pipeline" / "state" / "metrics.jsonl"
+    metrics.write_text('{"tick": 1}\n', encoding="utf-8")
+
+    parts = gate.prompt_input_parts(paths(root), dict(STEP, files=["app/s1.py",
+                                                                 ".pipeline/state/metrics.jsonl"]))
+    assert "app/s1.py" in parts, parts
+    assert ".pipeline/state/metrics.jsonl" not in parts, parts
+    assert gate.is_generated_input(".pipeline/state/metrics.jsonl") is True
+    assert gate.is_generated_input("docs/prompts/2026-11-04_1-S1_prompt.md") is False
+
+
 def test_unchanged_input_starts_step(stand):
     """Вход не менялся — второго признака нет, APPROVE по той же версии пускает шаг."""
     root, p, db = stand

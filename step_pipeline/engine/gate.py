@@ -977,6 +977,10 @@ def read_cards(p: Paths, key_prefix: str) -> list[dict]:
                     for name in ("created_at", "started_at", "max_runtime_seconds") if name in have)
                 if "body" in have:
                     extra += ", COALESCE(body, '') AS body"
+                # План 20, S6: `block_kind` — машинный код блокировки для причины стопа.
+                # Читается только при наличии колонки: борда-заглушка тестов её не имеет.
+                if "block_kind" in have:
+                    extra += ", COALESCE(block_kind, '') AS block_kind"
                 cur = con.execute(
                     f"""SELECT id, title, status, assignee, idempotency_key, completed_at,
                               COALESCE(result,'') AS result,
@@ -1000,6 +1004,10 @@ def read_cards(p: Paths, key_prefix: str) -> list[dict]:
                  "completed_at": int(r["completed_at"] or 0),
                  "result": r["result"], "summary": summaries.get(str(r["id"]), ""),
                  "error": r["last_failure_error"],
+                 # План 20, S6: причина стопа читает оба ключа по отдельности; `error`
+                 # остаётся прежним — его читают и соседние ветви разбора (Д3).
+                 "last_failure_error": r["last_failure_error"],
+                 "block_kind": str(r.get("block_kind") or ""),
                  "created_at": int(r.get("created_at") or 0),
                  "started_at": int(r.get("started_at") or 0),
                  "body": str(r.get("body") or ""),
@@ -1282,12 +1290,35 @@ def artifact_first_lines(p: Paths, step: dict) -> list[str]:
 INPUT_ABSENT = "absent"
 
 
+def is_generated_input(rel: str) -> bool:
+    """Живой/служебный путь, который меняется сам: состояние движка, журналы, метрики.
+
+    Отпечаток входа считается по рабочему дереву, а такие файлы растут на каждом тике
+    (`.pipeline/state/metrics.jsonl` — по строке за тик). Попав в «Файл:» шага, они делают
+    постановку протухшей сразу после заказа ревью — пересборка запускается снова и снова,
+    шаг не стартует никогда (план 17, шаг S7: 27.11, 02.12 и 06.12 три раза упирался в лимит
+    пересборок, каждый раз из-за одной строки метрики). Служебный файл — не предмет шага:
+    его формат описывают в CHANGELOG/доках, а отпечаток по нему не держат.
+    """
+    text = str(rel or "").replace("\\", "/").strip()
+    if not text:
+        return False
+    if text.startswith("./"):
+        text = text[2:]
+    if text.startswith(".pipeline/") or "/.pipeline/" in text:
+        return True
+    return text.endswith((".jsonl", ".log"))
+
+
 def prompt_input_parts(p: Paths, step: dict) -> dict[str, str]:
     """`{путь: sha256}` по входам постановки: файлы из «Файл:» шага плюс сама постановка.
 
     Вход — то, с чего снята постановка. Отпечаток считается по **рабочему дереву**, а не по
     git: несохранённая в коммит правка входа — тоже изменение (решение D3 шага). Нет файла
     постановки — пустой словарь: признак молчит, решение принимается по `recon_commit`.
+
+    Служебные и живые пути из отпечатка выключены (`is_generated_input`): файл, который
+    растёт сам, не признак устаревания постановки, а вечный цикл пересборок.
 
     Стоимость — только чтение файлов, ни одного `subprocess`: тик по-прежнему делает один
     `git diff` (`build_ctx`).
@@ -1297,6 +1328,7 @@ def prompt_input_parts(p: Paths, step: dict) -> dict[str, str]:
     if not prompt:
         return {}
     rels = {str(item).strip() for item in ((step or {}).get("files") or []) if str(item).strip()}
+    rels = {rel for rel in rels if not is_generated_input(rel)}
     rels.add(prompt)
     parts: dict[str, str] = {}
     for rel in sorted(rels):
@@ -1335,6 +1367,8 @@ def prompt_input_changed(ctx: dict) -> dict[str, tuple[str, str]]:
         return {}
     changed: dict[str, tuple[str, str]] = {}
     for rel in sorted(set(baseline) | set(current)):
+        if is_generated_input(rel):
+            continue                       # живой/служебный путь — не признак устаревания
         was = str(baseline.get(rel) or INPUT_ABSENT)
         now = str(current.get(rel) or INPUT_ABSENT)
         if was != now:
@@ -6064,6 +6098,17 @@ def infra_retry_decision(ctx: dict, kind: str, card: dict | None, detail: str) -
                        f"перезаказываю ту же попытку молча, круг правок не тратится")}
 
 
+#: Расшифровка машинного кода блокировки (`VALID_BLOCK_KINDS` ядра борды) для текста стопа.
+#: Код — закрытый словарь, но рендер его не закрывает: незнакомый код печатается как есть,
+#: иначе новый код ядра исчез бы из причины молча.
+BLOCK_KIND_TEXT = {
+    "dependency": "ждёт родительскую карточку",
+    "needs_input": "нужен ответ человека",
+    "capability": "нет доступа или инструмента",
+    "transient": "временный сбой, можно повторить",
+}
+
+
 def card_failure_detail(card: dict) -> str:
     """Причина падения карточки без пустоты.
 
@@ -6071,13 +6116,26 @@ def card_failure_detail(card: dict) -> str:
     `result`, и стоп-флаг написал «в статусе blocked: » — владелец видел пустоту, а
     смотритель не мог отличить «молчание борды» от «причина не записана». Пустой текст
     заменяется адресом разбора: у карточки всегда есть id, значит подсказка всегда есть.
+
+    План 20, S6: источники читаются по порядку `block_kind` → `last_failure_error` →
+    `error` → `result`. `block_kind` — машинный код из `VALID_BLOCK_KINDS`, поэтому он
+    рендерится парой «код + расшифровка»: владелец читает «нужен ответ человека», а не
+    `needs_input`. Только `.get`: функцию зовут и с самодельными словарями.
     """
-    text = " ".join(str((card or {}).get("error") or (card or {}).get("result") or "").split())
+    data = card or {}
+    kind = str(data.get("block_kind") or "").strip()
+    text = ""
+    if kind:
+        hint = BLOCK_KIND_TEXT.get(kind)
+        text = f"блокировка: {kind} ({hint})" if hint else f"блокировка: {kind}"
+    text = " ".join(str(text or data.get("last_failure_error")
+                         or data.get("error") or data.get("result") or "").split())
     if text:
         return text[:300]
-    cid = str((card or {}).get("id") or "")
-    return (f"борда причину не сообщила (карточка {cid or '?'}); "
-            f"разбор: hermes kanban show {cid or '<id>'}")
+    cid = str(data.get("id") or "")
+    blocked = "причина блокировки не записана; " if str(data.get("status") or "") == "blocked" else ""
+    return (f"борда причину не сообщила (карточка {cid or '?'}); {blocked}"
+            f"разбор: hermes kanban --board <борда> show {cid or '<id>'}")
 
 
 def decide(ctx: dict) -> dict:
@@ -7959,6 +8017,20 @@ def _prompt_review_decision(ctx: dict, step: dict) -> dict | None:
     # двигает `recon_commit`, поэтому без отпечатка она прошла бы незамеченной.
     changed = prompt_input_changed(ctx)
     if changed:
+        # Правка самой постановки — это не «вход ушёл вперёд», а текст, которого ревьюер ещё
+        # не видел: пересборка тут бессмысленна, она снова сдвинет файл и снова сделает
+        # вердикт чужим. Живой цикл 06.12.2026 (self-analyzer, 4-S8): 10:51 переписать →
+        # 11:07 ревью → 11:27 переписать → 11:47 ревью, и так до лимита; шаг не стартует
+        # неделями. Заказываем ревью новой редакции повтором, опору перезапишет заказ
+        # (`create_prompt_review`). Изменение любого ДРУГОГО входа остаётся пересборкой.
+        if set(changed) == {str(ctx.get("prompt") or "")}:
+            repeats = _prompt_review_repeat_cards(ctx, sid, round_no)
+            if len(repeats) < PROMPT_REVIEW_REPEAT_LIMIT:
+                return {"action": "create_prompt_review", "step": sid, "data": step,
+                        "round": round_no, "repeat": len(repeats) + 1,
+                        "reason": (f"постановка {sid} переписана после заказа ревью — "
+                                   f"ревью новой редакции (повтор {len(repeats) + 1} "
+                                   f"из {PROMPT_REVIEW_REPEAT_LIMIT})")}
         return _stale("stale-input", changed)
     # Реестр находок постановки (план 12, S2): действующий вердикт считается по нему, а не по
     # строке отчёта. Третьей проверки здесь нет: расхождение реестра с отчётом («закрыто» без
