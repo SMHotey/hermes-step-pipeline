@@ -243,23 +243,10 @@ def test_second_pass_in_the_same_hour_hits_cooldown(tmp_path, monkeypatch) -> No
     assert second.commands("reclaim") == []
 
 
-# ───────────────────────────── T5: ready_stranded — уведомление, не действие ─────────────────────────────
-
-def test_ready_stranded_names_gateway_restart_without_reclaim(tmp_path, monkeypatch) -> None:
-    """T5: карточке в `ready` снимать нечего — строка с `hermes gateway restart`."""
-    board = make_board(tmp_path / "kanban.db",
-                       [{"id": "t_ready", "title": "Ревью шага", "status": "ready",
-                         "key": "planloop:20:S1:review",
-                         "created_at": int(NOW - 3 * HOUR)}])
-    project = stand(tmp_path, monkeypatch, board=board)
-    cfg = config_mod.load(project)
-    run = FakeRun()
-    result = run_heal(project, [symptom(cfg, "ready_stranded", "t_ready",
-                                        "карточка в ready висит 3.0 ч")], run=run)
-    entry = single(result)
-    assert entry["status"] == "refused" and entry["reason"] == "not_in_whitelist"
-    assert "hermes gateway restart" in entry["detail"]
-    assert run.commands("reclaim") == []
+# ───────────────────────────── T5: ready_stranded — починка (план 22, S1) ─────────────────────────────
+# Прежний тест «`ready_stranded` называет `hermes gateway restart`» кодировал отказ
+# `not_in_whitelist`: с плана 22, S1 вид лечится — см.
+# `tests/engine/test_keeper_heal_queue.py` (Т1 — apply, Т2 — `fresh_attempt`, Т6 — dry-run).
 
 
 # ───────────────────────────── T6: ошибка команды не роняет проход ─────────────────────────────

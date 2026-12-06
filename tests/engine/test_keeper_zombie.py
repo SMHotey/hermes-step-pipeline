@@ -246,7 +246,9 @@ def test_ready_card_without_worker_is_a_symptom(tmp_path, monkeypatch) -> None:
     assert len(found) == 1
     symptom = found[0]
     assert symptom["severity"] == "high"
-    assert symptom["healable"] is False
+    # План 22, S1: вид лечится — `queue_nudge` поднимает карточку штатным диспетчером;
+    # прежде здесь стоял отказ (`healable is False`, «снимать нечего»).
+    assert symptom["healable"] is True
     assert symptom["address"] == "t_ready"
     assert "5.0 ч" in symptom["evidence"]
     assert "30 мин" in symptom["evidence"]

@@ -297,7 +297,8 @@ def test_actions_cover_every_healable_kind() -> None:
     healable = {kind for kind, (_severity, flag) in keeper_scan.KIND_RULES.items() if flag}
     assert set(keeper_heal.ACTIONS) == healable
     assert set(keeper_heal.ACTIONS.values()) == {"lock_clear", "panel_restart",
-                                                 "engine_upgrade", "reclaim_card"}
+                                                 "engine_upgrade", "reclaim_card",
+                                                 "queue_nudge", "stop_clear"}
 
 
 def test_run_without_heartbeat_is_reclaimed(project: Path, monkeypatch) -> None:
@@ -467,7 +468,7 @@ def test_blacklisted_kinds_are_refused(project: Path) -> None:
     cfg = config_mod.load(project)
     confirm(project)
     symptoms = [symptom(cfg, "git_dirty", "repo", "в дереве правки"),
-                symptom(cfg, "stop_stale", "plan_1", "стоп висит"),
+                symptom(cfg, "card_stuck", "t_old", "карточка висит"),
                 symptom(cfg, "cron_incident", "job", "cron падает")]
     run = FakeRun()
     result = run_heal(project, symptoms, run=run)

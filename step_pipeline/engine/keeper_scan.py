@@ -90,7 +90,10 @@ RUN_TIMEOUT = 30.0
 #: «у вида есть известная команда починки», а не белый список: его делает S3.
 KIND_RULES = {
     "card_stuck": ("high", False),
-    "stop_stale": ("normal", False),
+    # План 22, S1: стоп-флаг плана висит дольше часа. Починка — `stop_clear`: снять
+    # флаг, только если адресный `--status` говорит «стоп-причина снята»; владельческий
+    # стоп не снимается никогда, живая причина — отказ `reason_alive`.
+    "stop_stale": ("normal", True),
     "cron_incident": ("high", False),
     "tick_lock_dead": ("high", True),
     "panel_down": ("low", True),
@@ -99,13 +102,14 @@ KIND_RULES = {
     "skills_drift": ("normal", True),
     "git_dirty": ("low", False),
     # План 20, S1. `run_no_heartbeat` — незавершённая попытка дольше лимита роли (лимит
-    # роли плюс `watchdog.run_deadline_grace_minutes`). Пометка `healable` — по плану
-    # («S1: `run_no_heartbeat` `healable: True`, действие даёт S2»): команда починки вида
-    # известна — снятие claim. `ready_stranded` починки не имеет: claim у карточки в
-    # `ready` нет. Равенство `ACTIONS` и healable-видов держит
-    # `test_actions_cover_every_healable_kind` — действие `reclaim_card` заводит S2.
+    # роли плюс `watchdog.run_deadline_grace_minutes`): команда починки — снятие claim
+    # (`reclaim_card`, S2). План 22, S1 добавил починку и двум видам ниже:
+    # `ready_stranded` → `queue_nudge` (поднять штатным диспетчером), `stop_stale` →
+    # `stop_clear` (снять протухший инцидентный флаг). Белый список — по-прежнему
+    # `keeper_heal.ACTIONS`; равенство таблицы и healable-видов держит
+    # `test_actions_cover_every_healable_kind`.
     "run_no_heartbeat": ("high", True),
-    "ready_stranded": ("high", False),
+    "ready_stranded": ("high", True),
     # Цикл падений одной карточки: воркер умирает на платформе (потеря владельца,
     # `worker_receipt_timeout`), борда поднимает его снова, heartbeat при этом выглядит
     # живым. Починки у вида нет: лечится не карточкой, а окружением (бюджет квитанции,

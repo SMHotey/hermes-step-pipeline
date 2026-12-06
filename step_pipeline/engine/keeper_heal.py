@@ -3,7 +3,9 @@
 
 Модуль берёт симптомы сканера (`keeper_scan.py`) и применяет закрытую таблицу
 «вид → действие» (`ACTIONS`): снять мёртвый `tick.lock`, перезапустить упавшую
-панель, привести движок и роли к пакету через `hermes pipeline setup --upgrade`.
+панель, привести движок и роли к пакету через `hermes pipeline setup --upgrade`,
+снять зависшую попытку, поднять застрявшую карточку штатным диспетчером
+(`queue_nudge`) и снять протухший инцидентный стоп-флаг (`stop_clear`).
 Всё, чего в таблице нет, остаётся эскалацией: починки «по смыслу» нет.
 
 Часовой обход (`--hourly`, S4) — один вход для cron-джобы: скан, починки белого
@@ -62,6 +64,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import config as config_mod  # noqa: E402 - модуль рядом
 import keeper_scan  # noqa: E402 - модуль рядом: симптомы, живость pid, внешние вызовы
+import registry  # noqa: E402 - модуль рядом: единственное место имени стоп-файла
 import state_io  # noqa: E402 - модуль рядом: замок тика
 import step_metrics  # noqa: E402 - модуль рядом: вид карточки из её ключа
 
@@ -91,6 +94,20 @@ REASON_RECLAIM_DISABLED = "reclaim_disabled"
 REASON_FRESH_ATTEMPT = "fresh_attempt"
 REASON_NOTHING_TO_RECLAIM = "nothing_to_reclaim"
 REASON_BOARD_UNREADABLE = "board_unreadable"
+#: План 22, S1: отказы снятия стопа. `owner_stop` — владельческий флаг (снимает только
+#: человек), `reason_alive` — инцидент ещё держится, `status_unreadable` — адресный
+#: `--status` не дал строки «Решение:», проверить причину нечем.
+REASON_OWNER_STOP = "owner_stop"
+REASON_REASON_ALIVE = "reason_alive"
+REASON_STATUS_UNREADABLE = "status_unreadable"
+
+#: Условие снятия протухшего стопа — последняя строка «Решение:» адресного `--status`.
+#: Строка «СТОП-ФЛАГ» условием быть не может: она печатается из того самого файла,
+#: который действие удаляет (план 9 печатает и её, и «снята»). Живая причина сильнее
+#: ушедшей: обе фразы в одном выводе — отказ.
+STOP_REASON_GONE = "стоп-причина снята"
+STOP_REASON_ALIVE = "инцидент ждёт устранения"
+DECISION_PREFIX = "Решение:"
 
 #: Ключ политики снятия попытки: `warn` (умолчание) — только уведомлять, `enforce` —
 #: снимать. Читается сырым `cfg.state`: типизированный `_watchdog` знает только числа (Д9).
@@ -100,10 +117,9 @@ RECLAIM_POLICY_ENFORCE = "enforce"
 #: Ключ владельца «сколько починок можно»: явный ноль выключает смотрителя (Д5).
 MAX_ACTIONS_KEY = "max_actions"
 
-#: Подсказка владельцу для вида вне белого списка: у карточки в `ready` claim нет.
+#: Подсказка владельцу для вида вне белого списка: у вида нет известной починки,
+#: но строка называет выход, а не «вид вне белого списка».
 KIND_HINTS = {
-    "ready_stranded": ("claim у карточки в ready нет, снимать нечего:"
-                       " проверить диспетчер, `hermes gateway restart`"),
     # План 20, S5: диспетчер шлюза молчит, очередь `ready` непустая. Рестарт — решение
     # владельца (§Допущение 6 плана), поэтому вид вне белого списка, а строка смотрителя
     # называет команду: иначе владелец читает «вид вне белого списка» без выхода.
@@ -130,13 +146,21 @@ ACTIONS = {
     # claim возвращает карточку в очередь; работа шага при этом не переписывается —
     # следующая попытка начинает с того же контракта и доказательств.
     "run_no_heartbeat": "reclaim_card",
+    # План 22, S1: карточка висит в `ready` без claim и без воркера. Лечится не бордой
+    # руками, а штатным диспетчером: он делает claim сам, поэтому успех проверяется
+    # повторным чтением борды, а не кодом возврата.
+    "ready_stranded": "queue_nudge",
+    # План 22, S1: инцидентный стоп-флаг, чья причина уже ушла. Владельческий стоп
+    # не снимается никогда (`owner_stop`), живая причина — `reason_alive`.
+    "stop_stale": "stop_clear",
 }
 
 #: Порядок `results`: severity по убыванию, внутри — вид, затем адрес.
 SEVERITY_ORDER = {"high": 0, "normal": 1, "low": 2}
 
-#: Действия с внешней командой; `lock_clear` работает с файлом замка.
-COMMAND_ACTIONS = ("panel_restart", "engine_upgrade", "reclaim_card")
+#: Действия с внешней командой; `lock_clear` работает с файлом замка, `stop_clear` —
+#: через `python gate.py --status` рядом с модулем, поэтому `hermes` ему не нужен.
+COMMAND_ACTIONS = ("panel_restart", "engine_upgrade", "reclaim_card", "queue_nudge")
 
 #: Умолчание порта панели — как у `step_pipeline/cli.py::cmd_ui`.
 DEFAULT_UI_PORT = 8770
@@ -418,13 +442,94 @@ def _measure_attempt(symptom: dict, state: HealState) -> tuple[dict | None, str,
     return measure, "", ""
 
 
+def _queue_card(state: HealState, address: str) -> tuple[dict | None, str, str]:
+    """Карточка борды с claim и воркером (только чтение): `(карточка, код, пояснение)`.
+
+    Свой SELECT, а не `keeper_scan._read_cards`: тому нужны `id/status`, а перепроверке
+    очереди — пара `claim_lock`/`worker_pid`, которой в его выборке нет (схема борды
+    терпимая: нет колонок — `board_unreadable`, а не падение). Замер `None` значит
+    «действовать нельзя», код называет, почему.
+    """
+    db = Path(state.cfg.kanban_db)
+    if not db.is_file():
+        return None, REASON_BOARD_UNREADABLE, f"борды нет: {db}"
+    try:
+        con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
+        try:
+            have = {row[1] for row in con.execute("PRAGMA table_info(tasks)")}
+            if not {"id", "status", "claim_lock", "worker_pid"} <= have:
+                return (None, REASON_BOARD_UNREADABLE,
+                        f"в таблице tasks борды {db} нет колонок claim_lock/worker_pid")
+            row = con.execute("SELECT id, status, claim_lock, worker_pid FROM tasks"
+                              " WHERE id = ?", (address,)).fetchone()
+        finally:
+            con.close()
+    except sqlite3.Error as exc:
+        return None, REASON_BOARD_UNREADABLE, f"борда не читается ({db}): {exc}"
+    if row is None:
+        return None, REASON_NOTHING_TO_RECLAIM, f"карточки {address} нет на борде"
+    pid = _stamp(row[3])
+    card = {"id": str(row[0]), "status": str(row[1] or ""),
+            "claim_lock": str(row[2] or ""), "worker_pid": pid,
+            "worker_alive": keeper_scan._alive(pid)}
+    return card, "", ""
+
+
+def _measure_queue(symptom: dict, state: HealState) -> tuple[dict | None, str, str]:
+    """Состояние карточки в `ready` в момент действия (Д5).
+
+    Действие по «слепому» симптому запрещено: карточку могли взять между сканом и
+    тиком. Отказы те же, что у снятия попытки:
+
+    * `board_unreadable` — борды нет, она не читается или в `tasks` нет пары
+      `claim_lock`/`worker_pid`: взяли ли карточку, проверить нечем;
+    * `nothing_to_reclaim` — карточки нет либо её статус уже не `ready`;
+    * `fresh_attempt` — `ready`, но claim непуст или воркер жив: карточку уже взяли.
+
+    Возраст заново не пересчитывается: симптом уже назван сканером по порогу, а
+    `dispatch` карточку не забирает сам — он лишь поднимает диспетчер.
+    """
+    address = str(symptom.get("address") or "")
+    card, reason, detail = _queue_card(state, address)
+    if card is None:
+        return None, reason, detail
+    if card["status"] != "ready":
+        return (None, REASON_NOTHING_TO_RECLAIM,
+                f"карточка {address} в статусе {card['status'] or '?'}: в очереди её нет")
+    if card["claim_lock"] or card["worker_alive"]:
+        who = (f"claim {card['claim_lock']}" if card["claim_lock"]
+               else f"живой воркер {card['worker_pid']}")
+        return (None, REASON_FRESH_ATTEMPT,
+                f"карточку {address} уже взяли: {who} — не трогаю")
+    measure = {"card": address, "status": card["status"]}
+    return measure, "", ""
+
+
+def stop_kind(stop: dict) -> str:
+    """Вид стопа правилом стража (`gate.stop_kind`), а не вторым правилом рядом.
+
+    Импорт ленивый: `gate.py` — весь страж на пять тысяч строк, а смотрителю нужна одна
+    функция; цикла нет (`gate` не импортирует `keeper_heal`).
+    """
+    import gate as gate_mod
+    return gate_mod.stop_kind(stop)
+
+
+def _decision_line(text: str) -> str:
+    """Последняя строка вывода `--status`, начинающаяся с «Решение:» (нет — пусто)."""
+    lines = [line.strip() for line in str(text or "").splitlines()
+             if line.strip().startswith(DECISION_PREFIX)]
+    return lines[-1] if lines else ""
+
+
 def guard(symptom: dict, state: HealState) -> tuple[str, str] | None:
     """Предохранители до действия: `(код причины, пояснение)` или `None`, если можно.
 
     Порядок один и тот же в dry-run и в apply: `off` → белый список → выключенные
-    починки (`max_actions: 0`) → политика `reclaim_stalled` → живой тик → кулдаун →
-    лимит → перепроверка возраста по борде. Проверка CLI (`no_hermes`) стоит не здесь,
-    а внутри действия: dry-run ничего не запускает, и отсутствие `hermes` ему безразлично.
+    починки (`max_actions: 0`) → политика `reclaim_stalled` → владельческий стоп
+    (читается из файла) → живой тик → кулдаун → лимит → перепроверка по борде (возраст
+    попытки, очередь `ready`). Проверка CLI (`no_hermes`) стоит не здесь, а внутри
+    действия: dry-run ничего не запускает, и отсутствие `hermes` ему безразлично.
     """
     if state.mode == "off":
         return REASON_OFF, (f"kill-switch: {OFF_MARKER} в каталоге состояния —"
@@ -443,6 +548,24 @@ def guard(symptom: dict, state: HealState) -> tuple[str, str] | None:
         return (REASON_RECLAIM_DISABLED,
                 f"{RECLAIM_POLICY_KEY} не enforce (умолчание warn): только уведомляю;"
                 f" команда для человека: {plan.command}")
+    # План 22, S1: владельческий стоп отсекается до кулдауна и лимита — по файлу, без
+    # внешних команд. Флаг владельца не снимается никогда, даже если причина «ушла»:
+    # решает человек, и строка называет ему команду. Нет файла — снимать нечего.
+    if kind == "stop_stale":
+        address = str(symptom.get("address") or "")
+        try:
+            stop_path = registry.stop_file_for(state.cfg, address)
+        except registry.PlanNotFound:
+            return (REASON_NOTHING_TO_RECLAIM,
+                    f"адрес {address!r} не номер плана: стоп-файла нет")
+        stop = _read_json(stop_path)
+        if not stop:
+            return (REASON_NOTHING_TO_RECLAIM,
+                    f"стоп-флага {stop_path.name} нет: снимать нечего")
+        if stop_kind(stop) == "owner":
+            return (REASON_OWNER_STOP,
+                    f"стоп-флаг {stop_path.name} владельческий: снимает только человек —"
+                    f" python .pipeline/gate.py --plan {address} --resume")
     pid = live_tick_pid(state.state_dir)
     if pid:
         return REASON_LIVE_TICK, f"тик идёт: {state_io.LOCK_NAME} держит живой pid {pid}"
@@ -459,6 +582,11 @@ def guard(symptom: dict, state: HealState) -> tuple[str, str] | None:
                               f" за час запущено {heals}")
     if kind == "run_no_heartbeat":
         measure, reason, detail = _measure_attempt(symptom, state)
+        if measure is None:
+            return reason, detail
+        state.measure[str(measure["card"])] = measure
+    if kind == "ready_stranded":
+        measure, reason, detail = _measure_queue(symptom, state)
         if measure is None:
             return reason, detail
         state.measure[str(measure["card"])] = measure
@@ -528,6 +656,15 @@ def plan_action(action: str, state: HealState, address: str = "") -> Plan:
         argv = [state.hermes, "kanban", "--board", str(state.cfg.board or ""),
                 "reclaim", address, "--reason",
                 f"смотритель: {tail} ({state.mode})"]
+        return Plan(command=" ".join(argv), argv=argv)
+    if action == "queue_nudge":
+        argv = [state.hermes, "kanban", "--board", str(state.cfg.board or ""), "dispatch"]
+        return Plan(command=" ".join(argv), argv=argv)
+    if action == "stop_clear":
+        # Та же пара «интерпретатор + соседний gate.py», что у `watchdog.plan_decisions`;
+        # `hermes` этому действию не нужен, поэтому его нет в `COMMAND_ACTIONS`.
+        gate_py = Path(__file__).resolve().parent / "gate.py"
+        argv = [sys.executable, str(gate_py), "--plan", str(address or ""), "--status"]
         return Plan(command=" ".join(argv), argv=argv)
     if action == "panel_restart":
         host, port = panel_target(state.cfg)
@@ -614,6 +751,83 @@ def reclaim_card(state: HealState, plan: Plan, address: str = "") -> tuple[str, 
     if (res.stdout or "").strip() or (res.stderr or "").strip():
         detail += f": {_tail(res)}"
     return "ok", detail, 0
+
+
+def queue_nudge(state: HealState, plan: Plan, address: str = "") -> tuple[str, str, int | None]:
+    """Поднять застрявшую карточку штатным диспетчером и проверить эффект (Д6).
+
+    `hermes kanban --board <борд> dispatch` карточку не берёт сам: claim делает
+    диспетчер перед запуском воркера. Поэтому успех — не код 0, а изменившаяся борда:
+    карточка ушла из `ready` либо у неё появился claim/живой воркер. Код 0 при карточке
+    в `ready` без claim — `failed`: молчаливый нулевой подъём и есть та поломка, ради
+    которой действие заведено.
+
+    Возврат — `(результат, деталь, код возврата)`, как у `reclaim_card`: код едет
+    отдельным полем отчёта, ошибка команды — строка, а не исключение.
+    """
+    res = _call(state, plan.argv)
+    if res is None:
+        return "failed", f"карточка {address}: hermes kanban dispatch не запустился", None
+    code = int(res.returncode)
+    if code != 0:
+        return ("failed",
+                f"карточка {address}: kanban dispatch вышел с {code}: {_tail(res)}", code)
+    card, _reason, detail = _queue_card(state, address)
+    if card is None:
+        return ("failed",
+                f"карточка {address}: код 0, но борда не перечиталась — {detail}", 0)
+    if card["status"] != "ready" or card["claim_lock"] or card["worker_alive"]:
+        return ("ok",
+                f"карточка {address}: диспетчер взял её в работу"
+                f" (статус {card['status'] or '?'}), код 0", 0)
+    return ("failed",
+            f"карточка {address}: код 0, но диспетчер карточку не взял —"
+            f" она по-прежнему в ready без claim: {_tail(res)}", 0)
+
+
+def stop_clear(state: HealState, plan: Plan, address: str = "") -> tuple[str, str, int | None, str]:
+    """Снять протухший инцидентный стоп-флаг и подтвердить эффект (Д3).
+
+    Порядок условий fail-safe: отказ сильнее действия. Владельческий стоп отсечён ещё
+    в `guard` по файлу; здесь — адресный `--status`: «инцидент ждёт устранения» сильнее
+    «стоп-причина снята»; нет ни той, ни другой строки, код не 0 или вывод пуст —
+    `status_unreadable`, флаг остаётся. Удаление флага подтверждается повторным чтением,
+    как у `clear_lock`.
+
+    Возврат — `(результат, деталь, код возврата, причина отказа)`: `reason` у отказа
+    машинный (`heal_one` кладёт его в строку отчёта), пояснение — в `detail`.
+    """
+    try:
+        path = registry.stop_file_for(state.cfg, str(address))
+    except registry.PlanNotFound:
+        return ("refused", f"адрес {address!r} не номер плана: стоп-файла нет",
+                None, REASON_STATUS_UNREADABLE)
+    if not path.is_file():
+        return "failed", f"стоп-флага {path.name} уже нет: снимать нечего", None, ""
+    res = _call(state, plan.argv)
+    if res is None:
+        return "failed", f"{path.name}: gate.py --status не запустился", None, ""
+    code = int(res.returncode)
+    text = res.stdout or ""
+    if code != 0 or not text.strip():
+        empty = "вывод пуст" if not text.strip() else _tail(res)
+        return ("refused", f"{path.name}: --status не прочитался (код {code}): {empty}",
+                code, REASON_STATUS_UNREADABLE)
+    line = _decision_line(text)
+    if STOP_REASON_ALIVE in line:
+        return ("refused", f"{path.name}: причина жива — {line}", code, REASON_REASON_ALIVE)
+    if STOP_REASON_GONE not in line:
+        return ("refused", f"{path.name}: строка «Решение:» не названа:"
+                f" {line or 'нет строки'} — флаг не трогаю", code, REASON_STATUS_UNREADABLE)
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return "failed", f"{path.name} исчез до снятия", code, ""
+    except OSError as exc:
+        return "failed", f"не смог снять {path.name}: {exc}", code, ""
+    if path.exists():
+        return "failed", f"{path.name} остался после снятия: нужен человек", code, ""
+    return "ok", f"{path.name}: причина ушла, стоп-флаг снят ({line})", code, ""
 
 
 def upgrade_engine(state: HealState, plan: Plan) -> tuple[str, str, bool]:
@@ -901,6 +1115,14 @@ def heal_one(symptom: dict, state: HealState) -> dict:
     elif action == "reclaim_card":
         status, detail, record["returncode"] = reclaim_card(
             state, plan, str(record.get("address") or ""))
+    elif action == "queue_nudge":
+        status, detail, record["returncode"] = queue_nudge(
+            state, plan, str(record.get("address") or ""))
+    elif action == "stop_clear":
+        status, detail, record["returncode"], refusal = stop_clear(
+            state, plan, str(record.get("address") or ""))
+        if refusal:
+            record["reason"] = refusal
     else:
         status, detail, ran = upgrade_engine(state, plan)
     record.update(status=status, detail=detail)
