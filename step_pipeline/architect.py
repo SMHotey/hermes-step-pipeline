@@ -138,8 +138,13 @@ def _read_brief(root: Path, brief: str | os.PathLike | None) -> tuple[str, str, 
 
 
 def order(project: str | os.PathLike, brief: str | None = None,
-          baseline: str | None = None, now: float | None = None) -> dict:
+          baseline: str | None = None, now: float | None = None,
+          body_dir: str | os.PathLike | None = None) -> dict:
     """Заказать карточку автору плана (идемпотентно на сутки).
+
+    `body_dir` — куда положить тело карточки на время заказа. По умолчанию его
+    даёт `proj.state_dir(root)`; `adopt` передаёт каталог ВНЕ проекта, иначе в
+    чужом репозитории появился бы `.pipeline/` (решение Д2 шага 21-S5).
 
     Возврат — `{ok, card, profile, key, brief, date, error}`. Ожидаемые отказы
     (нет брифа, борда недоступна) не бросают исключений, как `audit.ensure_card`:
@@ -157,7 +162,7 @@ def order(project: str | os.PathLike, brief: str | None = None,
         return {**base, "error": error}
 
     body = compose_body(root, text, baseline=baseline, cfg=cfg)
-    state = proj.state_dir(root)
+    state = Path(body_dir).expanduser() if body_dir is not None else proj.state_dir(root)
     body_file: Path
     try:
         state.mkdir(parents=True, exist_ok=True)

@@ -1,0 +1,10 @@
+{
+  "name": "node-min",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "test": "node test/index.test.js",
+    "start": "node index.js",
+    "lint": "node --check index.js"
+  }
+}

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 try:
+    from . import adopt
     from . import architect
     from . import brief as brief_mod
     from . import doctor
@@ -22,6 +23,7 @@ try:
     from . import stats
     from . import update
 except ImportError:  # pragma: no cover - отладка файлом
+    import adopt  # type: ignore
     import architect  # type: ignore
     import brief as brief_mod  # type: ignore
     import doctor  # type: ignore
@@ -171,6 +173,16 @@ def build_parser(sp: argparse.ArgumentParser) -> None:
                        help="отменить авто-приём: план вернётся в черновики, ведение "
                             "снимется (пока не истекло novice.undo_hours)")
     start.set_defaults(handler=cmd_start)
+
+    adopt_parser = sub.add_parser(
+        "adopt", help="baseline существующего репозитория и карточка автору плана")
+    adopt_parser.add_argument("--project", default="", help="каталог чужого репозитория")
+    adopt_parser.add_argument("--allow-install", action="store_true",
+                              help="разрешить install-команду манифеста (по умолчанию не выполняется)")
+    adopt_parser.add_argument("--timeout", type=float, default=60,
+                              help="секунды на одну безопасную пробу (по умолчанию 60)")
+    adopt_parser.add_argument("--json", action="store_true", help="ответ одним объектом JSON")
+    adopt_parser.set_defaults(handler=cmd_adopt)
 
     upd = sub.add_parser("update", help="проверить GitHub-релиз и обновить плагин")
     upd.add_argument("--check", action="store_true",
@@ -691,6 +703,42 @@ def _cmd_start_plan(args, project: Path) -> int:
     return 0
 
 
+def cmd_adopt(args) -> int:
+    """`hermes pipeline adopt`: baseline чужого репозитория и карточка автору плана.
+
+    `--project` разрешается напрямую: чужой репозиторий ещё не проект конвейера,
+    `pipeline.json` от него не требуется (решение Д1). Без `--project` работает
+    `proj.find_project`, и его отказ — подсказка про `--project`, а не трассировка.
+    """
+    raw = str(getattr(args, "project", "") or "")
+    if raw:
+        root = Path(raw).expanduser().resolve()
+        if not root.exists() or not root.is_dir():
+            print(f"ошибка: каталог не найден: {root}", file=sys.stderr)
+            return 2
+    else:
+        try:
+            root = proj.find_project()
+        except proj.ProjectNotFound as exc:
+            print(f"ошибка: {exc}", file=sys.stderr)
+            print("подсказка: передай --project <путь к репозиторию>", file=sys.stderr)
+            return 2
+    result = adopt.adopt(root, allow_install=bool(getattr(args, "allow_install", False)),
+                         timeout=float(getattr(args, "timeout", 60) or 60))
+    if getattr(args, "json", False):
+        print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+        return 0 if result.get("ok") else 1
+    if not result.get("ok"):
+        print(f"ошибка: {result.get('error')}", file=sys.stderr)
+        if result.get("report"):
+            print(f"Отчёт: {result.get('report')}", file=sys.stderr)
+        return 1
+    print(f"Отчёт: {result.get('report')}")
+    print(f"Стек: {result.get('stack') or 'стек не распознан'}")
+    print(f"Карточка: {result.get('card')}")
+    return 0
+
+
 def cmd_start(args) -> int:
     """Бриф проекта: интервью или `--answers`/`--brief` -> `docs/BRIEF.md` (план 21, S1).
 
@@ -895,8 +943,8 @@ def run(args) -> int:
     proj.setup_stdio()
     handler = getattr(args, "handler", None)
     if handler is None:
-        print("команды: setup | start | status | run | ui | doctor | notify-test | config | plan | "
-              "plan-mode | audit | update")
+        print("команды: setup | start | adopt | status | run | ui | doctor | notify-test | "
+              "config | plan | plan-mode | audit | update")
         return 0
     try:
         return handler(args)
