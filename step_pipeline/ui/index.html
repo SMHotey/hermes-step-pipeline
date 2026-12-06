@@ -1008,7 +1008,7 @@ function act(action, payload = {}) {
     body: JSON.stringify({action, ...(currentProject ? {project: currentProject} : {}), ...payload}),
   }).then((data) => {
     const who = data.project && data.project.name ? " · " + data.project.name : "";
-    if (data.ok) toast(actionLabel(action) + who + ": готово");
+    if (data.ok) toast(data.message || (actionLabel(action) + who + ": готово"));
     else toast(((data.error || data.stderr || "ошибка") + who), true);
     // Снимок после действия нужен свежий и целиком: старый ETag больше не годится.
     etag = null;

@@ -210,12 +210,29 @@ def test_second_tick_reports_lock_and_does_not_act(tmp_path: Path, hermes_stub: 
     assert cards(hermes_stub) == made
 
 
-def test_owner_commands_wait_for_lock_and_do_not_act(tmp_path: Path) -> None:
+def test_owner_commands_split_by_lock(tmp_path: Path) -> None:
+    """Жест владельца не ждёт лок тика: `--stop` принимается заявкой, `--resume` не ждёт вовсе.
+
+    Под живым локом тика остались под отказом только команды, которые правят состояние
+    по схеме «прочитал — изменил — записал» (`--hold`/`--unhold`, `--answer`). `--stop`
+    пишет заявку `plan_1_stop_request.json` и отвечает «принято» (её применит ближайший
+    тик), `--resume` снимает флаг и заявку двумя `unlink` без лока (план 19, S2).
+    Утверждения стоят внутри цикла: `--resume` идёт следом за `--stop` и уносит заявку,
+    поэтому в хвосте её уже нет — ждать её наличия после цикла нельзя.
+    """
     root = make_project(tmp_path / "proj")
     proc = hold_lock(root, tmp_path)
     try:
-        for args in (("--stop", "ручная остановка"), ("--resume",),
-                     ("--hold", "S2"), ("--unhold", "S2")):
+        res = run_gate(root, "--stop", "ручная остановка", env={"PIPELINE_LOCK_WAIT": "0"})
+        assert res.returncode == 0, res.stdout
+        assert "принято" in res.stdout, res.stdout
+        assert (root / STATE / "plan_1_stop_request.json").exists()
+
+        res = run_gate(root, "--resume", env={"PIPELINE_LOCK_WAIT": "0"})
+        assert res.returncode == 0, res.stdout
+        assert not (root / STATE / "plan_1_stop_request.json").exists()
+
+        for args in (("--hold", "S2"), ("--unhold", "S2")):
             res = run_gate(root, *args, env={"PIPELINE_LOCK_WAIT": "0"})
             # «Не применена» — отказ, а не успех: с кодом 0 панель показывала владельцу
             # «готово» на непринятый ответ на вопрос (случай 17.11.2026).
@@ -224,9 +241,11 @@ def test_owner_commands_wait_for_lock_and_do_not_act(tmp_path: Path) -> None:
     finally:
         stop_proc(proc)
 
-    # Команды не применились: стоп-флага нет, состояния (правки hold_steps) тоже.
+    # Команды не применились: стоп-флага нет, состояния (правки hold_steps) тоже,
+    # заявку снял `--resume`.
     assert not (root / STATE / "plan_1_stop.json").exists()
     assert not (root / STATE / "plan_1_state.json").exists()
+    assert not (root / STATE / "plan_1_stop_request.json").exists()
 
 
 def test_stale_lock_by_age_is_taken_over(tmp_path: Path, hermes_stub: Path) -> None:

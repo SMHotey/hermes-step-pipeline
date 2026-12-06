@@ -642,6 +642,30 @@ STOP_CODES = {
 }
 
 
+def write_stop_at(path: Path, reason: str, source: str, kind: str | None = None,
+                  code: str = "", requested_at: str | None = None) -> dict:
+    """Ядро записи стоп-флага по пути: `kind=owner` снимает только владелец.
+
+    Выделено из `write_stop` (план 19, шаг S2): заявка применяется по пути
+    `registry.stop_file_for` — там нет `Paths` чужого плана, но нужен тот же флаг
+    с тем же набором ключей и тем же `code`. Пять ключей как раньше
+    (`reason`/`code`/`source`/`kind`/`at`); шестой `requested_at` — только у флага,
+    применённого из заявки: по нему владелец видит, сколько жест ждал тика.
+    """
+    payload = {"reason": str(reason or "").strip() or "причина не названа",
+               "code": str(code or ("owner" if source == "owner" else "gate_stop")),
+               "source": source,
+               "kind": kind or ("owner" if source == "owner" else "incident"),
+               "at": time.strftime("%d.%m.%Y %H:%M:%S")}
+    if requested_at:
+        payload["requested_at"] = str(requested_at)
+    try:
+        state_io.save_json(Path(path), payload)
+    except (OSError, ValueError, TypeError) as exc:
+        raise GateError(f"стоп-флаг не записывается: {Path(path)}: {exc}") from exc
+    return payload
+
+
 def write_stop(p: Paths, reason: str, source: str, kind: str | None = None,
                code: str = "") -> dict:
     """`kind=owner` — снимает только владелец; `kind=incident` — страж снимает сам.
@@ -649,18 +673,94 @@ def write_stop(p: Paths, reason: str, source: str, kind: str | None = None,
     `code` — ключ из `STOP_CODES`; пустая причина до файла не доходит: у остановки
     без текста остаётся явное «причина не названа», иначе панель и смотритель видят
     пустоту и не могут отличить её от сбоя записи.
+
+    Обёртка над `write_stop_at`: `plan_id` в ошибке нужен `incident` (по нему
+    выбирается план для инцидентного флага), а ядро о нём не знает.
     """
-    payload = {"reason": str(reason or "").strip() or "причина не названа",
-               "code": str(code or ("owner" if source == "owner" else "gate_stop")),
-               "source": source,
-               "kind": kind or ("owner" if source == "owner" else "incident"),
-               "at": time.strftime("%d.%m.%Y %H:%M:%S")}
     try:
-        state_io.save_json(Path(p.stop_file), payload)
+        return write_stop_at(Path(p.stop_file), reason, source, kind=kind, code=code)
+    except GateError as exc:
+        raise GateError(str(exc), plan_id=p.plan_id) from exc
+
+
+def stop_request_path(cfg: config_mod.Config, plan_id: str) -> Path:
+    """Путь заявки на остановку: `plan_N_stop_request.json` рядом со стоп-флагом.
+
+    Заявка — жест владельца, который не ждёт лок тика (план 19, S2). `Paths` не
+    расширяем: у заявки нет контекста плана, кроме номера, а имя обязано не подходить
+    под шаблон `plan_*_stop.json`, иначе смотритель и диспетчер приняли бы заявку
+    за флаг остановленного плана.
+    """
+    return Path(cfg.state_dir) / f"plan_{registry.normalize(plan_id)}_stop_request.json"
+
+
+def write_stop_request(path: Path, reason: str) -> dict:
+    """Записать заявку на остановку атомарно; тело — причина, источник, вид и время."""
+    now = time.strftime("%d.%m.%Y %H:%M:%S")
+    payload = {"reason": str(reason or "").strip() or "причина не названа",
+               "source": "owner", "kind": "owner", "at": now, "requested_at": now}
+    try:
+        state_io.save_json(Path(path), payload)
     except (OSError, ValueError, TypeError) as exc:
-        raise GateError(f"стоп-флаг не записывается: {Path(p.stop_file)}: {exc}",
-                        plan_id=p.plan_id) from exc
+        raise GateError(f"заявка на остановку не записывается: {Path(path)}: {exc}") from exc
     return payload
+
+
+def read_stop_request(path: Path) -> dict | None:
+    """Прочитать заявку; нет файла, битый JSON или не словарь → `None`.
+
+    Толерантность обязательна: файл лежит в каталоге состояния, то есть это внешние
+    данные, и кривая заявка не имеет права валить тик (`GateError` здесь не бросается).
+    """
+    path = Path(path)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def clear_stop_request(path: Path) -> bool:
+    """Удалить заявку; `True` — она была."""
+    path = Path(path)
+    existed = path.is_file()
+    path.unlink(missing_ok=True)
+    return existed
+
+
+STOP_REQUEST_RE = re.compile(r"^plan_(\d+)_stop_request\.json$")
+
+
+def apply_stop_requests(cfg: config_mod.Config, only: str | None = None) -> list[dict]:
+    """Применить заявки на остановку: заявка → обычный owner-стоп-флаг.
+
+    Зовётся тиком сразу после взятия лока и до `run_gate`/`tick`: `build_ctx` читает
+    флаг один раз в начале решения, поэтому применённая заявка должна лечь на диск
+    раньше, чем это решение. `only` — номер плана для адресного `--run --plan N`
+    (`None` — все заявки каталога, Д6). Битая заявка снимается с предупреждением
+    в stderr: тик из-за файла в состоянии не падает.
+    """
+    state_dir = Path(cfg.state_dir)
+    want = registry.normalize(only) if only is not None else None
+    applied: list[dict] = []
+    for path in sorted(state_dir.glob("plan_*_stop_request.json")):
+        found = STOP_REQUEST_RE.match(path.name)
+        if not found:
+            print(f"заявка на остановку не распознана: {path.name}", file=sys.stderr)
+            continue
+        plan = found.group(1)
+        if want is not None and plan != want:
+            continue
+        payload = read_stop_request(path)
+        if payload is None:
+            print(f"заявка на остановку не читается и снята: {path.name}", file=sys.stderr)
+            clear_stop_request(path)
+            continue
+        flag = write_stop_at(registry.stop_file_for(cfg, plan), payload.get("reason") or "",
+                             "owner", "owner", requested_at=payload.get("requested_at"))
+        clear_stop_request(path)
+        applied.append(flag)
+    return applied
 
 
 def clear_stop(p: Paths) -> bool:
@@ -12438,13 +12538,50 @@ def main(argv: list[str] | None = None) -> int:
             print(f"ошибка: {exc}", file=sys.stderr)
             return 2
 
-        owner_cmd = ("stop" if args.stop is not None
-                     else "resume" if args.resume
-                     else "answer" if args.answer
+        if args.stop is not None:
+            # Жест владельца не ждёт идущий тик (план 19, S2). Порядок один на оба исхода:
+            # сначала заявка атомарной записью и ответ «принято», потом попытка применить
+            # её сразу. Тик с прогонами держит лок минутами, и прежний отказ кодом 4
+            # приходил ровно тогда, когда стоп был нужен.
+            request = stop_request_path(cfg, p.plan_id)
+            payload = write_stop_request(request, args.stop or "остановка владельца")
+            lock = state_io.acquire(Path(cfg.state_dir), what="stop", wait=0)
+            if lock is None:
+                who = state_io.holder(Path(cfg.state_dir)) or {}
+                # Текст принятия обязан быть без подстроки «не применена»: по ней панель
+                # (`ui_server._run_engine`) читает ответ как отказ.
+                notify(cfg, f"⏸ заявка на остановку принята: {payload['reason']}")
+                print(f"принято, применится на ближайшем тике: заявка {request.name} "
+                      f"(тик идёт: pid {who.get('pid', '?')}, с {who.get('at', '?')})")
+                return 0
+            try:
+                applied = apply_stop_requests(cfg, only=p.plan_id)
+            finally:
+                state_io.release(lock)
+            flag = applied[0] if applied else payload
+            notify(cfg, f"⏸ остановка после текущего шага: {flag['reason']}")
+            print(f"стоп-флаг поставлен: {p.stop_file} ({flag['reason']})")
+            return 0
+
+        if args.resume:
+            # Снятие — два `unlink` без чтения-правки состояния, поэтому лок тика не нужен
+            # (Д2): «продолжай» не должно отказывать, пока идёт прогон шага. Заявка снимается
+            # вместе с флагом: иначе следующий тик поставил бы стоп после отмены.
+            existed = clear_stop(p)
+            request_gone = clear_stop_request(stop_request_path(cfg, p.plan_id))
+            notify(cfg, "▶️ стоп снят, конвейер продолжит со следующего шага")
+            line = "стоп-флаг снят" if existed else "стоп-флага не было"
+            if request_gone:
+                line += "; заявка снята"
+            print(line)
+            return 0
+
+        owner_cmd = ("answer" if args.answer
                      else "hold" if (args.hold or args.unhold) else "")
         if owner_cmd:
-            # Команды владельца меняют состояние и стоп-флаг (read-modify-write), поэтому
-            # берут ту же блокировку, что и тик: поверх живого тика команда не применяется.
+            # Остальные команды владельца правят состояние и `pipeline.json` по схеме
+            # «прочитал — изменил — записал», поэтому берут ту же блокировку, что и тик:
+            # поверх живого тика такая команда не применяется.
             lock = state_io.acquire(Path(cfg.state_dir), what=owner_cmd)
             if lock is None:
                 who = state_io.holder(Path(cfg.state_dir)) or {}
@@ -12456,16 +12593,6 @@ def main(argv: list[str] | None = None) -> int:
                       file=sys.stderr)
                 return EXIT_BUSY
             try:
-                if args.stop is not None:
-                    payload = write_stop(p, args.stop or "остановка владельца", "owner")
-                    notify(cfg, f"⏸ остановка после текущего шага: {payload['reason']}")
-                    print(f"стоп-флаг поставлен: {p.stop_file} ({payload['reason']})")
-                    return 0
-                if args.resume:
-                    existed = clear_stop(p)
-                    notify(cfg, "▶️ стоп снят, конвейер продолжит со следующего шага")
-                    print("стоп-флаг снят" if existed else "стоп-флага не было")
-                    return 0
                 if args.answer:
                     # Ответ владельца на вопрос шага: тот же путь, что у `/answer` и панели.
                     qid, value = str(args.answer[0]), str(args.answer[1])
@@ -12500,6 +12627,10 @@ def main(argv: list[str] | None = None) -> int:
                           f"второй тик ничего не делает")
                 return 0
             try:
+                # Заявки жеста владельца применяются ПЕРВЫМИ, до решения этого тика:
+                # `build_ctx` читает стоп-флаг один раз в начале (план 19, S2). Адресный
+                # `--run --plan N` применяет только заявку N, общий — все (Д6).
+                apply_stop_requests(cfg, only=(p.plan_id if args.plan is not None else None))
                 if args.plan is None:
                     result = tick(cfg, max_actions=limit)
                     if args.json:

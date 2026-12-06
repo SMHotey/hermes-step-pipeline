@@ -351,13 +351,29 @@ def act_tick(state: State, payload: dict) -> dict:
     return result
 
 
+def _last_line(text: str) -> str:
+    """Последняя непустая строка вывода движка: её и читает владелец тостом."""
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    return lines[-1] if lines else ""
+
+
 def act_stop(state: State, payload: dict) -> dict:
     reason = str(payload.get("reason") or "остановка владельца").strip()
-    return _run_engine(state, "--stop", reason)
+    result = _run_engine(state, "--stop", reason)
+    # Заявка на остановку применяется ближайшим тиком: тост обязан сказать «принято»,
+    # а не общее «готово» — иначе владелец не знает, встал ли конвейер (план 19, S2).
+    line = _last_line(result["stdout"])
+    if result["ok"] and line:
+        result["message"] = line
+    return result
 
 
 def act_resume(state: State, payload: dict) -> dict:
-    return _run_engine(state, "--resume")
+    result = _run_engine(state, "--resume")
+    line = _last_line(result["stdout"])
+    if result["ok"] and line:
+        result["message"] = line
+    return result
 
 
 def act_plan_fix(state: State, payload: dict) -> dict:

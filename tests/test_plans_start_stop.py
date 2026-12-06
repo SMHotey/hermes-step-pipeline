@@ -208,8 +208,8 @@ def test_start_adds_plan_to_driven_and_clears_its_stop(server):
 def test_stop_writes_owner_flag_for_named_plan(server, monkeypatch):
     """`stop` на плане 2: owner-стоп с причиной, `driven_plans` не тронут.
 
-    Здесь же две ветки признака «команда применена»: занятый тик даёт отказ с
-    неизменным флагом, а повторный жест тем же телом — `200 stopped`, хотя файл
+    Здесь же две ветки признака «команда применена»: занятый тик даёт принятую заявку
+    (флаг ставит ближайший тик), а повторный жест тем же телом — `200 stopped`, хотя файл
     переписан теми же байтами (`at` у движка секундный). Повтор проверяется на
     заглушке движка: живой жест занимает ~1 с, и пара «в ту же секунду» на нём
     недостижима.
@@ -218,18 +218,22 @@ def test_stop_writes_owner_flag_for_named_plan(server, monkeypatch):
     flag_1 = stop_path(root, "1")
     before_1 = flag_1.read_bytes()
     before_2 = stop_path(root, "2").read_bytes()
+    request_2 = root / STATE / "plan_2_stop_request.json"
     reason = "ждём решения владельца по разведке"
 
-    # Занятый тик: движок выходит с кодом 0, но команду не применяет. Жест обязан
-    # ответить отказом, а не выдать прежнюю причину из стоящего флага.
+    # Занятый тик: движок лок не ждёт, а принимает жест заявкой — «принято, применится
+    # на ближайшем тике». Для владельца это успех, а не «команда не применена» (19-S2).
     lock = hold_tick(root)
-    status, refused = post(server["url"], "/api/plan/stop",
-                           {"plan": "2", "reason": reason}, PANEL)
-    assert status == 400, refused
-    assert refused["ok"] is False
-    assert refused["status"] == "engine_error"
-    assert "тик уже идёт" in refused["error"]
-    assert "не применена" in refused["error"]
+    status, accepted = post(server["url"], "/api/plan/stop",
+                            {"plan": "2", "reason": reason}, PANEL)
+    assert status == 200, accepted
+    assert accepted["ok"] is True
+    assert accepted["status"] == "accepted"
+    assert accepted["plan"] == "2"
+    assert "принята" in accepted["message"]
+    assert "ближайшем тике" in accepted["message"]
+    assert json.loads(request_2.read_text(encoding="utf-8"))["reason"] == reason
+    # Флаг плана 2 не тронут: его поставит тик, когда применит заявку.
     assert stop_path(root, "2").read_bytes() == before_2
     lock.unlink()
 
@@ -284,26 +288,36 @@ def test_stop_writes_owner_flag_for_named_plan(server, monkeypatch):
 def test_repeated_start_does_not_duplicate_number(server):
     """Второй `start` не дублирует номер и не переписывает файл.
 
-    Плюс ветка отказа: при занятом тике `--resume` не применяется, и жест не должен
-    записывать `driven_plans` поверх неудавшейся команды.
+    Плюс ветка под занятым тиком: `--resume` лок больше не берёт (19-S2), поэтому `start`
+    удаётся и при идущем тике — номер в `driven_plans`, стоп-флаг плана 2 снят.
     """
     root = server["root"]
-    before_cfg = (root / "pipeline.json").read_bytes()
     flag_2 = stop_path(root, "2")
-    before_flag = flag_2.read_bytes()
 
-    # Занятый тик: движок печатает «команда resume не применена» и выходит с кодом 0.
     lock = hold_tick(root)
-    status, refused = post(server["url"], "/api/plan/start", {"plan": "2"}, PANEL)
-    assert status == 400, refused
-    assert refused["ok"] is False
-    assert refused["status"] == "engine_error"
-    assert "тик уже идёт" in refused["error"]
-    assert "не применена" in refused["error"]
-    assert (root / "pipeline.json").read_bytes() == before_cfg
-    assert read_cfg(root)["driven_plans"] == ["1"]
-    assert flag_2.read_bytes() == before_flag
+    status, started = post(server["url"], "/api/plan/start", {"plan": "2"}, PANEL)
+    assert status == 200, started
+    assert started["ok"] is True
+    assert started["status"] == "started"
+    assert started["changed"] is True
+    assert started["cleared"] is True
+    assert started["driven"] == ["1", "2"]
+    text = json.dumps(started, ensure_ascii=False)
+    assert "не применена" not in text
+    assert "тик уже идёт" not in text
+    assert read_cfg(root)["driven_plans"] == ["1", "2"]
+    assert flag_2.exists() is False
     lock.unlink()
+
+    # Свободная часть держит инвариант «второй start не дублирует номер». Состояние
+    # перед ней восстанавливается: удачный жест под локом уже вписал план 2 в
+    # `driven_plans` и снял его флаг, поэтому без этого первый свободный жест оказался
+    # бы третьим по счёту.
+    put_stop(root, "2", "стоп плана 2")
+    cfg = read_cfg(root)
+    cfg["driven_plans"] = ["1"]
+    (root / "pipeline.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=2),
+                                        encoding="utf-8")
 
     status, first = post(server["url"], "/api/plan/start", {"plan": "2"}, PANEL)
     assert status == 200, first

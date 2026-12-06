@@ -66,6 +66,16 @@ def stop_flag(project: Path, value: Any) -> Path:
     return _state_dir(project) / f"plan_{_plan_id(value)}_stop.json"
 
 
+def stop_request_flag(project: Path, value: Any) -> Path:
+    """Путь заявки на остановку: `plan_N_stop_request.json` рядом с флагом (19-S2).
+
+    Заявку пишет жест владельца, когда лок тика занят, а применяет её ближайший тик.
+    Панель судит о принятом жесте по отметке ЭТОГО файла: без неё кнопка «Остановить
+    после шага» отвечала бы «план N не остановлен» на принятую заявку.
+    """
+    return _state_dir(project) / f"plan_{_plan_id(value)}_stop_request.json"
+
+
 def read_stop(project: Path, value: Any) -> dict | None:
     """Payload стоп-флага; файла нет или он битый/не словарь → None."""
     path = stop_flag(project, value)
@@ -74,6 +84,25 @@ def read_stop(project: Path, value: Any) -> dict | None:
     except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
+
+
+def read_stop_request(project: Path, value: Any) -> dict | None:
+    """Payload заявки на остановку; файла нет или он битый/не словарь → None."""
+    path = stop_request_flag(project, value)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _stamp(path: Path) -> tuple[bool, int, int]:
+    """Отметка записи файла: `(файл есть, метка записи, индекс)`."""
+    try:
+        st = path.stat()
+    except OSError:
+        return (False, 0, 0)
+    return (True, st.st_mtime_ns, st.st_ino)
 
 
 def _flag_stamp(project: Path, value: Any) -> tuple[bool, int, int]:
@@ -89,11 +118,7 @@ def _flag_stamp(project: Path, value: Any) -> tuple[bool, int, int]:
     отдаёт цели индекс нового временного файла — второй признак различает две записи,
     попавшие в один шаг часов.
     """
-    try:
-        st = stop_flag(project, value).stat()
-    except OSError:
-        return (False, 0, 0)
-    return (True, st.st_mtime_ns, st.st_ino)
+    return _stamp(stop_flag(project, value))
 
 
 def _written(before: tuple[bool, int, int], after: tuple[bool, int, int]) -> bool:
@@ -275,10 +300,9 @@ def start(project: Path, value: Any) -> dict:
     отказа остаётся нетронутым — неудавшийся жест не портит конфигурацию. Обратный порядок
     записал бы «план ведётся» у несуществующего плана.
 
-    Стоп-флаг сверяется **до и после** команды по отметке записи (`_flag_stamp`): при
-    занятом тике движок печатает «тик уже идёт … команда resume не применена» и выходит
-    с кодом 0, оставляя флаг на месте. Снимок «до» в одиночку доложил бы «стоп снят»
-    и записал бы `driven_plans` поверх неудавшегося жеста.
+    Стоп-флаг сверяется **до и после** команды по отметке записи (`_flag_stamp`): движок
+    мог выйти с кодом 0, не сняв флаг, — тогда «план запущен» было бы ложью. Снимок «до»
+    в одиночку доложил бы «стоп снят» без всякой команды.
     """
     try:
         plan = _plan_id(value)
@@ -335,11 +359,13 @@ def stop(project: Path, value: Any, reason: Any = "") -> dict:
     `--stop --plan 2` не разбирается — причиной стал бы `--plan`. `driven_plans` не
     трогается: остановленный план остаётся ведомым, как и после `--stop` в терминале.
 
-    Флаг сверяется **до и после** команды по отметке записи, а не по содержимому: при
-    занятом тике движок печатает «тик уже идёт … команда stop не применена» и выходит с
-    кодом 0, оставляя прежний флаг, — проверка «флаг есть» вернула бы `ok: true` со
-    **старой** причиной. Равенство payload признаком быть не может: `at` секундный, и
-    повторный жест той же причиной переписывает флаг теми же байтами (`_flag_stamp`).
+    Флаг сверяется **до и после** команды по отметке записи, а не по содержимому: явный
+    признак нужен и для повтора жеста (содержимое может совпасть до байта), и для
+    принятой заявки. Если тик держал лок, движок пишет заявку `plan_N_stop_request.json`
+    и отвечает «принято» — тогда исполнением считается появление или перезапись заявки
+    (`stop_request_flag`), а не флаг: его поставит ближайший тик. Равенство payload
+    признаком быть не может: `at` секундный, и повторный жест той же причиной переписывает
+    флаг теми же байтами (`_flag_stamp`).
     """
     try:
         plan = _plan_id(value)
@@ -348,17 +374,26 @@ def stop(project: Path, value: Any, reason: Any = "") -> dict:
     project = Path(project)
     reason = str(reason or "").strip() or "остановка владельца"
     before = _flag_stamp(project, plan)
+    before_request = _stamp(stop_request_flag(project, plan))
     engine = _engine(project, "--plan", plan, "--stop", reason)
     if not engine["ok"]:
         return _engine_error(engine)
     after = _flag_stamp(project, plan)
+    after_request = _stamp(stop_request_flag(project, plan))
     payload = read_stop(project, plan)
-    if payload is None or not _written(before, after):
-        # Файла нет либо движок его не переписал (занятый тик) — жест не применился.
-        detail = engine["stdout"] or "движок не поставил стоп-флаг"
-        return {"ok": False, "status": "engine_error", "plan": plan, "error": detail,
-                "stdout": engine["stdout"], "stderr": engine["stderr"],
-                "message": f"план {plan} не остановлен: {detail}"}
-    return {"ok": True, "status": "stopped", "plan": plan, "stop": payload,
-            "stdout": engine["stdout"],
-            "message": f"план {plan} остановлен после текущего шага: {payload.get('reason', reason)}"}
+    if payload is not None and _written(before, after):
+        return {"ok": True, "status": "stopped", "plan": plan, "stop": payload,
+                "stdout": engine["stdout"],
+                "message": f"план {plan} остановлен после текущего шага: {payload.get('reason', reason)}"}
+    if _written(before_request, after_request):
+        # Тик держал лок: движок принял жест заявкой и применит её на ближайшем тике.
+        # Для владельца это успех — ровно так шаг и убирает «команда не применена».
+        request = read_stop_request(project, plan)
+        return {"ok": True, "status": "accepted", "plan": plan, "stop_request": request,
+                "stdout": engine["stdout"],
+                "message": f"план {plan}: остановка принята, применится на ближайшем тике"}
+    # Файла нет либо движок не переписал ни флаг, ни заявку — жест не применился.
+    detail = engine["stdout"] or "движок не поставил стоп-флаг"
+    return {"ok": False, "status": "engine_error", "plan": plan, "error": detail,
+            "stdout": engine["stdout"], "stderr": engine["stderr"],
+            "message": f"план {plan} не остановлен: {detail}"}
