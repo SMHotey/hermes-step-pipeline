@@ -298,8 +298,9 @@ def test_status_prints_reason_with_show(project: Path, hermes_stub: Path) -> Non
 
     assert res.returncode == 0, res.stderr
     assert "причина блокировки не записана" in res.stdout, res.stdout
-    assert "show" in res.stdout
-    assert "t_noreason" in res.stdout
+    # Команда целиком, а не слово «show»: без `hermes kanban --board` разбор не выполнить.
+    assert "hermes kanban --board" in res.stdout, res.stdout
+    assert "show t_noreason" in res.stdout, res.stdout
 
 
 # ──────────────── смотритель: уведомление о блокировке (сутки) ────────────────
@@ -321,12 +322,12 @@ def test_hourly_notifies_blocked_once_a_day(project: Path, isolated_board: Path,
 
     assert len(sent) == 1, sent
     assert "t_blk30" in sent[0] and "unblock" in sent[0]
-    assert first["blocked_notify"][0]["reason"] == "sent"
-    assert second["blocked_notify"][0]["reason"] == "already_today"
+    assert first["blocked_notify"][0]["причина"] == "sent"
+    assert second["blocked_notify"][0]["причина"] == "already_today"
 
     third = run_hourly(project, [dict(symptom)], moment=NOW + 86400)
     assert len(sent) == 2, sent
-    assert third["blocked_notify"][0]["reason"] == "sent"
+    assert third["blocked_notify"][0]["причина"] == "sent"
 
 
 def test_hourly_dry_run_line_without_notify(project: Path, isolated_board: Path,
@@ -345,8 +346,9 @@ def test_hourly_dry_run_line_without_notify(project: Path, isolated_board: Path,
     assert sent == []
     records = result["blocked_notify"]
     assert len(records) == 1
-    assert records[0]["text"] and "t_blk30" in records[0]["text"]
-    assert records[0]["reason"] == "dry_run"
-    assert records[0]["sent"] is False
+    assert records[0]["текст"] and "t_blk30" in records[0]["текст"]
+    assert records[0]["причина"] == "dry_run"
+    assert records[0]["отправлено"] is False
+    assert records[0]["карточка"] == "t_blk30"
     assert "[notify]" in capsys.readouterr().err
 

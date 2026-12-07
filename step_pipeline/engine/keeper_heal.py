@@ -1639,20 +1639,20 @@ def notify_blocked(cfg: config_mod.Config, symptoms: list[dict], state: HealStat
     for item in items:
         sid = str(item.get("symptom_id") or "")
         text = blocked_text(cfg, item)
-        record = {"card": str(item.get("address") or ""), "symptom_id": sid, "text": text,
-                  "sent": False, "reason": ""}
+        record = {"карточка": str(item.get("address") or ""), "symptom_id": sid,
+                  "текст": text, "отправлено": False, "причина": ""}
         if sid and sid in seen:
-            record["reason"] = "already_today"
+            record["причина"] = "already_today"
         elif state.dry_run:
-            record["reason"] = "dry_run"
+            record["причина"] = "dry_run"
             print(f"[notify] не отправлено (dry-run): {text}", file=sys.stderr)
         elif pause.get("paused"):
-            record["reason"] = "paused"
+            record["причина"] = "paused"
             print(f"[notify] отложено до {pause.get('until') or '—'}:"
-                  f" карточка {record['card']}", file=sys.stderr)
+                  f" карточка {record['карточка']}", file=sys.stderr)
         elif notify_owner(cfg, text):
-            record["sent"] = True
-            record["reason"] = "sent"
+            record["отправлено"] = True
+            record["причина"] = "sent"
             seen.add(sid)
             mark_notified(path, day, seen)
         else:
