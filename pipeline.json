@@ -104,7 +104,7 @@
   ],
   "require_prompt": true,
   "runtimes": {
-    "step": "270m",
+    "step": "8h",
     "review": "225m",
     "prompt": "68m",
     "scout": "30m"
