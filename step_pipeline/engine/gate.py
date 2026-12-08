@@ -5392,7 +5392,8 @@ def _read_attempt_runs(db: Path, card_ids: list[str]) -> dict[str, list[dict]] |
                 have = {row[1] for row in con.execute("PRAGMA table_info(task_runs)")}
                 if not {"task_id", "started_at", "ended_at"} <= have:
                     return None
-                columns = [name for name in ("id", "task_id", "started_at", "ended_at")
+                columns = [name for name in ("id", "task_id", "started_at", "ended_at",
+                                             "worker_pid")
                            if name in have]
                 marks = ", ".join("?" * len(card_ids))
                 rows = con.execute("SELECT " + ", ".join(columns)
@@ -5444,10 +5445,16 @@ def attempt_facts(p: Paths, cards: list[dict]) -> dict[str, dict]:
         open_runs = [run for run in items_runs if int(run.get("ended_at") or 0) <= 0]
         started = 0
         number = 0
+        pid = 0
+        run_id = 0
         if open_runs:
             current = max(open_runs, key=lambda run: run["started_at"])
             started = int(current["started_at"] or 0)
             number = items_runs.index(current) + 1
+            # pid принадлежит попытке, а не карточке (Д1): колонки может не быть на
+            # старой борде — тогда `0` и тик не падает (Д8).
+            pid = int(current.get("worker_pid") or 0)
+            run_id = int(current.get("id") or 0)
         elif status == "running":
             # Строки попытки нет вовсе: единственный случай, когда верим самой карточке.
             started = int(card.get("started_at") or 0)
@@ -5463,6 +5470,9 @@ def attempt_facts(p: Paths, cards: list[dict]) -> dict[str, dict]:
             "attempt": number, "started_at": started, "age_s": int(now - started),
             "limit_s": int(runtimes.get(role) or 0), "deadline_s": int(deadline),
             "grace_minutes": grace,
+            # Попытка и её процесс: `run_deadline` — маркер повтора стопа, `pid` —
+            # номер процесса-исполнителя текущей строки `task_runs` (19-S3, Д4).
+            "run_id": run_id, "pid": pid, "run_deadline": f"{run_id}@{started}",
         }
     return facts
 
@@ -5572,6 +5582,9 @@ def build_ctx(p: Paths) -> dict:
                    # берётся разобранным из конфига: второго разбора в `decide` нет.
                    watchdog=dict(getattr(p.cfg, "watchdog", None) or {}),
                    stuck_cards=[], card_deadline_reported=str(state.get("card_deadline_reported") or ""),
+                   # 19-S3: отметка повтора стопа возраста попытки — отдельный ключ, чтобы
+                   # правило 12 ч и правило возраста не гасили друг друга (Д4).
+                   run_deadline_reported=str(state.get("run_deadline_reported") or ""),
                    # 17-S4: правило повтора не должно падать на сбое сборщика — ключи есть,
                    # строк попыток не видно, и правило молчит (сравнивать нечего).
                    attempts=[], runtime_guard=dict(getattr(p.cfg, "runtime_guard", None) or {}),
@@ -5826,6 +5839,10 @@ def build_ctx(p: Paths) -> dict:
     # Отметка «по этой карточке уже доложено»: owner-стоп снимает владелец, и без
     # отметки тот же стоп ставился бы после каждого `--resume` и каждого тика.
     ctx["card_deadline_reported"] = str(state.get("card_deadline_reported") or "")
+    # Отметка «по этой попытке уже доложено» (19-S3, Д4): стоп возраста сравнивается
+    # с маркером `run_id@started_at`, а не с id карточки: новая попытка — новый стоп,
+    # та же попытка после `--resume` — тишина.
+    ctx["run_deadline_reported"] = str(state.get("run_deadline_reported") or "")
     return ctx
 
 
@@ -5937,7 +5954,8 @@ def _stall_stop(ctx: dict, idle: dict, facts: dict) -> dict:
     Причина — **без живого возраста**: ветка стопа сравнивает предыдущую причину, и
     меняющийся текст уведомлял бы заново каждый тик. Числа живут в подробностях. Поля
     `card_deadline` здесь нет: оно принадлежит правилу 12 ч, и его отметка погасила бы
-    то правило для этой карточки (Д8).
+    то правило для этой карточки (Д8). Маркер повтора — `run_deadline` (попытка, а не
+    карточка): его пишет `run_gate` в состояние плана (Д4).
     """
     card = str(facts.get("card") or "")
     step_id = str(idle.get("step") or (ctx.get("next") or {}).get("id") or "?")
@@ -5945,12 +5963,20 @@ def _stall_stop(ctx: dict, idle: dict, facts: dict) -> dict:
     target = f"--board {board} " if board else ""
     number = int(facts.get("attempt") or 0)
     grace = int(facts.get("grace_minutes") or 0)
+    started = int(facts.get("started_at") or 0)
+    marker = str(facts.get("run_deadline") or f"{int(facts.get('run_id') or 0)}@{started}")
+    pid = int(facts.get("pid") or 0)
+    process = f"pid {pid}" if pid else "pid не записан"
+    # Команда снятия — в причине, а не только в подробностях: `--status` печатает
+    # причину (`Решение: stop — …`), и владелец должен увидеть готовую команду там.
     reason = (f"попытка карточки {card} вышла за предел ожидания (шаг {step_id}): "
-              f"конвейер не двигается, нужно решение владельца")
+              f"конвейер не двигается, нужно решение владельца; снять: "
+              f"hermes kanban {target}reclaim {card}")
     attempt = (f"попытка {number}" if number
                else "строки попытки нет, возраст от старта карточки")
     details = "\n".join([
         f"- карточка {card}, статус {facts.get('status') or '—'}, {attempt};",
+        f"- процесс попытки: {process};",
         f"- идёт {_ago(facts.get('age_s') or 0)} при пределе "
         f"{_ago(facts.get('deadline_s') or 0)} (лимит роли "
         f"{_ago(facts.get('limit_s') or 0)} плюс {grace} мин, "
@@ -5963,7 +5989,42 @@ def _stall_stop(ctx: dict, idle: dict, facts: dict) -> dict:
         "Стоп владельческий: снимается `python .pipeline/gate.py --resume`.",
     ])
     return {"action": "stop", "kind": "owner", "code": "card_deadline", "card": card,
-            "reason": reason, "details": details}
+            "run_deadline": marker, "pid": pid, "reason": reason, "details": details}
+
+
+def _run_deadline_stop(ctx: dict, base: dict) -> dict | None:
+    """Попытка вышла за предел — стоп владельцу; одно условие на два места (Д2).
+
+    Зовётся `decide` ВЫШЕ ветки `if stop:` (уже стоящий инцидентный стоп не должен
+    глотать зависшую попытку) и `_stall_adjust` — второго разбора условия нет.
+    Молчит на: не-ожидании (заказ работы и содержательный стоп важнее возраста, Д6),
+    законном ожидании (`_legit_idle_wait`), отсутствии фактов, карточке правила 12 ч
+    (`ctx["stuck_cards"]`, Д3), границе включительно (`age <= deadline_s`) и на попытке,
+    по которой уже доложено (`run_deadline_reported`, Д4).
+    """
+    if not isinstance(base, dict) or base.get("action") != "idle":
+        return None
+    if _legit_idle_wait(base):
+        return None
+    card = str(base.get("card") or "")
+    if not card:
+        return None
+    facts = (ctx.get("run_facts") or {}).get(card)
+    if not isinstance(facts, dict):
+        return None                     # таблицы/строки нет — источник молчит
+    stuck = {str(item.get("id") or "") for item in (ctx.get("stuck_cards") or [])
+             if isinstance(item, dict)}
+    if card in stuck:
+        return None                     # правило 12 ч сохраняет приоритет (Д3)
+    deadline_s = int(facts.get("deadline_s") or 0)
+    age = int(facts.get("age_s") or 0)
+    if deadline_s <= 0 or age <= deadline_s:
+        return None                     # ровно на пределе — ещё окно простоя
+    marker = str(facts.get("run_deadline") or f"{int(facts.get('run_id') or 0)}@"
+                 f"{int(facts.get('started_at') or 0)}")
+    if marker and marker == str(ctx.get("run_deadline_reported") or ""):
+        return None                     # по этой попытке уже доложено
+    return _stall_stop(ctx, base, facts)
 
 
 def _stall_adjust(ctx: dict, idle: dict) -> dict:
@@ -5972,7 +6033,8 @@ def _stall_adjust(ctx: dict, idle: dict) -> dict:
     Одна точка на все семь мест ожидания (шесть ветвей `_decide_base` и «повтор уже
     заказан» в `decide`): второй разбор в другом месте дал бы владельцу два ответа на
     вопрос «двигается ли попытка». Окно — `лимит роли < возраст <= предел` (Д3); за
-    пределом стоп, потому что двух сигналов об одном факте не бывает. Законное ожидание
+    пределом стоп, потому что двух сигналов об одном факте не бывает. Условие стопа —
+    та же `_run_deadline_stop`, что у `decide` (Д2). Законное ожидание
     (`_legit_idle_wait`) не украшается вовсе — ни флагом, ни стопом.
     """
     if not isinstance(idle, dict) or idle.get("action") != "idle":
@@ -5985,14 +6047,16 @@ def _stall_adjust(ctx: dict, idle: dict) -> dict:
     facts = (ctx.get("run_facts") or {}).get(card)
     if not isinstance(facts, dict):
         return idle                     # фактов нет (нет таблицы/строки) — решение молчит
+    stop = _run_deadline_stop(ctx, idle)
+    if stop:
+        return stop
     age = int(facts.get("age_s") or 0)
     limit_s = int(facts.get("limit_s") or 0)
     deadline_s = int(facts.get("deadline_s") or 0)
     decorated = dict(idle, card=card, attempt=int(facts.get("attempt") or 0),
                      age_s=age, limit_s=limit_s, deadline_s=deadline_s,
+                     pid=int(facts.get("pid") or 0),
                      card_status=str(facts.get("status") or ""))
-    if deadline_s > 0 and age > deadline_s:
-        return _stall_stop(ctx, idle, facts)
     if limit_s > 0 and age > limit_s:
         return dict(decorated, stalled=True,
                     stall_key=f"stall:{ctx.get('plan_id') or '?'}:{card}",
@@ -6270,6 +6334,13 @@ def decide(ctx: dict) -> dict:
                 and not _legit_idle_wait(base)):
             return _stall_adjust(ctx, dict(guard, card=str(base["card"])))
         return guard
+    # Возраст попытки (19-S3, Д2): правило стоит ВЫШЕ ветки `if stop:`. Уже стоящий
+    # инцидентный стоп не должен глотать зависшую попытку — ровно так карточка ревью
+    # 9-S5 простояла 55 часов. Владельческий стоп отсекается первой веткой `decide`,
+    # законное ожидание и правило 12 ч — внутри самой функции.
+    run_stop = _run_deadline_stop(ctx, base)
+    if run_stop:
+        return run_stop
     if stop:
         if base["action"] == "stop":
             return {"action": "idle", "incident": True,
@@ -11458,6 +11529,13 @@ def run_gate(p: Paths, execute: bool = True, create_card=_create_card,
         marked = decision.get("card_deadline")
         if marked and str(state.get("card_deadline_reported") or "") != str(marked):
             state["card_deadline_reported"] = str(marked)
+            save_state(p, state)
+        # Отметка попытки у стопа возраста (19-S3, Д4): маркер `run_id@started_at`, а не
+        # id карточки — та же попытка после `--resume` повторного стопа не даёт, новая
+        # строка `task_runs` (новый маркер) даёт. Поле `card_deadline` не занимается.
+        marked_run = decision.get("run_deadline")
+        if marked_run and str(state.get("run_deadline_reported") or "") != str(marked_run):
+            state["run_deadline_reported"] = str(marked_run)
             save_state(p, state)
         result.update(applied=True, detail=reason)
         touch("stop")

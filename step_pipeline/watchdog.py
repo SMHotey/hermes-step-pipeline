@@ -67,6 +67,14 @@ DEFAULT_PROJECTS = [("hermes-step-pipeline", "C:/Users/malik/PycharmProjects/her
 ENGINE_BROKEN = ("нет файла движка", "движок изменён после установки", "нет файла движка:")
 TIMEOUT = 240
 
+#: Потолок подъёмов лимита одной карточке (19-S3, Д7): не больше двух за всю жизнь
+#: карточки. `reclaim` и повторный заход в `running` запас не обновляют.
+MAX_LIMIT_RAISES = 2
+WATCHDOG_CARDS_NAME = "watchdog_cards.json"
+#: Статусы закрытой карточки: запись счётчика уходит вместе с карточкой (Д7). Набор
+#: `gate.TERMINAL` плюс `archived`: `watchdog.py` живёт без движка и своих имён не делит.
+CLOSED_CARD_STATUSES = {"done", "blocked", "crashed", "timed_out", "gave_up", "archived"}
+
 
 def projects() -> list[tuple[str, str]]:
     """(имя, путь) всех конвейеров из реестра, кроме выключенных флагом `watchdog.enabled`.
@@ -355,12 +363,66 @@ def fix_run_budget(project: Path) -> str:
             f"(макс. объявленный таймаут {max_timeout} с), коммит и пуш")
 
 
+def _cards_state_path(project: Path, cfg: dict) -> Path:
+    """Файл счётчика подъёмов лимита: `<state_dir>/watchdog_cards.json` (Д7).
+
+    Каталог состояния — та же лестница, что в движке: `PIPELINE_STATE_DIR`, иначе ключ
+    `paths.state` из `pipeline.json`, иначе `.pipeline/state`. Своего ключа смотритель
+    не заводит: настройки проекта принадлежат владельцу.
+    """
+    raw: object = os.environ.get("PIPELINE_STATE_DIR")
+    if not raw and isinstance(cfg, dict) and isinstance(cfg.get("paths"), dict):
+        raw = cfg["paths"].get("state")
+    state = Path(str(raw)) if raw else Path(".pipeline") / "state"
+    if not state.is_absolute():
+        state = Path(project) / state
+    return state / WATCHDOG_CARDS_NAME
+
+
+def load_limit_raises(path: Path) -> dict[str, int]:
+    """Счётчик подъёмов из файла состояния; битый или чужой файл — пустой счётчик."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    raised = data.get("raised") if isinstance(data, dict) else None
+    if not isinstance(raised, dict):
+        return {}
+    out: dict[str, int] = {}
+    for card, count in raised.items():
+        try:
+            out[str(card)] = int(count)
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def save_limit_raises(path: Path, raised: dict[str, int]) -> None:
+    """Записать счётчик атомарно и только при изменении содержимого (Д7)."""
+    path = Path(path)
+    text = json.dumps({"raised": raised}, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    try:
+        if path.is_file() and path.read_text(encoding="utf-8") == text:
+            return                       # содержимое то же — файл не трогаем
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass                             # счётчик — страховка; его сбой не отменяет тик
+
+
 def extend_running_cards(project: Path) -> list[str]:
     """Поднять `max_runtime_seconds` живому прогону, у которого осталось меньше 15 минут.
 
     Правило владельца 22.11.2026: лимит шага поднимаем точечно в `kanban.db`, когда шаг
     живой и работает. Без этого длинный шаг убивается на самом интересном месте, а
     перезапуск сжигает прогон из бюджета.
+
+    Границы (19-S3, Д7, Д8): не больше двух подъёмов на карточку за всю её жизнь —
+    счётчик в `<state_dir>/watchdog_cards.json` не обнуляется сменой попытки и уходит
+    вместе с закрытой карточкой; пустой heartbeat при известном мёртвом pid — не наш
+    случай (прогон мёртв); неизвестный pid (`0`, колонки нет) подъём не блокирует.
     """
     try:
         cfg = json.loads((project / "pipeline.json").read_text(encoding="utf-8"))
@@ -370,15 +432,31 @@ def extend_running_cards(project: Path) -> list[str]:
     db = HERMES_HOME / "kanban" / "boards" / board / "kanban.db"
     if not board or not db.exists():
         return []
+    counter_file = _cards_state_path(project, cfg)
+    raised = load_limit_raises(counter_file)
+    before = dict(raised)
     notes: list[str] = []
     try:
         con = sqlite3.connect(str(db), timeout=30)
         con.row_factory = sqlite3.Row
+        # Колонка `worker_pid` есть не на всех бордах: без неё pid неизвестен (0), и
+        # подъём не блокируется (Д8) — поведение старых борд не меняется.
+        have = {row[1] for row in con.execute("PRAGMA table_info(tasks)")}
+        pid_col = "worker_pid" if "worker_pid" in have else "0"
         rows = con.execute(
-            "select id, title, started_at, max_runtime_seconds, last_heartbeat_at "
-            "from tasks where status='running'").fetchall()
+            "select id, status, started_at, max_runtime_seconds, last_heartbeat_at, "
+            + pid_col + " as worker_pid from tasks").fetchall()
         now = time.time()
+        seen: set[str] = set()
         for row in rows:
+            card_id = str(row["id"])
+            seen.add(card_id)
+            status = str(row["status"] or "")
+            if card_id in raised and status in CLOSED_CARD_STATUSES:
+                del raised[card_id]          # карточка закрыта — потолок уходит с ней
+                continue
+            if status != "running":
+                continue
             started = float(row["started_at"] or 0)
             limit = int(row["max_runtime_seconds"] or 0)
             beat = float(row["last_heartbeat_at"] or 0)
@@ -389,15 +467,28 @@ def extend_running_cards(project: Path) -> list[str]:
                 continue                      # прогон мёртв — это не наш случай
             if limit - elapsed > 900:
                 continue
+            pid = int(row["worker_pid"] or 0)
+            if not beat and pid and not pid_alive(pid):
+                continue                      # пустая метка и известный мёртвый процесс
+            count = int(raised.get(card_id) or 0)
+            if count >= MAX_LIMIT_RAISES:
+                continue                      # потолок карточки: третьего подъёма нет
             new_limit = int(elapsed) + 7200
             con.execute("update tasks set max_runtime_seconds=? where id=?",
-                        (new_limit, row["id"]))
-            notes.append(f"{row['id']}: лимит {limit // 60} -> {new_limit // 60} мин "
-                         f"(идёт {elapsed / 60:.0f} мин)")
+                        (new_limit, card_id))
+            raised[card_id] = count + 1
+            notes.append(f"{card_id}: лимит {limit // 60} -> {new_limit // 60} мин "
+                         f"(идёт {elapsed / 60:.0f} мин, подъём {count + 1}"
+                         f"/{MAX_LIMIT_RAISES})")
+        for card_id in list(raised):
+            if card_id not in seen:
+                del raised[card_id]           # карточки на борде больше нет
         con.commit()
         con.close()
     except sqlite3.Error as exc:
         return [f"карточки не прочитать: {exc}"]
+    if raised != before:
+        save_limit_raises(counter_file, raised)
     return notes
 
 
