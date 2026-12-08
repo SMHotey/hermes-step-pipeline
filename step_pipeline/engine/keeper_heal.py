@@ -1659,7 +1659,7 @@ def notify_blocked(cfg: config_mod.Config, symptoms: list[dict], state: HealStat
             seen.add(sid)
             mark_notified(path, day, seen)
         else:
-            record["reason"] = "failed"
+            record["причина"] = "failed"
         records.append(record)
     return records
 

@@ -352,3 +352,39 @@ def test_hourly_dry_run_line_without_notify(project: Path, isolated_board: Path,
     assert records[0]["карточка"] == "t_blk30"
     assert "[notify]" in capsys.readouterr().err
 
+
+def test_hourly_channel_refusal_records_failed(project: Path, isolated_board: Path,
+                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    """Т12: канал отказал — исход `failed` в ключе «причина», лишнего `reason` нет.
+
+    Пятый исход §6.3.4 постановки пишется словарным ключом, как остальные четыре:
+    иначе запись несёт пустую «причину» и английский ключ, а отказ канала неотличим
+    от «ещё не отправлено». Отметки в журнале нет — следующий проход пробует снова.
+    """
+    set_apply(project)
+    make_board(isolated_board, [{"id": "t_blk30", "status": "blocked",
+                                 "created_at": int(NOW - 30 * HOUR)}])
+    attempts: list[str] = []
+
+    def refuse(cfg, text):
+        attempts.append(text)
+        return False
+
+    monkeypatch.setattr(keeper_heal, "notify_owner", refuse)
+    symptom = make_symptom("demo", "card_blocked_owner", "t_blk30",
+                           "карточка в статусе blocked висит 30.0 ч (порог 24 ч)")
+
+    first = run_hourly(project, [dict(symptom)])
+
+    record = first["blocked_notify"][0]
+    assert len(attempts) == 1, attempts
+    assert record["причина"] == "failed", record
+    assert record["отправлено"] is False, record
+    assert "reason" not in record, record
+    assert not keeper_heal.notified_path(project / ".pipeline" / "state").is_file()
+
+    second = run_hourly(project, [dict(symptom)])
+
+    assert len(attempts) == 2, attempts
+    assert second["blocked_notify"][0]["причина"] == "failed"
+
