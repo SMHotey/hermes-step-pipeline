@@ -78,10 +78,17 @@ def preview_server(tmp_path: Path):
         httpd.server_close()
 
 
+#: Предел ожидания ответа панели — сторож зависания, а не мерка скорости: холодный
+#: `/api/snapshot` запускает три процесса движка и на тихой машине стоит 8,6–13,6 с
+#: (замер 08.12.2026), а под соседним прогоном переваливал за прежние 20 с и тест падал
+#: `TimeoutError`. Проверяется содержимое снимка, не скорость ответа.
+PANEL_TIMEOUT = 180
+
+
 def get(url: str, path: str = "/api/snapshot") -> tuple[int, dict]:
     """GET и разбор JSON; ошибки HTTP тоже разбираются, а не бросаются."""
     try:
-        with urllib.request.urlopen(url + path, timeout=20) as response:
+        with urllib.request.urlopen(url + path, timeout=PANEL_TIMEOUT) as response:
             return response.status, json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         return exc.code, json.loads(exc.read().decode("utf-8") or "{}")

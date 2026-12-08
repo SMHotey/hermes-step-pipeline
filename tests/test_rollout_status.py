@@ -80,9 +80,19 @@ def block(text: str, start: str, end: str) -> str:
     return text[begin:text.index(end, begin + len(start))]
 
 
+#: Предел ожидания ответа панели — сторож зависания, а не мерка скорости.
+#: Холодный `/api/snapshot` запускает три процесса (`gate.py --plans`,
+#: `gate.py --status --plan N`, `next_step.py --plan N --json`); замер 08.12.2026:
+#: 8,6–13,6 с на тихой машине (по 1,7–4,8 с на запуск python). При пределе 20 с запас
+#: был полуторный, и под соседним прогоном тест падал `TimeoutError` (шаг 17-S7, круги
+#: 1–3) — красным становилась загрузка машины, а не содержимое снимка. Проверяется
+#: содержимое, поэтому предел берём с запасом: зависание ловится, загрузка — нет.
+PANEL_TIMEOUT = 180
+
+
 def get(url: str) -> tuple[int, dict]:
     try:
-        with urllib.request.urlopen(url, timeout=20) as response:
+        with urllib.request.urlopen(url, timeout=PANEL_TIMEOUT) as response:
             return response.status, json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         return exc.code, json.loads(exc.read().decode("utf-8") or "{}")
