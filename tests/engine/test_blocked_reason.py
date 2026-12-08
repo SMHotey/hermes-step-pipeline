@@ -14,7 +14,7 @@
 2. `keeper_scan` отдаёт вид `card_blocked_owner` для карточки в `blocked` старше суток
    (Т7–Т8).
 3. `keeper_heal.notify_blocked` уведомляет владельца не чаще раза в календарные сутки, в
-   dry-run — строкой без отправки (Т10–Т11).
+   dry-run — строкой без отправки, а отказ канала пишется исходом `failed` (Т10–Т12).
 
 Стенд — как у соседей: фикстура `project` из `conftest`, своя борда через
 `PIPELINE_KANBAN_DB`, фиксированный `NOW`, подмена `keeper_heal.notify_owner`.
@@ -142,6 +142,8 @@ def test_reason_empty_is_honest_and_has_show():
     assert text.startswith("борда причину не сообщила")
     assert "причина блокировки не записана" in text
     assert "show" in text
+    assert "hermes kanban --board" in text
+    assert "show t_195a4925" in text
     assert "t_195a4925" in text
 
 
