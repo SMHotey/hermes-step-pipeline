@@ -526,7 +526,7 @@
        (`/api/novice`): модель здесь не участвует, поэтому строки одинаковы при повторе. -->
   <div class="tab-panel" id="tab-novice">
     <section>
-      <div class="ov-head">Наставник</div>
+      <div class="ov-head">Наставник <span class="muted" id="novice-when"></span></div>
       <div id="novice-empty" class="muted" hidden>шаг не загружен</div>
       <div id="novice-body">
         <div class="ov-head" id="novice-step">шаг не загружен</div>
@@ -2411,6 +2411,7 @@ function renderNovice(data) {
   const body = $("novice-body");
   empty.hidden = !data.empty;
   body.hidden = !!data.empty;
+  $("novice-when").textContent = data.brief && data.brief.present ? "" : "брифа нет";
   empty.textContent = data.empty ? (data.reason || "делать пока нечего") : "";
   const step = data.step || {};
   const plan = data.plan || {};
