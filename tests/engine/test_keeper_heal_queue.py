@@ -289,7 +289,7 @@ def test_incident_stop_with_gone_reason_is_cleared(tmp_path, monkeypatch) -> Non
     calls = run.commands("--status")
     assert len(calls) == 1
     assert calls[0][1].endswith("gate.py")
-    assert calls[0][-4:] == ["--plan", "9", "--status"] or calls[0][-3:] == ["--plan", "9", "--status"]
+    assert calls[0][-3:] == ["--plan", "9", "--status"]
     assert entry["status"] == "ok" and entry["action"] == "stop_clear"
     assert not stop.exists()
     lines = journal_lines(project)
@@ -390,3 +390,29 @@ def test_missing_board_is_unreadable(tmp_path, monkeypatch) -> None:
     assert entry["status"] == "refused" and entry["reason"] == "board_unreadable"
     assert run.calls == []
     assert journal_lines(project) == []
+
+
+# ───────────────────────────── T10: очередь уже не та ─────────────────────────────
+
+def test_card_not_in_queue_is_nothing_to_reclaim(tmp_path, monkeypatch) -> None:
+    """T10: симптом «слепой» — карточка уже не `ready` либо её нет на борде.
+
+    Обе ветви `nothing_to_reclaim` из Д5 постановки (статус сменился между сканом и
+    тиком; адреса на борде нет) — отказ без внешней команды: карточку могли взять или
+    закрыть, и `dispatch` по такому симптому поднимал бы не то.
+    """
+    cases = (("blocked", "blocked", "t_ready", "в статусе blocked"),
+             ("missing", "ready", "t_gone", "нет на борде"))
+    for name, card_status, address, expected in cases:
+        root = tmp_path / name
+        board = ready_board(root / "kanban.db", status=card_status)
+        project = stand(root, monkeypatch, board=board)
+        cfg = config_mod.load(project)
+        run = FakeRun()
+        result = run_heal(project, [symptom(cfg, "ready_stranded", address)], run=run)
+        entry = single(result)
+        assert entry["status"] == "refused" and entry["reason"] == "nothing_to_reclaim"
+        assert entry["action"] == ""
+        assert expected in entry["detail"]
+        assert run.calls == []
+        assert journal_lines(project) == []
