@@ -638,6 +638,9 @@ STOP_CODES = {
     "budget": "бюджет попытки исчерпан",
     "tick_stuck": "тик повторяет действие без сдвига плана",
     "tick_error": "сбой тика",
+    # Ожидание очереди дерева дольше предела (17-S8, Д7): чужой шаг не движется, и молчать
+    # об этом нельзя — иначе зависший чужой шаг прятался бы за очередью.
+    "queue_stuck": "очередь дерева не движется",
     "gate_stop": "остановка стражем",
 }
 
@@ -5503,6 +5506,15 @@ def build_ctx(p: Paths) -> dict:
     # спеку в постановке. В ctx — потому что `decide` видит только его (D4).
     ctx["risk_gate"] = str(getattr(p.cfg, "risk_gate", "spec") or "spec")
     ctx["require_prompt"] = bool(p.cfg.require_prompt)
+    # Очередь дерева (17-S8, Б2): живые карточки всех планов борды, содержимое файла
+    # очереди, оба ключа конфигурации и текущее время. `decide` остаётся чистой функцией:
+    # файлов, конфигурации и часов она не знает. Префикс без шага уже работает для разведки
+    # (`scout_cards`), а кэш борды делает это чтение бесплатным для соседних запросов.
+    ctx["one_step_per_repo"] = bool(getattr(p.cfg, "one_step_per_repo", True))
+    ctx["queue_wait_limit"] = int(getattr(p.cfg, "queue_wait_limit", 0) or 0)
+    ctx["queue"] = load_queue(p)
+    ctx["repo_cards"] = read_cards(p, "planloop:")
+    ctx["now"] = _now()
     # Лимит автоматических кругов правок по ревью: решение чистым остаётся, но правило
     # живёт в конфигурации проекта, а не в коде.
     ctx["max_fix_rounds"] = int(p.cfg.max_fix_rounds)
@@ -6302,6 +6314,187 @@ def card_failure_detail(card: dict) -> str:
             f"разбор: hermes kanban --board <борда> show {cid or '<id>'}")
 
 
+# ───────────────────── очередь одного дерева (план 17, S8) ─────────────────────
+# Замер основания: 21.11.2026 план 9, шаг S3 сжёг восемь карточек (постановка, три ревью,
+# две правки, две пересборки по свежести) и встал владельцу в 10:31 — вход его постановки
+# (`gate.py`, `CONTEXT.md`, `PLAN-FORMAT.md`) правили планы 10 и 14, и каждый чужой коммит
+# делал постановку протухшей. Правило отвечает на это очередью: пока в борде жива карточка
+# шага другого ведомого плана, шаг этого плана не заказывается и постановку не тратит.
+
+QUEUE_NAME = "queue.json"
+
+
+def queue_path(p: Paths) -> Path:
+    """Файл очереди дерева: `<state_dir>/queue.json` — один на проект, а не на план."""
+    return Path(p.cfg.state_dir) / QUEUE_NAME
+
+
+def load_queue(p: Paths) -> dict:
+    """Содержимое файла очереди: отсутствие — норма, битый json — `GateError`.
+
+    Битый файл не переписывается и не игнорируется: он — состояние дерева, и молчаливое
+    «очередь пуста» пустило бы два плана одновременно. Причина уходит стражу стопом, а
+    руками файл не правят (С7 постановки).
+    """
+    path = queue_path(p)
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise GateError(f"файл очереди не читается: {path}: {exc}", plan_id=p.plan_id) from exc
+    return data if isinstance(data, dict) else {}
+
+
+def _queue_age_text(seconds: object) -> str:
+    """Возраст ожидания для причины и `--status`: `13 ч 0 мин`, `40 мин`, `12 с`."""
+    total = max(0, int(seconds or 0))
+    hours, rest = divmod(total, 3600)
+    if hours:
+        return f"{hours} ч {rest // 60} мин"
+    if rest >= 60:
+        return f"{rest // 60} мин"
+    return f"{rest} с"
+
+
+def apply_queue(p: Paths, ctx: dict, decision: dict) -> None:
+    """Записать или снять строку плана в файле очереди — по применённому решению.
+
+    Пишет применение решения, а не `decide`: решение остаётся чистой функцией состояния.
+    Строка живёт, пока решение `queue_wait`; любое другое решение плана её снимает, а
+    опустевший файл удаляется — пустого `queue.json` на диске не остаётся (Д5). Запись
+    атомарная (`state_io.save_json`), путь — от каталога состояния проекта.
+    """
+    path = queue_path(p)
+    plan_id = str(p.plan_id)
+    data = load_queue(p)
+    if str(decision.get("action") or "") == "queue_wait":
+        entry = {"step": str(decision.get("step") or ""),
+                 "waits_for": str(decision.get("waits_for") or ""),
+                 "holder_plan": str(decision.get("holder_plan") or ""),
+                 "holder_card": str(decision.get("holder_card") or ""),
+                 "since": int(decision.get("since") or _now())}
+        if data.get(plan_id) == entry:
+            return                  # тот же держатель — файл не переписываем (Д6)
+        data[plan_id] = entry
+        try:
+            state_io.save_json(path, data)
+        except (OSError, ValueError, TypeError) as exc:
+            raise GateError(f"файл очереди не записывается: {path}: {exc}",
+                            plan_id=p.plan_id) from exc
+        return
+    if plan_id not in data:
+        return
+    data.pop(plan_id, None)
+    if data:
+        state_io.save_json(path, data)
+        return
+    path.unlink(missing_ok=True)
+
+
+def queue_holder(ctx: dict) -> dict | None:
+    """Живая карточка шага чужого плана — держатель дерева, либо `None`.
+
+    Держатель — карточка шага (ключ `planloop:<план>:<шаг>:step`) со статусом вне
+    `TERMINAL`; `ready` держит наравне с `running` (Д3, ответ владельца Q-2 = B): между
+    заказом карточки и её взятием воркером есть окно, и без него второй шаг успел бы
+    начаться. Правки и ревью деревом не владеют — они живут внутри шага.
+    """
+    plan_id = str(ctx.get("plan_id") or "")
+    for card in ctx.get("repo_cards") or []:
+        if not isinstance(card, dict):
+            continue
+        parts = str(card.get("key") or "").split(":")
+        if len(parts) != 4 or parts[0] != "planloop" or parts[3] != "step":
+            continue
+        if parts[1] == plan_id:
+            continue
+        if str(card.get("status") or "") in TERMINAL:
+            continue
+        return {"card": str(card.get("id") or ""), "plan": parts[1], "step": parts[2],
+                "status": str(card.get("status") or ""),
+                "started_at": int(card.get("started_at") or 0),
+                "created_at": int(card.get("created_at") or 0)}
+    return None
+
+
+def queue_decision(ctx: dict, base: dict) -> dict | None:
+    """Дерево занято шагом другого плана: `queue_wait`, дольше предела — стоп владельцу.
+
+    Срабатывает только поверх базового `create_step` (Д2, Д12): прочие решения (стоп,
+    простой, вопрос, ревью, правки) правило не подменяет — иначе оно маскировало бы
+    настоящую причину. Своя карточка шага в работе снимает правило целиком (Д4): такой
+    план дерево держит сам, и ждать ему нечего — впрочем, база тогда и не `create_step`.
+
+    Ключа `one_step_per_repo` нет в `ctx` (синтетические состояния тестов и golden) —
+    правило молчит: чистому решению нечем ответить на вопрос, включено ли оно.
+    """
+    if "one_step_per_repo" not in ctx or not ctx.get("one_step_per_repo"):
+        return None
+    if "repo_cards" not in ctx:
+        return None
+    holder = queue_holder(ctx)
+    if holder is None:
+        return None
+    waiting = str(base.get("step") or (ctx.get("next") or {}).get("id") or "")
+    pair = f"{holder['plan']}-{holder['step']}"
+    now = int(ctx.get("now") or _now())
+    queue = ctx.get("queue") if isinstance(ctx.get("queue"), dict) else {}
+    entry = queue.get(str(ctx.get("plan_id") or ""))
+    entry = entry if isinstance(entry, dict) else {}
+    # Д6: пока держатель тот же — отсчёт не сдвигается; сменился — ждать второго чужого
+    # шага «за компанию» с первым нечестно.
+    since = int(entry.get("since") or now) \
+        if str(entry.get("holder_card") or "") == holder["card"] else now
+    age = max(0, now - since)
+    limit = int(ctx.get("queue_wait_limit") or 0)
+    if limit and age > limit:
+        return {
+            "action": "stop", "kind": "owner", "code": "queue_stuck", "step": waiting,
+            "reason": (f"очередь не движется: шаг {waiting} ждёт закрытия {pair} плана "
+                       f"{holder['plan']} уже {_queue_age_text(age)} (предел "
+                       f"{_queue_age_text(limit)}), а чужой шаг не закрывается"),
+            "details": "\n".join([
+                f"чужая карточка: {holder['card']} ({holder['status']})",
+                f"посмотреть её: hermes kanban --board {ctx.get('board') or '<борда>'} "
+                f"show {holder['card']}",
+                "закрыть чужой шаг или разобрать его блокировку — очередь двинется сама",
+                f"если ожидание законно — поднять queue_wait_limit в pipeline.json "
+                f"(сейчас {_queue_age_text(limit)})",
+            ]),
+        }
+    return {
+        "action": "queue_wait", "step": waiting, "waits_for": pair,
+        "holder_plan": holder["plan"], "holder_card": holder["card"], "since": since,
+        "reason": (f"ждёт закрытия {pair} плана {holder['plan']} "
+                   f"(карточка {holder['card']}, в работе {_queue_age_text(age)})"),
+    }
+
+
+def queue_status_line(ctx: dict, decision: dict) -> str:
+    """Строка «Очередь дерева» для `--status`: ожидание или прочерк (Д9).
+
+    Без неё ожидание неотличимо от простоя: владелец видит `idle` и не знает, что дерево
+    занято чужим шагом. Считается по решению (файл ещё не записан) и по сохранённой
+    записи; `--status` на диск не пишет.
+    """
+    now = int(ctx.get("now") or _now())
+    if str(decision.get("action") or "") == "queue_wait":
+        return (f"ждёт закрытия {decision.get('waits_for')} плана "
+                f"{decision.get('holder_plan')} (карточка {decision.get('holder_card')}, "
+                f"в работе {_queue_age_text(now - int(decision.get('since') or now))})")
+    queue = ctx.get("queue") if isinstance(ctx.get("queue"), dict) else {}
+    entry = queue.get(str(ctx.get("plan_id") or ""))
+    if isinstance(entry, dict) and entry:
+        since = int(entry.get("since") or 0)
+        age = max(0, now - since) if since else 0
+        return (f"ждёт закрытия {entry.get('waits_for') or '?'} плана "
+                f"{entry.get('holder_plan') or '?'} "
+                f"(карточка {entry.get('holder_card') or '—'}, "
+                f"в работе {_queue_age_text(age)})")
+    return "—"
+
+
 def decide(ctx: dict) -> dict:
     """Чистое решение по состоянию: одно действие (или ожидание). Без побочных эффектов.
 
@@ -6348,6 +6541,15 @@ def decide(ctx: dict) -> dict:
         return dict(base, clear_incident=True,
                     reason=f"стоп-причина снята (было: {stop.get('reason', '')}); "
                            f"дальше — {base['action']}")
+    # Очередь дерева (17-S8, Д12): после ветки `if stop:` — владельческий стоп сильнее
+    # ожидания — и до предела висящей карточки. Подменяет только `create_step`: прочие
+    # решения правило не трогает, иначе маскировало бы настоящую причину (чужой стоп,
+    # открытый вопрос, упавшую карточку). Предзаказ постановки ниже — тоже мимо: он
+    # возможен только когда свой шаг уже в работе, то есть дерево держим мы (Д2).
+    if base["action"] == "create_step":
+        queued = queue_decision(ctx, base)
+        if queued:
+            return queued
     # План 10, S2A: висящая карточка вместо тихого ожидания. Стоит после стоп-флага
     # (владельческий стоп не перебивается) и до предзаказа постановки: ждать карточку,
     # которая висит дольше предела, значит стоять молча. Заменяет только `idle` — и только
@@ -8620,6 +8822,9 @@ def status_text(ctx: dict, decision: dict) -> str:
     lines.append(f"Исход разведки: {kind} — {ctx.get('plan_decision_note') or 'без пояснения'}"
                  if kind else "Исход разведки: не назван")
     lines.append(f"Решение: {decision['action']} — {decision.get('reason', '')}")
+    # Очередь дерева (17-S8, Д9): без строки ожидание неотличимо от простоя — владелец
+    # видит `idle` и не знает, что дерево занято шагом другого плана.
+    lines.append(f"Очередь дерева: {queue_status_line(ctx, decision)}")
     return "\n".join(lines)
 
 
@@ -10748,6 +10953,14 @@ def run_gate(p: Paths, execute: bool = True, create_card=_create_card,
             result.update(decision=decision, applied=True, detail=reason,
                           status=status_text(ctx, decision))
     action = decision["action"]
+    # Очередь дерева (17-S8, Б3): строка файла очереди — след применённого решения. Пишет
+    # применение, а не `decide`; `--status` сюда не доходит (выше `if not execute: return`).
+    apply_queue(p, ctx, decision)
+    if action == "queue_wait":
+        # Ожидание очереди: карточки нет и уведомления нет (Д8) — видимый след только строка
+        # статуса и запись в `queue.json`, уже записанная `apply_queue`.
+        result.update(applied=False, detail=str(decision.get("reason") or ""))
+        return result
     if action == "idle":
         # Простой виден только здесь (и в tick), поэтому и записывается здесь.
         if decision.get("approval_blocked"):
@@ -12248,6 +12461,9 @@ def tick(cfg: config_mod.Config, execute: bool = True,
     no_work = "во всех планах нет работы"
     last_decision: dict = {"action": "idle", "reason": no_work}
     reason = no_work
+    # Причина ожидания очереди дерева (17-S8, Д8): тик называет её итогом, а не «во всех
+    # планах нет работы» — иначе ожидание неотличимо от простоя.
+    wait_reason = ""
     pass_no = 0
     while len(actions) < limit:
         pass_no += 1
@@ -12303,8 +12519,21 @@ def tick(cfg: config_mod.Config, execute: bool = True,
             line = stall_wait_line(decision)
             if line:
                 stall_by_plan[spec.id] = line
+            if decision["action"] == "queue_wait":
+                # Ожидание очереди дерева (17-S8, Д8): не действие тика — карточка не
+                # заказывается, `max_actions` не тратится, счётчик зависания не растёт и
+                # уведомление владельцу не уходит. Видимый след — строка статуса, запись в
+                # `queue.json` (пишет `apply_queue`) и причина тика ниже.
+                last_decision = decision
+                wait_reason = str(decision.get("reason") or "") or wait_reason
+                if execute:
+                    apply_queue(p, ctx, decision)
+                continue
             if decision["action"] == "idle":
                 if execute:
+                    # Решение перестало быть ожиданием — своя строка очереди снимается
+                    # (Д5): держатель мог закрыться, пока плана не было в выборке.
+                    apply_queue(p, ctx, decision)
                     if decision.get("approval_blocked"):
                         approval_notice(p, ctx, decision, lambda text: notify(cfg, text))
                     else:
@@ -12377,7 +12606,7 @@ def tick(cfg: config_mod.Config, execute: bool = True,
         if finish:
             break
         if not acted:
-            reason = no_work
+            reason = wait_reason or no_work
             break
     else:
         reason = f"предел действий за тик исчерпан (max_actions={limit})"

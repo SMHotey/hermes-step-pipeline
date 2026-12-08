@@ -70,6 +70,15 @@ DEFAULTS: dict = {
     "require_prompt": True,
     # Предзаказ постановки N+1, пока шаг N в работе, и гейт закрытия без неё (план 2, S6).
     "prefetch_prompt": True,
+    # Одно дерево — один шаг (план 17, S8): пока в борде есть живая карточка шага другого
+    # ведомого плана, шаг этого плана не заказывается — он ждёт очереди строкой в
+    # `.pipeline/state/queue.json`. `false` выключает правило целиком: несколько планов
+    # одного репозитория снова идут параллельно и снова протухают друг другу постановки.
+    "one_step_per_repo": True,
+    # Предел ожидания очереди: дольше — стоп владельцу «очередь не движется». `0h`/`0m` —
+    # предела нет. Число без единицы и любой другой мусор — `ConfigError` (Д11): молчаливое
+    # умолчание скрыло бы, что владелец думает, будто предел поднял.
+    "queue_wait_limit": "12h",
     # Ревью постановки против текущего HEAD: auto — только устаревшая, always — каждая,
     # never — поведение как до шага (правило 3 плана 2 S6). Вердикт ревью постановки с шага
     # 12-S2 считается по реестру находок (`prompt-N-ШАГ-findings.md`), а строка отчёта
@@ -316,6 +325,37 @@ def _stale_rebuilds(value: object) -> int:
     if rounds < 0:
         raise ConfigError(f"max_stale_rebuilds должен быть ≥ 0, получено: {rounds}")
     return rounds
+
+
+def _one_step_per_repo(value: object) -> bool:
+    """Очередь дерева включена: строго JSON-`true`/`false`, остальное — `ConfigError`.
+
+    Строгий, а не `bool(raw.get(...))`, как у `require_prompt`: строка `"false"` от
+    `false` неотличима, и правило молча включилось бы там, где владелец его выключил
+    (Д11). Отсутствующий ключ — умолчание `True`.
+    """
+    if value is None:
+        return True
+    if not isinstance(value, bool):
+        raise ConfigError(f"one_step_per_repo должен быть true или false (JSON), "
+                          f"получено: {value!r}")
+    return value
+
+
+def _queue_wait_limit(value: object) -> int:
+    """Предел ожидания очереди в секундах: длительность вида `12h`/`720m`, `0` — нет предела.
+
+    Разбор — `parse_duration` (он не бросает), строгость здесь: число без единицы
+    (`12`) длительностью не считается — именно на такой записи владелец не отличит
+    секунды от часов, а правило молча ждало бы не то время (Д11).
+    """
+    if value is None:
+        return 12 * 3600
+    seconds = parse_duration(value)
+    if seconds is None:
+        raise ConfigError(f"queue_wait_limit должен быть длительностью вида 12h/720m "
+                          f"(0h — предела нет), получено: {value!r}")
+    return seconds
 
 
 def _plan_growth(value: object) -> dict:
@@ -823,6 +863,9 @@ class Config:
     driven: tuple[str, ...]
     require_prompt: bool
     prefetch_prompt: bool
+    # Очередь дерева (план 17, S8): одно дерево — один шаг, и предел ожидания в секундах.
+    one_step_per_repo: bool
+    queue_wait_limit: int
     prompt_review: str
     risk_gate: str
     max_fix_rounds: int
@@ -1054,6 +1097,8 @@ def load(repo: Path | str | None = None) -> Config:
         driven=driven,
         require_prompt=bool(raw.get("require_prompt", True)),
         prefetch_prompt=bool(raw.get("prefetch_prompt", True)),
+        one_step_per_repo=_one_step_per_repo(raw.get("one_step_per_repo")),
+        queue_wait_limit=_queue_wait_limit(raw.get("queue_wait_limit")),
         prompt_review=prompt_review,
         risk_gate=risk_gate,
         max_fix_rounds=_fix_rounds(raw.get("max_fix_rounds")),
