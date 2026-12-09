@@ -341,6 +341,68 @@ def _log_stamp(line: str) -> float | None:
 
 # ───────────────────────────── источники ─────────────────────────────
 
+#: Бюджет `evidence` симптома: `make_symptom` схлопывает текст до 199 символов (F4).
+CRON_EVIDENCE_LIMIT = 199
+
+
+def cron_job_id(profile: str, job_name: str) -> str:
+    """id джобы профиля по её точному имени из `cron/jobs.json`; пусто — не нашли.
+
+    Поле `Job:` инцидента сверяется с `name` джобы точным совпадением после `strip`
+    (решение Д4): связь «инцидент → джоба» не выводится из обрезков id. Файл читается
+    только чтением, без вызовов `hermes`; нет файла или он бит — это не ошибка
+    источника `cron`, симптом остаётся, а команда деградирует до `cron list`.
+    """
+    name = str(job_name or "").strip()
+    profile = str(profile or "").strip()
+    if not name or not profile:
+        return ""
+    data = _read_json(install_home() / "profiles" / profile / "cron" / "jobs.json")
+    jobs = data.get("jobs") if isinstance(data, dict) else None
+    if not isinstance(jobs, list):
+        return ""
+    for raw in jobs:
+        if isinstance(raw, dict) and str(raw.get("name") or "").strip() == name:
+            return str(raw.get("id") or "").strip()
+    return ""
+
+
+def _cron_evidence(profile: str, incident_id: str, state: str, job: str,
+                   err: str, tail: str) -> str:
+    """Текст симптома `cron_incident` с командой снятия в хвосте (Д3, Д6).
+
+    Команда важнее текста ошибки: ошибка обрезается по остатку бюджета с многоточием,
+    а не вытесняет команду — иначе обрезка `make_symptom` до 199 символов (F4) съела
+    бы именно хвост. Неизвестное имя джобы даёт команду `cron list` без id: владелец
+    увидит id в списке, а шаг не выдумывает связь из обрезков.
+    """
+    profile = str(profile or "").strip()
+    job_id = cron_job_id(profile, job)
+    if job_id:
+        command = f"hermes --profile {profile} cron rm {job_id}"
+    elif profile:
+        command = f"hermes --profile {profile} cron list"
+    else:
+        command = "hermes cron list"
+    suffix = f";{tail}; снять: {command}"
+    lead = f"инцидент cron {incident_id} ({state}) джобы {job or '?'}: "
+    budget = CRON_EVIDENCE_LIMIT - len(lead) - len(suffix)
+    if budget < 0:
+        # Имя джобы съело бюджет: команда остаётся, многословный префикс — нет.
+        lead = f"инцидент cron {incident_id}: "
+        budget = CRON_EVIDENCE_LIMIT - len(lead) - len(suffix)
+    err_text = " ".join(str(err or "без текста ошибки").split())
+    if budget <= 0:
+        err_text = ""
+    elif len(err_text) > budget:
+        err_text = err_text[:budget - 1] + "…"
+    text = lead + err_text + suffix
+    if len(text) > CRON_EVIDENCE_LIMIT:
+        room = max(CRON_EVIDENCE_LIMIT - len(suffix), 0)
+        text = f"инцидент cron {incident_id}: "[:room] + suffix
+    return text
+
+
 def _src_cron(s: _Scan) -> None:
     """Открытые инциденты cron профиля драйвера за `CRON_WINDOW_HOURS` часов.
 
@@ -383,8 +445,7 @@ def _src_cron(s: _Scan) -> None:
         err = incident["fields"].get("error", "")
         tail = f" последний раз {_hours(s.now - seen)}" if parsed else " время не разобрано"
         s.add("cron_incident", incident["id"],
-              f"инцидент cron {incident['id']} ({state}) джобы {job or '?'}:"
-              f" {err or 'без текста ошибки'};{tail}")
+              _cron_evidence(profile, incident["id"], state, job, err, tail))
     s.source("cron", "ok", f"действующих инцидентов {found}")
 
 

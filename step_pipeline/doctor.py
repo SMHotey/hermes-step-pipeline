@@ -8,6 +8,7 @@ JSON'ом, поэтому проверки в браузере не могут �
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -237,6 +238,84 @@ def cards_deadline_rows(db: Path, cfg: dict[str, Any]) -> tuple[list[str], list[
     return notes, warnings
 
 
+CRON_NOTE_PREFIX = "cron-джобы профиля {profile}:"
+KEEPER_JOB_HINT = "План: смотритель (конвейер)"
+KEEPER_SCRIPT = "pipeline_keeper.py"
+
+
+def _norm_dir(value: object) -> str:
+    """Путь к виду для сравнения: разрешённый и без регистра; непонятное — пусто."""
+    if not value:
+        return ""
+    try:
+        return os.path.normcase(str(Path(str(value)).resolve()))
+    except (OSError, ValueError, RuntimeError):
+        return ""
+
+
+def cron_jobs_rows(project: Path, profile: str) -> tuple[list[str], list[str], list[str]]:
+    """Строки по cron-джобам профиля проекта: (заметки, проблемы, предупреждения).
+
+    Диагностика читает `cron/jobs.json` профиля **только чтением** и не зовёт `hermes`:
+    новый вызов CLI стоил бы секунд в панели, а запись в чужой профиль недопустима.
+    Замечание шага S7 плана 20: джоба, чей скрипт потерян, падает с первого запуска
+    месяцами, а прежняя проверка искала одну свою джобу по имени в `cron list`.
+
+    «Свои» джобы — по `workdir` (Д1): путь нормализуется и сравнивается с корнем
+    проекта; пустой `workdir` и чужие пути не проверяются вовсе, иначе `doctor` краснел
+    бы из-за джоб других проектов в том же профиле. Три вида строк не исключают друг
+    друга: выключенная джоба с потерянным скриптом даёт и проблему, и предупреждение.
+    """
+    notes: list[str] = []
+    problems: list[str] = []
+    warnings: list[str] = []
+    prefix = CRON_NOTE_PREFIX.format(profile=profile)
+    unreadable = f"{prefix} jobs.json нет или не читается — проверять нечего"
+    try:
+        data = json.loads((proj.profile_dir(profile) / "cron" / "jobs.json")
+                          .read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        notes.append(unreadable)
+        return notes, problems, warnings
+    jobs = data.get("jobs") if isinstance(data, dict) else None
+    if not isinstance(jobs, list):
+        notes.append(unreadable)
+        return notes, problems, warnings
+    root = _norm_dir(project)
+    scripts = proj.profile_dir(profile) / "scripts"
+    own = foreign = 0
+    for raw in jobs:
+        if not isinstance(raw, dict):
+            foreign += 1
+            continue
+        workdir = _norm_dir(raw.get("workdir"))
+        if not workdir or not root or not (workdir == root or workdir.startswith(root + os.sep)):
+            foreign += 1
+            continue
+        own += 1
+        job_id = str(raw.get("id") or "?")
+        name = str(raw.get("name") or job_id)
+        script = str(raw.get("script") or "").strip()
+        fname = Path(script).name if script else ""
+        if fname and not (scripts / fname).is_file():
+            problems.append(
+                f"{prefix} джоба «{name}» не запустится: скрипта {fname} нет в "
+                f"{scripts} (id {job_id}) — снять: "
+                f"hermes --profile {profile} cron rm {job_id}")
+        stem = Path(fname).stem.lower() if fname else ""
+        if stem and "watchdog" in stem and stem != Path(KEEPER_SCRIPT).stem:
+            warnings.append(
+                f"{prefix} второй сторож: джоба «{name}» ({fname}, id {job_id}) дублирует "
+                f"штатную джобу «{KEEPER_JOB_HINT}» — оставить одну")
+        if raw.get("enabled") is False:
+            warnings.append(
+                f"{prefix} джоба «{name}» выключена (id {job_id}) — включить: "
+                f"hermes --profile {profile} cron resume {job_id}")
+    notes.append(f"{prefix} наших {own}, не наших {foreign}"
+                 + (" (не проверялись)" if foreign else ""))
+    return notes, problems, warnings
+
+
 def collect(project: Path, plan: str = "", *, with_lint: bool = True,
             preview: bool = False, board: str = "") -> Report:
     """Проверить установку конвейера: движок, борда, доверие, ключи, cron, Telegram.
@@ -404,6 +483,12 @@ def collect(project: Path, plan: str = "", *, with_lint: bool = True,
         # осознанно выбравший ручной режим, видит красное «критично» на пустом месте.
         report.warnings.append("cron для этого проекта не заводился — "
                                "конвейер работает только по кнопке «Тик»")
+    # Джобы профиля проекта — чтением `cron/jobs.json` (S7 плана 20): проверка идёт
+    # и при маркере, и без него, потому что мёртвая джоба опасна и без стража.
+    job_notes, job_problems, job_warnings = cron_jobs_rows(project, driver)
+    notes.extend(job_notes)
+    problems.extend(job_problems)
+    report.warnings.extend(job_warnings)
     status = snap.snapshot(project, preview=preview)
     decision = status.get("decision") or {}
     notes.append(f"решение стража: {decision.get('action')} — {decision.get('reason')}")

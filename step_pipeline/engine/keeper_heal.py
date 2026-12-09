@@ -1664,6 +1664,68 @@ def notify_blocked(cfg: config_mod.Config, symptoms: list[dict], state: HealStat
     return records
 
 
+# ──────────── уведомление об инциденте cron (S7 плана 20) ────────────
+
+CRON_KIND = "cron_incident"
+
+
+def cron_text(cfg: config_mod.Config, symptom: dict) -> str:
+    """Одна строка владельцу: проект, вид находки и `evidence` с командой снятия.
+
+    Команда уже стоит в `evidence` симптома (`keeper_scan._cron_evidence`), поэтому
+    текст её не повторяет; обрезка — по общему пределу сообщения.
+    """
+    address = str(symptom.get("address") or "")
+    evidence = " ".join(str(symptom.get("evidence") or "").split())
+    text = f"смотритель {cfg.project}: вид {CRON_KIND} {address} — {evidence}"
+    return text[:NOTIFY_TEXT_LIMIT]
+
+
+def notify_cron_incident(cfg: config_mod.Config, symptoms: list[dict], state: HealState,
+                         moment: float) -> list[dict]:
+    """Уведомить владельца об инцидентах cron: не чаще раза в сутки на `symptom_id`.
+
+    Своя функция и свой ключ ответа (Д5): записи `notify_blocked` несут поле «карточка»,
+    и инцидент cron в нём был бы ложью. Журнал суточного дедупа — тот же
+    `state/keeper-notified.json`, отметка ставится только при `sent`; причины те же:
+    `sent`, `already_today`, `dry_run`, `paused`, `failed`. В dry-run строка строится
+    и печатается, но не отправляется.
+    """
+    items = [item for item in (symptoms or []) if str(item.get("kind")) == CRON_KIND]
+    if not items:
+        return []
+    path = notified_path(cfg.state_dir)
+    day = blocked_day(moment)
+    stored_day, seen = notified_ids(path)
+    if stored_day != day:
+        seen = set()
+    pause = config_mod.pause_state(cfg, moment)
+    records: list[dict] = []
+    for item in items:
+        sid = str(item.get("symptom_id") or "")
+        text = cron_text(cfg, item)
+        record = {"адрес": str(item.get("address") or ""), "symptom_id": sid,
+                  "текст": text, "отправлено": False, "причина": ""}
+        if sid and sid in seen:
+            record["причина"] = "already_today"
+        elif state.dry_run:
+            record["причина"] = "dry_run"
+            print(f"[notify] не отправлено (dry-run): {text}", file=sys.stderr)
+        elif pause.get("paused"):
+            record["причина"] = "paused"
+            print(f"[notify] отложено до {pause.get('until') or '—'}:"
+                  f" инцидент cron {record['адрес']}", file=sys.stderr)
+        elif notify_owner(cfg, text):
+            record["отправлено"] = True
+            record["причина"] = "sent"
+            seen.add(sid)
+            mark_notified(path, day, seen)
+        else:
+            record["причина"] = "failed"
+        records.append(record)
+    return records
+
+
 # ───────────────────────────── API часового обхода ─────────────────────────────
 
 def _result_stub(cfg: config_mod.Config, moment: float) -> dict:
@@ -1686,6 +1748,9 @@ def _result_stub(cfg: config_mod.Config, moment: float) -> dict:
         # План 20, S6: адресные уведомления о заблокированных карточках за прогон
         # (не путать с `notified` — эскалацией `high`). Ключ есть всегда, как у схемы.
         "blocked_notify": [],
+        # План 20, S7: адресные уведомления об инцидентах cron (свой ключ — Д5):
+        # записи S6 несут поле «карточка», инцидент cron в нём был бы ложью.
+        "cron_notify": [],
         # Расширение схемы: готовая строка итога для истории cron (одна строка).
         "line": "",
         "detail": "",
@@ -1776,6 +1841,9 @@ def hourly(cfg: config_mod.Config | None = None, *, symptoms: list[dict] | None 
         # дольше суток. Идёт после строки итога и до эскалации `high`: это отдельный
         # получатель и отдельный дедуп, `notified` не трогается (Д7/Д8).
         result["blocked_notify"] = notify_blocked(cfg, symptoms, state, moment)
+        # План 20, S7: инцидент cron не полагается на карточку смотрителя как на
+        # единственный канал — владелец получает адресную строку с командой снятия.
+        result["cron_notify"] = notify_cron_incident(cfg, symptoms, state, moment)
         findings = [item for item in symptoms
                     if str(item.get("severity")) == SEVERITY_HIGH]
         if findings:
