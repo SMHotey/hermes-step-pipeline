@@ -605,18 +605,19 @@ def _read_approval(project: Path, number: str) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
+def _atomic_write_text(path: Path, text: str, newline: str | None = None) -> None:
     """Атомарная запись: временный файл рядом, fsync, `os.replace`.
 
     Копия структуры `plan_mode._atomic_write_text` сознательная: плагин не импортирует
     движок как модуль (`project.py:1-6`), а общий помощник плагина ради одной записи
-    заводить незачем.
+    заводить незачем. `newline=""` — запись без перевода строк: реестр находок шага
+    живёт с LF, и наивная перезапись на Windows превратила бы весь файл в CRLF (22-S2, Д12).
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}")
     try:
-        with open(tmp, "w", encoding="utf-8") as fh:
+        with open(tmp, "w", encoding="utf-8", newline=newline) as fh:
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
@@ -827,3 +828,192 @@ def _shown(path: Path, project: Path) -> str:
         return Path(path).resolve().relative_to(Path(project).resolve()).as_posix()
     except (ValueError, OSError):
         return Path(path).as_posix()
+
+# ─────────────────── реестр находок шага: закрытие владельцем ───────────────────
+
+# Адрес команды — `ПЛАН-ШАГ`: номер плана и идентификатор шага. Путь, шапка, ключи и словари
+# берутся у движка (`gate.step_findings_path`, `gate.STEP_FINDINGS_*`): второй сборщик пути и
+# второй разбор таблицы разошлись бы с тиком при первой же правке (план 22, S2, Д3/Д7).
+
+FINDINGS_ADDRESS_USAGE = "адрес реестра находок — НОМЕР-ШАГ, например 19-S1"
+
+
+def _findings_engine():
+    """Движковые части для реестра находок — импорт ленивый: `gate` тянет весь движок."""
+    try:
+        from .engine import config as engine_config
+        from .engine import gate as engine_gate
+    except ImportError:  # pragma: no cover - движка рядом нет
+        return None
+    return engine_config, engine_gate
+
+
+def split_findings_address(value) -> tuple[str, str]:
+    """Адрес `ПЛАН-ШАГ` → (номер плана, шаг). Битый адрес — `ValueError` с подсказкой."""
+    text = str(value or "").strip()
+    plan_id, sep, step_id = text.rpartition("-")
+    plan_id, step_id = plan_id.strip(), step_id.strip()
+    if not sep or not plan_id or not step_id or not plan_id.isdecimal():
+        raise ValueError(f"{FINDINGS_ADDRESS_USAGE}; получено {value!r}")
+    return plan_id, step_id
+
+
+def _read_text_exact(path: Path) -> str:
+    """Текст файла без перевода строк: `newline=""` сохраняет CRLF как он есть (Д12)."""
+    with open(path, encoding="utf-8", newline="") as handle:
+        return handle.read()
+
+
+def _findings_cells(line: str, engine_gate) -> list[str]:
+    """Ячейки строки таблицы с сохранённым экранированием (`\\|` остаётся `\\|`).
+
+    Свой разбор не заводится: режет `_split_cells` движка — единственное место, где учтены
+    экранированный разделитель и разделитель внутри пары обратных кавычек. Внешние `|`
+    снимаются так же, как в `_finding_cells`.
+    """
+    body = str(line).strip()
+    if body.startswith("|"):
+        body = body[1:]
+    if body.endswith("|") and not body.endswith("\\|"):
+        body = body[:-1]
+    return [cell.strip() for cell in engine_gate._split_cells(body)]
+
+
+def _finding_key(line: str, engine_gate) -> str:
+    """Канонический ID строки: `F-1` и `F1` — один номер (как в `parse_findings`)."""
+    cells = _findings_cells(line, engine_gate)
+    match = engine_gate.FINDING_ID_RE.fullmatch(cells[0]) if cells else None
+    return f"F{match.group(1)}" if match else ""
+
+
+def _clip(text: str, limit: int = 80) -> str:
+    """Текст находки для списка: пробелы сжаты, длиннее `limit` — обрезан с `…` (Д9)."""
+    flat = " ".join(str(text or "").split())
+    return flat if len(flat) <= limit else flat[:limit - 1] + "…"
+
+
+def _findings_target(project, address: str):
+    """Разрешить адрес движком: `(gate, путь реестра)`. Отказы — `ValueError` с текстом."""
+    parts = _findings_engine()
+    if parts is None:
+        raise ValueError("движка рядом нет: реестр находок читается и пишется только им")
+    engine_config, engine_gate = parts
+    plan_id, step_id = split_findings_address(address)
+    try:
+        cfg = engine_config.load(project)
+        paths = engine_gate.resolve_paths(cfg, plan_id)
+    # `PlanNotFound` берём у того же модуля реестра, каким его видит `gate` (`gate.registry`):
+    # пакетный `from .engine import registry` может оказаться вторым модулем с своим классом,
+    # и перехват промахнулся бы — исключение ушло бы трассировкой вместо отказа.
+    except (engine_config.ConfigError, engine_gate.registry.PlanNotFound) as exc:
+        raise ValueError(str(exc)) from exc
+    return engine_gate, engine_gate.step_findings_path(paths, step_id)
+
+
+def list_step_findings(project, address: str, as_json: bool = False) -> int:
+    """`--list-findings ПЛАН-ШАГ`: путь реестра и его строки. Файл не меняется (Т5)."""
+    try:
+        engine_gate, path = _findings_target(project, address)
+    except ValueError as exc:
+        print(f"ошибка: {exc}", file=sys.stderr)
+        return 2
+    shown = _shown(path, project)
+    rows: list[dict] = []
+    if path.is_file():
+        try:
+            rows = engine_gate.load_findings(path, engine_gate.STEP_FINDINGS_HEADER,
+                                             engine_gate.STEP_FINDINGS_KEYS,
+                                             kinds=engine_gate.STEP_FINDING_KINDS)
+        except engine_gate.GateError as exc:
+            print(f"ошибка: {exc}", file=sys.stderr)
+            return 2
+    if as_json:
+        payload = {"path": shown, "total": len(rows),
+                   "rows": [{"id": row["id"], "kind": row["kind"],
+                             "status": row["status"], "text": _clip(row["text"])}
+                            for row in rows]}
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+    print(f"Реестр находок шага: {shown}")
+    if not rows:
+        print("реестра находок нет" if not path.is_file() else "находок нет")
+        return 0
+    for row in rows:
+        print(f"  {row['id']}  {row['kind']}  {row['status']}  {_clip(row['text'])}")
+    return 0
+
+
+def close_step_finding(project, address: str, finding_id, fact) -> int:
+    """`--finding ПЛАН-ШАГ ID --fact «…»`: статус `закрыто` и факт в одну строку (Д3/Д4).
+
+    Меняется ровно одна строка файла: преамбула, шапка, разделитель и соседние строки
+    остаются байт в байт, иначе ручные факты владельца в ячейке статуса (`закрыто (решение
+    владельца …)`) стёрлись бы нормализацией `write_findings`.
+    """
+    text = " ".join(str(fact or "").split())
+    if not text:
+        print("ошибка: закрытие без факта запрещено: правило ревьюера `закрыто` только "
+              "с фактом", file=sys.stderr)
+        return 2
+    try:
+        engine_gate, path = _findings_target(project, address)
+    except ValueError as exc:
+        print(f"ошибка: {exc}", file=sys.stderr)
+        return 2
+    shown = _shown(path, project)
+    match = engine_gate.FINDING_ID_RE.fullmatch(str(finding_id or "").strip())
+    if not match:
+        print(f"ошибка: идентификатор находки не вида F<число>: {finding_id!r}", file=sys.stderr)
+        return 2
+    wanted = f"F{match.group(1)}"
+    if not path.is_file():
+        print(f"ошибка: реестра находок нет: {shown}", file=sys.stderr)
+        return 2
+    try:
+        rows = engine_gate.load_findings(path, engine_gate.STEP_FINDINGS_HEADER,
+                                         engine_gate.STEP_FINDINGS_KEYS,
+                                         kinds=engine_gate.STEP_FINDING_KINDS)
+    except engine_gate.GateError as exc:
+        print(f"ошибка: {exc}", file=sys.stderr)
+        return 2
+    row = next((item for item in rows if item.get("id") == wanted), None)
+    if row is None:
+        print(f"ошибка: в реестре {shown} нет находки {wanted}", file=sys.stderr)
+        return 2
+    if row.get("status") == "закрыто":
+        # Реестр — память кругов, а не черновик: второй запуск стёр бы первое решение.
+        print(f"ошибка: находка {wanted} уже закрыто и повторно не переписывается", file=sys.stderr)
+        return 2
+
+    lines = _read_text_exact(path).splitlines(keepends=True)
+    data_indexes = [index for index, line in enumerate(lines)
+                    if line.strip().startswith("|") and _finding_key(line, engine_gate)]
+    if len(data_indexes) != len(rows):
+        print(f"ошибка: разбор строки не сошёлся: строк-данных в файле {len(data_indexes)}, "
+              f"движок разобрал {len(rows)}: {shown}", file=sys.stderr)
+        return 2
+    target = next((index for index in data_indexes
+                   if _finding_key(lines[index], engine_gate) == wanted), None)
+    if target is None:  # строки разбора и файла разошлись — отказ, а не догадка
+        print(f"ошибка: строка {wanted} не найдена в файле {shown}", file=sys.stderr)
+        return 2
+
+    raw = lines[target]
+    body = raw.rstrip("\r\n")
+    ending = raw[len(body):]                     # окончание строки берём из неё же (Д12)
+    cells = _findings_cells(body, engine_gate)
+    keys = tuple(engine_gate.STEP_FINDINGS_KEYS)
+    if len(cells) != len(keys):
+        print(f"ошибка: разбор строки не сошёлся: ячеек {len(cells)}, нужно {len(keys)}: {shown}",
+              file=sys.stderr)
+        return 2
+    action, status = keys.index("action"), keys.index("status")
+    fact_cell = text.replace("|", "\\|")         # `|` в факте развалил бы таблицу
+    cells[action] = (f"{cells[action]} — закрыто: {fact_cell}" if cells[action]
+                     else f"закрыто: {fact_cell}")
+    cells[status] = "закрыто"
+    lines[target] = "| " + " | ".join(cells) + " |" + ending
+    _atomic_write_text(path, "".join(lines), newline="")
+    print(f"Находка {wanted}: закрыто — {shown}")
+    print("Держание шага снимается на следующем обходе стража; тик командой не запускается.")
+    return 0

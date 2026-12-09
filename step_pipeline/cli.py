@@ -140,11 +140,19 @@ def build_parser(sp: argparse.ArgumentParser) -> None:
     config.add_argument("--set", nargs=2, metavar=("КЛЮЧ", "ЗНАЧЕНИЕ"), default=None)
     config.set_defaults(handler=cmd_config)
 
-    plan = sub.add_parser("plan", help="черновики и утверждение планов: --list | --check | --accept")
+    plan = sub.add_parser("plan", help="черновики, утверждение планов и реестр находок шага: "
+                                       "--list | --check | --accept | --list-findings | --finding")
     plan.add_argument("--project", default="")
     plan.add_argument("--list", action="store_true", help="черновики и утверждённые планы")
     plan.add_argument("--check", default="", metavar="N|ПУТЬ", help="проверить черновик")
     plan.add_argument("--accept", default="", metavar="N", help="утвердить план по номеру")
+    plan.add_argument("--list-findings", default="", metavar="ПЛАН-ШАГ",
+                      help="строки реестра находок шага: docs/reviews/step-ПЛАН-ШАГ-findings.md")
+    plan.add_argument("--finding", default=None, nargs=2, metavar=("ПЛАН-ШАГ", "ID"),
+                      help="закрыть находку шага фактом: --finding 19-S1 F1 --fact \"…\"")
+    plan.add_argument("--fact", default="", metavar="ТЕКСТ",
+                      help="факт закрытия: без него --finding отказывает")
+    plan.add_argument("--json", action="store_true", help="машинный вывод для --list-findings")
     plan.set_defaults(handler=cmd_plan)
 
     planmode = sub.add_parser("plan-mode", help="режим планировщика: status | on | off")
@@ -219,6 +227,8 @@ PLAN_MODE_ACTIONS = ("status", "on", "off")
 PLAN_MODE_USAGE = ("usage: hermes pipeline plan-mode status|on|off "
                    "[--project PATH] [--json]")
 PLAN_USAGE = ("usage: hermes pipeline plan --list | --check N|ПУТЬ | --accept N "
+              "| --list-findings ПЛАН-ШАГ [--json] "
+              "| --finding ПЛАН-ШАГ ID --fact ТЕКСТ "
               "[--project PATH]")
 
 
@@ -486,19 +496,39 @@ def cmd_config(args) -> int:
 
 
 def cmd_plan(args) -> int:
-    """Черновики планов: ровно одно действие из `--list`, `--check`, `--accept`.
+    """Черновики планов и реестр находок шага: ровно одно действие из пяти.
 
-    Проверка действий — здесь, а не через `choices`: у трёх действий разные значения, и
+    Проверка действий — здесь, а не через `choices`: у действий разные значения, и
     argparse с `choices` напечатал бы свою ошибку вместо подсказки с примером (так же
-    сделано для `plan-mode`).
+    сделано для `plan-mode`). Новые поля читаются через `getattr`: соседние тесты строят
+    `Namespace` без них, и это не повод их править.
     """
+    list_findings = getattr(args, "list_findings", "") or ""
+    finding = tuple(getattr(args, "finding", None) or ())
+    fact = getattr(args, "fact", "") or ""
+    as_json = bool(getattr(args, "json", False))
     chosen = sum(1 for value in (getattr(args, "list", False), getattr(args, "check", ""),
-                                getattr(args, "accept", "")) if value)
+                                getattr(args, "accept", ""), list_findings, finding) if value)
     if chosen != 1:
+        print(PLAN_USAGE, file=sys.stderr)
+        return 2
+    # `--json` и `--fact` — не самостоятельные действия: у первого адресат — список строк,
+    # у второго — закрытие находки. Молча их проглотить значило бы соврать о выводе.
+    if as_json and not list_findings:
+        print("ошибка: --json относится только к --list-findings", file=sys.stderr)
+        return 2
+    if fact and not finding:
+        print("ошибка: --fact относится только к --finding", file=sys.stderr)
+        return 2
+    if finding and len(finding) != 2:
         print(PLAN_USAGE, file=sys.stderr)
         return 2
 
     project = _project(args.project)
+    if list_findings:
+        return plan_accept.list_step_findings(project, list_findings, as_json=as_json)
+    if finding:
+        return plan_accept.close_step_finding(project, finding[0], finding[1], fact)
     if getattr(args, "list", False):
         _print_plan_list(project)
         return 0
