@@ -93,6 +93,12 @@ def build_parser(sp: argparse.ArgumentParser) -> None:
     keeper.add_argument("--heal", action="store_true", help="выполнить починки белого списка")
     keeper.add_argument("--dry-run", action="store_true",
                         help="только показать, что было бы сделано")
+    # План 17, S9: третий режим — наблюдение за всеми конвейерами списка. Флаги несутся
+    # в `keeper_heal.py`, у которого `--observe` есть; у `keeper_scan.py` его нет.
+    keeper.add_argument("--observe", action="store_true",
+                        help="наблюдение: разбор всех конвейеров списка")
+    keeper.add_argument("--now", action="store_true",
+                        help="разбор наблюдения немедленно, не дожидаясь интервала")
     keeper.add_argument("--json", action="store_true", help="машинный вывод")
     keeper.set_defaults(handler=cmd_keeper)
 
@@ -355,7 +361,16 @@ def cmd_keeper(args) -> int:
     """
     project = _project(args.project)
     heal = bool(getattr(args, "heal", False))
-    extra = ["--heal"] if heal else ["--scan"]
+    observe = bool(getattr(args, "observe", False))
+    if heal and observe:
+        print("--heal и --observe взаимоисключающие: выбери один режим", file=sys.stderr)
+        return 2
+    if observe:
+        # Третий режим живёт в `keeper_heal.py`: у сканера `--observe` нет, а у модуля
+        # починок `--scan` не нужен — флаг выбирает сам режим, а не второй модуль.
+        extra = ["--observe"] + (["--now"] if getattr(args, "now", False) else [])
+    else:
+        extra = ["--heal"] if heal else ["--scan"]
     if getattr(args, "json", False):
         extra.append("--json")
     # Каталог пакета передаётся строкой: движок в .pipeline/ пакета не видит, а
@@ -363,7 +378,7 @@ def cmd_keeper(args) -> int:
     extra += ["--plugin-dir", str(proj.PLUGIN_DIR)]
     if heal and getattr(args, "dry_run", False):
         extra.append("--dry-run")
-    name = "keeper_heal.py" if heal else "keeper_scan.py"
+    name = "keeper_scan.py" if not (heal or observe) else "keeper_heal.py"
     res = proj.run_engine(project, name, *extra, timeout=180)
     print((res.stdout or "").strip())
     if res.returncode != 0:

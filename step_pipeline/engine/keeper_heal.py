@@ -67,6 +67,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import config as config_mod  # noqa: E402 - модуль рядом
 import keeper_scan  # noqa: E402 - модуль рядом: симптомы, живость pid, внешние вызовы
+import observer  # noqa: E402 - модуль рядом: режим наблюдения (план 17, S9)
 import registry  # noqa: E402 - модуль рядом: единственное место имени стоп-файла
 import state_io  # noqa: E402 - модуль рядом: замок тика
 import step_metrics  # noqa: E402 - модуль рядом: вид карточки из её ключа
@@ -1751,6 +1752,8 @@ def _result_stub(cfg: config_mod.Config, moment: float) -> dict:
         # План 20, S7: адресные уведомления об инцидентах cron (свой ключ — Д5):
         # записи S6 несут поле «карточка», инцидент cron в нём был бы ложью.
         "cron_notify": [],
+        # План 17, S9: режим наблюдения за прогон — свой ключ, схема починок не меняется.
+        "observe": {},
         # Расширение схемы: готовая строка итога для истории cron (одна строка).
         "line": "",
         "detail": "",
@@ -1772,6 +1775,20 @@ def _findings_line(cfg: config_mod.Config, result: dict, detail: str) -> str:
     if result.get("card"):
         return f"{head}, карточка {result['card']} (ключ {result.get('key')})"
     return f"{head}, карточка не создана: {detail}"
+
+
+def _observe(cfg: config_mod.Config, moment: float, hermes: str | None, run) -> dict:
+    """Режим наблюдения в составе обхода: результат или строка ошибки.
+
+    Наблюдение — чтение и порядок починок не меняет, поэтому его сбой не отменяет
+    обход: строка в stderr и ключ `observe` со статусом `error` (п.9 постановки S9).
+    """
+    try:
+        return observer.observe(cfg, now=moment, run=run, hermes=hermes or None)
+    except Exception as exc:                        # noqa: BLE001 - обход не падает
+        print(f"[observe] режим упал: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return {"status": "error", "reason": f"{type(exc).__name__}: {exc}",
+                "line": f"наблюдение {cfg.project}: сбой — {type(exc).__name__}"}
 
 
 def hourly(cfg: config_mod.Config | None = None, *, symptoms: list[dict] | None = None,
@@ -1808,6 +1825,10 @@ def hourly(cfg: config_mod.Config | None = None, *, symptoms: list[dict] | None 
                      f"другой смотритель уже идёт: {KEEPER_LOCK_NAME} держит"
                      f" живой pid {_stamp(holder.get('pid')) or '?'}")
     try:
+        # Режим наблюдения (план 17, S9): сразу после своего замка и ДО предохранителей
+        # `tick.lock`/идущей карточки — он только читает и не мешает шагу, а «что шло» —
+        # как раз случай идущей карточки. Сбой режима обход не роняет (строка в stderr).
+        result["observe"] = _observe(cfg, moment, found, run_fn)
         pid = live_tick_pid(state_dir)
         if pid:
             return _skip(result, REASON_TICK_RUNNING,
@@ -1894,6 +1915,10 @@ def main(argv: list[str] | None = None) -> int:
                         help="выполнить починки белого списка (действие по умолчанию)")
     parser.add_argument("--hourly", action="store_true",
                         help="часовой обход: скан, починки, карточка, эскалация")
+    parser.add_argument("--observe", action="store_true",
+                        help="режим наблюдения: разбор всех конвейеров списка (план 17, S9)")
+    parser.add_argument("--now", action="store_true",
+                        help="разбор наблюдения немедленно, не дожидаясь интервала")
     parser.add_argument("--dry-run", action="store_true",
                         help="только показать, что было бы сделано")
     parser.add_argument("--json", action="store_true", help="машинный вывод")
@@ -1905,10 +1930,17 @@ def main(argv: list[str] | None = None) -> int:
     if args.hourly and args.heal:
         print("--hourly и --heal взаимоисключающие: выбери один режим", file=sys.stderr)
         return 2
+    # Наблюдение — третий режим (п.9): со `--heal` оно не совместимо, а `--hourly` его
+    # и так содержит; `--now` без `--observe` — подсказка, а не ошибка.
+    if args.observe and (args.heal or args.hourly):
+        print("--observe несовместим с --heal/--hourly: выбери один режим", file=sys.stderr)
+        return 2
     if args.project:
         os.environ["PIPELINE_REPO"] = str(Path(args.project).expanduser().resolve())
     try:
-        if args.hourly:
+        if args.observe:
+            result = observer.observe(force=bool(args.now), hermes=args.hermes or None)
+        elif args.hourly:
             result = hourly(plugin_dir=args.plugin_dir or None,
                             hermes=args.hermes or None,
                             dry_run=True if args.dry_run else None)
@@ -1926,6 +1958,8 @@ def main(argv: list[str] | None = None) -> int:
                                    json.dumps(result, ensure_ascii=False, indent=2))
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
+    elif args.observe:
+        print(result.get("line") or f"наблюдение: {result.get('status')}")
     else:
         print(format_hourly(result) if args.hourly else format_human(result))
     return 0

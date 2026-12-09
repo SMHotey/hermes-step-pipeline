@@ -64,7 +64,10 @@ ACTION_LABELS = {"create_step": "шаг", "create_prompt": "постановка
                  "hold_risk": "ручной допуск", "create_prompt_review": "ревью постановки",
                  "create_prompt_fix": "переписывание постановки", "tg_dialog": "диалог в Telegram",
                  # Вопросы шага (8-S5): ожидание и автовыбор рекомендации по таймауту.
-                 "question": "ждёт ответа", "question_auto": "автоответ по таймауту"}
+                 "question": "ждёт ответа", "question_auto": "автоответ по таймауту",
+                 # Разбор конвейеров режимом наблюдения (17-S9): строка без плана и шага
+                 # несёт путь файла в поле `file` — панель открывает его через `/api/file`.
+                 "observer_report": "разбор"}
 
 # ─── лента действий (план 3 S9): история тиков из `state/history.jsonl` ───
 HISTORY_FILE = "history.jsonl"      # файл истории пишет страж, панель только читает
@@ -293,6 +296,14 @@ def _event_row(record: dict, root: Path, cfg: dict) -> dict:
                f"/{plan}-{step}.md")
         if (Path(root) / rel).is_file():
             review = rel
+    # Разбор наблюдения (17-S9) живёт вне планов и шагов: его файл приходит полем
+    # `report` записи истории. Берём только относительный путь внутри корня и только
+    # существующий файл — панель открывает его через `/api/file`.
+    file = ""
+    report = str(record.get("report") or "").strip().replace("\\", "/")
+    if report and not Path(report).is_absolute() and ".." not in Path(report).parts \
+            and (Path(root) / report).is_file():
+        file = report
     return {"ts": _ts(record.get("ts")),
             "at": str(record.get("at") or _fmt_ts(record.get("ts"), with_seconds=True)),
             "plan": plan, "step": step, "kind": kind,
@@ -301,6 +312,7 @@ def _event_row(record: dict, root: Path, cfg: dict) -> dict:
             "commit": str(record.get("commit") or ""),
             "card": card.group(0) if card else "",
             "review": review,
+            "file": file,
             "flag": EVENT_FLAGS.get(kind, "")}
 
 
@@ -904,6 +916,19 @@ class UnsafePath(ValueError):
     """Путь за пределы проекта или не показываемый файл: панель такое не читает."""
 
 
+def _observer_report(parts: list[str]) -> bool:
+    """Файл разбора наблюдения: единственное, что панель читает из `.pipeline/`.
+
+    Отчёт режима наблюдения лежит рядом с состоянием (Д8 постановки 17-S9), а `safe_path`
+    иначе отказывает любому служебному пути. Исключение узкое: ровно каталог
+    `.pipeline/state/observer/` и ровно файлы `report-*.md` — состояние планов, `.env`
+    и `.git` по-прежнему не показываются.
+    """
+    return (len(parts) == 4 and parts[0] == ".pipeline" and parts[1] == "state"
+            and parts[2] == "observer" and parts[3].startswith("report-")
+            and parts[3].endswith(".md"))
+
+
 def safe_path(root: Path | str, rel: str | None) -> Path:
     """Файл строго внутри корня проекта.
 
@@ -923,7 +948,7 @@ def safe_path(root: Path | str, rel: str | None) -> Path:
     # разрешалась в несуществующее имя внутри корня и давала 404 вместо отказа.
     if parts and ":" in parts[0]:
         raise UnsafePath(f"путь вне корня проекта: {raw}")
-    if any(part.startswith(".") for part in parts):
+    if any(part.startswith(".") for part in parts) and not _observer_report(parts):
         raise UnsafePath(f"служебный файл не показывается: {raw}")
     try:
         real = base.joinpath(*parts).resolve()

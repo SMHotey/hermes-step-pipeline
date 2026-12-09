@@ -983,6 +983,15 @@
   <form method="dialog"><button type="submit">Позже</button></form>
 </dialog>
 
+<!-- Разбор наблюдения (17-S9): текст файла отчёта через существующий GET /api/file.
+     Только чтение; кнопка «разбор» в ленте появляется только у строки с полем `file`. -->
+<dialog id="observer-dialog" aria-label="Разбор конвейеров">
+  <h2 style="margin-top:0">Разбор конвейеров</h2>
+  <div class="muted mono" id="observer-dialog-path">—</div>
+  <pre id="observer-dialog-text" style="max-height:60vh;overflow:auto">—</pre>
+  <form method="dialog"><button type="submit">Закрыть</button></form>
+</dialog>
+
 <script>
 const $ = (id) => document.getElementById(id);
 // Метка панели уходит на оба POST-маршрута: тумблер требует её сегодня, действия — когда её
@@ -1989,6 +1998,25 @@ function eventOpen(plan, step, anchor) {
   }, 250);
 }
 
+// Разбор наблюдения (17-S9): текст файла отчёта через существующий GET /api/file.
+// Только чтение: действие не выполняется, в предпросмотре кнопка так же безопасна.
+async function openObserverReport(file) {
+  const dialog = $("observer-dialog");
+  $("observer-dialog-path").textContent = file || "—";
+  $("observer-dialog-text").textContent = "читаю…";
+  try {
+    const query = "/api/file?path=" + encodeURIComponent(file || "") +
+      (currentProject ? "&project=" + encodeURIComponent(currentProject) : "");
+    const response = await fetch(query, {headers: {"Accept": "application/json"}});
+    const data = await response.json();
+    $("observer-dialog-text").textContent = data.ok
+      ? (data.text || "—") : (data.error || "файл не открылся");
+  } catch (err) {
+    $("observer-dialog-text").textContent = "файл не открылся: " + err;
+  }
+  dialog.showModal();
+}
+
 function drawEvents() {
   const rows = filterEvents(eventsRows, {
     plan: $("events-plan").value, step: $("events-step").value,
@@ -1998,6 +2026,7 @@ function drawEvents() {
     const nav = [];
     if (row.review) nav.push(`<button class="link" data-open="step-review">отчёт ревью</button>`);
     if (row.commit) nav.push(`<button class="link" data-open="step-commit">коммит</button>`);
+    if (row.file) nav.push(`<button class="link" data-file="${esc(row.file)}">разбор</button>`);
     if (row.card) nav.push(`<button class="link" data-open="card-${esc(row.card)}">` +
                            `карточка ${esc(row.card)}</button>`);
     return `<li class="event ${esc(row.flag || "")}" data-plan="${esc(row.plan)}"` +
@@ -2023,6 +2052,9 @@ function drawEvents() {
       const row = button.closest(".event");
       gotoSighting(row.dataset.plan, row.dataset.step);
     };
+  });
+  document.querySelectorAll("#events-rows [data-file]").forEach((button) => {
+    button.onclick = () => openObserverReport(button.dataset.file);
   });
 }
 
