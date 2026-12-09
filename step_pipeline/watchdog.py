@@ -586,15 +586,10 @@ def handle(name: str, path: str, report: list[str], fixes: list[str]) -> None:
     ids = [item.split(":", 1)[0] for item in active if not item.endswith(":закрыт")]
     for pid, action, why in plan_decisions(project, ids):
         if "переутверди" in why:
-            rc2, so2, se2 = run([str(HERMES), "pipeline", "plan", "--accept", pid],
-                                cwd=str(project), timeout=180)
-            ok = "переутверждён" in (so2 + se2)
-            if ok:
-                fixes.append(f"{name}: план {pid} переутверждён после правки плана")
-                run([str(HERMES), "pipeline", "run", "--project", str(project)],
-                    cwd=str(project), timeout=1800)
-            else:
-                line.append(f"⚠ план {pid}: переутверждение не прошло ({(so2 + se2).strip()[:100]})")
+            # Утверждение плана и `driven_plans` — ключи владельца (`AGENTS.md`): сторож их не
+            # пишет и повторный тик не заказывает. Причина стража несёт готовую команду
+            # человеку, поэтому строка отчёта отдаёт её целиком и без обрезки.
+            line.append(f"🔴 план {pid}: НУЖНО РЕШЕНИЕ — {why}")
         elif action == "idle" and ("blocked" in why or "инцидент" in why):
             line.append(f"🔴 план {pid}: НУЖНО РЕШЕНИЕ — {why[:140]}")
         elif "лимит" in why and "круг" in why:
