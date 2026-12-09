@@ -41,6 +41,8 @@ except ImportError:  # pragma: no cover - движка нет: дверь зак
 DECISIONS_REL = "docs/reports/novice-decisions.md"
 RISK_WORDS = ("деплой", "миграц", "удал", "деньг", "оплат")
 DECISION_COLUMNS = ("Дата", "План", "Решение", "Причина", "Что проверено", "Как отменить")
+#: Окно отмены по умолчанию, часов: значение ключа `novice.undo_hours`, когда его нет.
+UNDO_HOURS_DEFAULT = 24
 
 #: Четыре строки объяснения шага: ключи в порядке показа и подписи рядом с ними.
 #: Объяснение — функция от полей шага: ни файлов, ни сети, ни модели (Д1).
@@ -206,16 +208,13 @@ def undo(project, plan) -> dict:
         return _refused(result, 1, "not-accepted",
                         f"ошибка: план {number} не утверждён — отменять нечего")
 
-    cfg = _load_config(project)
-    hours = 24
-    if cfg is not None:
-        hours = int((getattr(cfg, "novice", None) or {}).get("undo_hours", 24))
+    hours = _undo_hours(project)
     stamp = _approved_timestamp(record)
     if stamp is None:
         return _refused(result, 1, "expired",
                         f"ошибка: в записи утверждения плана {number} нет даты — "
                         f"отмена окном невозможна, верни план руками")
-    if datetime.now().timestamp() - stamp > hours * 3600:
+    if _undo_expired(stamp, hours):
         return _refused(result, 1, "expired",
                         f"ошибка: окно отмены плана {number} истекло "
                         f"({hours} ч с утверждения) — верни план руками: перенеси файл в "
@@ -380,15 +379,12 @@ def undo_status(project, plan) -> dict:
     if record is None:
         result["reason"] = f"план {number} не утверждён — отменять нечего"
         return result
-    cfg = _load_config(project)
-    hours = 24
-    if cfg is not None:
-        hours = int((getattr(cfg, "novice", None) or {}).get("undo_hours", 24))
+    hours = _undo_hours(project)
     stamp = _approved_timestamp(record)
     if stamp is None:
         result["reason"] = f"в записи утверждения плана {number} нет даты — окно не проверить"
         return result
-    if datetime.now().timestamp() - stamp > hours * 3600:
+    if _undo_expired(stamp, hours):
         result["reason"] = f"окно отмены плана {number} истекло ({hours} ч с утверждения)"
         return result
     if (proj.state_dir(project) / f"plan_{number}_state.json").is_file():
@@ -471,6 +467,23 @@ def _load_config(project: Path):
         return engine_config.load(project)
     except Exception:  # noqa: BLE001 — отказ с причиной, а не молчаливый приём
         return None
+
+
+def _undo_hours(project: Path) -> int:
+    """Окно отмены в часах — единственный расчёт часов (Д4, F2 реестра шага 21-S6).
+
+    `undo` и `undo_status` берут окно только отсюда: второй расчёт разошёлся бы с первым,
+    и кнопка панели разрешала бы то, в чём команда отказывает.
+    """
+    cfg = _load_config(project)
+    if cfg is None:
+        return UNDO_HOURS_DEFAULT
+    return int((getattr(cfg, "novice", None) or {}).get("undo_hours", UNDO_HOURS_DEFAULT))
+
+
+def _undo_expired(stamp: float, hours: int) -> bool:
+    """Истекло ли окно отмены: то же сравнение у команды и у кнопки (Д4)."""
+    return datetime.now().timestamp() - stamp > hours * 3600
 
 
 def _read_approval(project: Path, number: str) -> dict | None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
 import sqlite3
@@ -113,6 +114,14 @@ def get_raw(url: str, headers: dict | None = None) -> tuple[int, dict, bytes]:
         return exc.code, {k.lower(): v for k, v in exc.headers.items()}, exc.read()
 
 
+#: Страховка от зависания ожидания кадра, секунды. Это НЕ ожидание по часам: кадр будит
+#: ожидающего сам, поэтому срок не зависит от загрузки машины, — предел нужен только на
+#: случай, когда поток открыт, а кадра нет вовсе (тогда тест обязан кончиться, а не висеть).
+#: Прежние пределы (15–20 с) были ожиданием по часам, и под нагрузкой прогона одна сборка
+#: снимка (три запуска движка) в них не укладывалась — тест мигал (F13 реестра плана 21).
+EVENT_HANG_GUARD = 180.0
+
+
 def open_events(url: str, timeout: float = REQUEST_TIMEOUT) -> dict:
     """Открыть поток событий в потоке-демоне и копить разобранные кадры (строки `data:`).
 
@@ -123,8 +132,11 @@ def open_events(url: str, timeout: float = REQUEST_TIMEOUT) -> dict:
     headers: dict = {}
     errors: list[BaseException] = []
     holder: dict = {}
-    lock = threading.Lock()
+    # Одна переменная условия на кадры: читатель будит ожидающего сразу после разбора
+    # кадра, поэтому ожидание событийное, без опроса по часам.
+    cond = threading.Condition()
     stop = threading.Event()
+    done = threading.Event()
 
     def worker() -> None:
         try:
@@ -132,49 +144,83 @@ def open_events(url: str, timeout: float = REQUEST_TIMEOUT) -> dict:
             holder["response"] = response
             headers.update({k.lower(): v for k, v in response.headers.items()})
             for raw in response:
-                line = raw.decode("utf-8", "replace").rstrip("\r\n")
+                line = raw.decode("utf-8", "replace").rstrip()
                 if line.startswith("data:"):
-                    with lock:
-                        frames.append(json.loads(line[5:].strip()))
+                    frame = json.loads(line[5:].strip())
+                    with cond:
+                        frames.append(frame)
+                        cond.notify_all()
                 if stop.is_set():
                     break
         except BaseException as exc:            # noqa: BLE001 — поток не должен ронять прогон
             errors.append(exc)
+        finally:
+            # Поток чтения вышел: новых кадров не будет, и ожидающий обязан это узнать,
+            # иначе он ждал бы до страховочного предела.
+            with cond:
+                done.set()
+                cond.notify_all()
 
     thread = threading.Thread(target=worker, daemon=True, name="sse-reader")
     thread.start()
     return {"frames": frames, "headers": headers, "errors": errors, "stop": stop,
-            "thread": thread, "lock": lock, "holder": holder}
+            "cond": cond, "done": done, "thread": thread, "holder": holder}
 
 
-def wait_frames(event: dict, count: int, limit: float = 5.0) -> list[dict]:
-    """Дождаться count кадров: опрос списка с шагом 0.1 с и жёстким пределом."""
-    deadline = time.monotonic() + limit
-    while time.monotonic() < deadline:
-        with event["lock"]:
-            if len(event["frames"]) >= count:
-                return list(event["frames"])
-        time.sleep(0.1)
-    with event["lock"]:
-        return list(event["frames"])
+def _wait_stream(event: dict, enough, limit: float = EVENT_HANG_GUARD) -> list[dict]:
+    """Ждать кадры, пока не сбудется `enough(frames)`, читатель не выйдет или не выйдет срок.
+
+    Время здесь — только страховка от зависания (`EVENT_HANG_GUARD`): нормальный выход
+    приходит уведомлением читателя в тот же миг, когда кадр разобран, поэтому загрузка
+    машины на исход не влияет.
+    """
+    deadline = time.monotonic() + float(limit)
+    with event["cond"]:
+        while True:
+            frames = list(event["frames"])
+            if enough(frames):
+                return frames
+            if event["done"].is_set():
+                return frames               # поток чтения закрыт — кадров больше не будет
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return frames               # страховка: поток жив, а кадра нет вовсе
+            event["cond"].wait(min(remaining, 0.5))
 
 
-def wait_event_frame(event: dict, predicate, limit: float = 15.0):
+def wait_frames(event: dict, count: int, limit: float = EVENT_HANG_GUARD) -> list[dict]:
+    """Дождаться count кадров: возврат сразу по приходу кадра, предел — против зависания."""
+    return _wait_stream(event, lambda frames: len(frames) >= count, limit)
+
+
+def wait_event_frame(event: dict, predicate, limit: float = EVENT_HANG_GUARD):
     """Дождаться кадра (кроме первого), который удовлетворяет предикату. None — не дождались.
 
     Пересборка снимка — три запуска движка, поэтому между изменением на диске и кадром
     проходит несколько секунд; промежуточные изменения дают лишние кадры, поэтому ждём
     именно нужный, а не «второй по счёту».
     """
-    deadline = time.monotonic() + limit
-    while time.monotonic() < deadline:
-        with event["lock"]:
-            frames = list(event["frames"])
-        for frame in frames[1:]:
-            if predicate(frame):
-                return frame
-        time.sleep(0.1)
+    def enough(frames: list[dict]) -> bool:
+        return any(predicate(frame) for frame in frames[1:])
+
+    for frame in _wait_stream(event, enough, limit)[1:]:
+        if predicate(frame):
+            return frame
     return None
+
+
+def write_atomic(path: Path, text: str) -> Path:
+    """Записать файл через временный сосед и `os.replace`: наблюдатель видит один переход.
+
+    Голый `write_text` рождает два состояния (файл создан пустым → файл дописан), и поток
+    событий мог поймать промежуточное: снимок пересобирался дважды, а счётчик запусков
+    движка в `test_events_stream_pushes_on_change` становился случайным.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+    return path
 
 
 def close_events(event: dict) -> None:
@@ -513,9 +559,10 @@ def test_events_stream_first_frame_is_snapshot(server):
     event = open_events(server["url"] + "/api/events?plan=1")
     try:
         # Холодный поток — это одна полная сборка снимка (три запуска движка: 5–6 с на этой
-        # машине, под нагрузкой прогона дольше), поэтому первый кадр ждём до 20 с. Ждать
-        # очередного опроса из страницы при этом не надо — его и нет.
-        frames = wait_frames(event, 1, limit=20.0)
+        # машине, под нагрузкой прогона дольше). Ждём по приходу кадра, а не по часам:
+        # предел 20 с под нагрузкой не выдерживала сама сборка (F13 реестра плана 21).
+        # Ждать очередного опроса из страницы при этом не надо — его и нет.
+        frames = wait_frames(event, 1)
         assert frames, f"первый кадр не пришёл: {event['errors']}"
         assert event["headers"]["content-type"].startswith("text/event-stream")
         first = frames[0]
@@ -534,16 +581,20 @@ def test_events_stream_rebuilds_at_most_once_per_window(server, monkeypatch):
     превращался в непрерывную очередь сборок и панель переставала отвечать.
     """
     monkeypatch.setattr(ui_server, "EVENTS_MIN_BUILD", 3.0)
+    # Время жизни потока в тесте снято: предмет проверки — окно пересборки, а не
+    # `EVENTS_MAX_SECONDS`. С 25 с под нагрузкой вторая сборка (три запуска движка) в срок
+    # не укладывалась и тест краснел не по делу (F13 реестра плана 21).
+    monkeypatch.setattr(ui_server, "EVENTS_MAX_SECONDS", 600.0)
     calls = engine_counter(monkeypatch)
     event = open_events(server["url"] + "/api/events?plan=1")
     try:
-        assert wait_frames(event, 1, limit=20.0), f"первый кадр не пришёл: {event['errors']}"
+        assert wait_frames(event, 1), f"первый кадр не пришёл: {event['errors']}"
         stop = server["root"] / ".pipeline" / "state" / "plan_1_stop.json"
         for reason in ("первый", "второй", "третий"):     # окно не истекло — пересборка одна
-            stop.write_text(json.dumps({"kind": "owner", "reason": reason}, ensure_ascii=False),
-                            encoding="utf-8")
+            write_atomic(stop, json.dumps({"kind": "owner", "reason": reason},
+                                          ensure_ascii=False))
             time.sleep(0.2)
-        pushed = wait_event_frame(event, lambda frame: frame["stop"] is True, limit=20.0)
+        pushed = wait_event_frame(event, lambda frame: frame["stop"] is True)
         assert pushed is not None, f"кадр со стоп-флагом не пришёл: {event['errors']}"
         assert len(calls) == 6, f"залп правок дал {len(calls)} запусков движка вместо шести"
     finally:
@@ -552,16 +603,25 @@ def test_events_stream_rebuilds_at_most_once_per_window(server, monkeypatch):
 
 @pytest.mark.slow
 def test_events_stream_pushes_on_change(server, monkeypatch):
+    """Поток шлёт кадр на изменение файла — без опроса из страницы.
+
+    Ожидание кадра событийное (будит читатель), а не по часам: предел 20 с под нагрузкой
+    прогона не выдерживала сама сборка снимка (F13 реестра плана 21). Срок жизни потока
+    в тесте снят по той же причине: вторая сборка не обязана укладываться в
+    `EVENTS_MAX_SECONDS`, её срок — предмет отдельного правила, а не этого теста.
+    """
+    monkeypatch.setattr(ui_server, "EVENTS_MAX_SECONDS", 600.0)
     calls = engine_counter(monkeypatch)
     event = open_events(server["url"] + "/api/events?plan=1")
     try:
-        assert wait_frames(event, 1, limit=20.0), f"первый кадр не пришёл: {event['errors']}"
-        (server["root"] / ".pipeline" / "state" / "plan_1_stop.json").write_text(
-            json.dumps({"kind": "owner", "reason": "тест"}, ensure_ascii=False),
-            encoding="utf-8")
-        frames = wait_frames(event, 2, limit=15.0)
+        assert wait_frames(event, 1), f"первый кадр не пришёл: {event['errors']}"
+        # `os.replace`, а не голый `write_text`: промежуточное «файл создан пустым» давало
+        # второй отпечаток, то есть вторую пересборку и случайный счёт запусков движка.
+        write_atomic(server["root"] / ".pipeline" / "state" / "plan_1_stop.json",
+                     json.dumps({"kind": "owner", "reason": "тест"}, ensure_ascii=False))
+        frames = wait_frames(event, 2)
         assert len(frames) >= 2, f"кадр на изменение не пришёл: {event['errors']}"
-        pushed = wait_event_frame(event, lambda frame: frame["stop"] is True, limit=15.0)
+        pushed = wait_event_frame(event, lambda frame: frame["stop"] is True)
         assert pushed is not None, f"кадр со стоп-флагом не пришёл: {event['errors']}"
         assert len(calls) == 6                  # ровно одна пересборка, без опроса из страницы
     finally:
@@ -569,17 +629,23 @@ def test_events_stream_pushes_on_change(server, monkeypatch):
 
 
 @pytest.mark.slow
-def test_tick_pushes_event_with_new_card(server):
+def test_tick_pushes_event_with_new_card(server, monkeypatch):
+    """Кадр после Тика несёт новую карточку — без опроса из страницы.
+
+    Срок жизни потока в тесте снят: кадр после Тика — это ещё одна полная сборка снимка,
+    и в `EVENTS_MAX_SECONDS` = 25 с она под нагрузкой не укладывалась (F13 реестра плана 21).
+    """
+    monkeypatch.setattr(ui_server, "EVENTS_MAX_SECONDS", 600.0)
     event = open_events(server["url"] + "/api/events?plan=1")
     try:
-        assert wait_frames(event, 1, limit=20.0), f"первый кадр не пришёл: {event['errors']}"
+        assert wait_frames(event, 1), f"первый кадр не пришёл: {event['errors']}"
         status, data = post(server["url"], {"action": "tick", "plan": "1"})
         assert status == 200 and data["ok"]
-        frames = wait_frames(event, 2, limit=15.0)
+        frames = wait_frames(event, 2)
         assert len(frames) >= 2, f"кадр после Тика не пришёл: {event['errors']}"
         pushed = wait_event_frame(
             event, lambda frame: "planloop:1:S1:prompt" in
-            [c["idempotency_key"] for c in frame["cards"]], limit=20.0)
+            [c["idempotency_key"] for c in frame["cards"]])
         assert pushed is not None, f"кадр с новой карточкой не пришёл: {event['errors']}"
     finally:
         close_events(event)

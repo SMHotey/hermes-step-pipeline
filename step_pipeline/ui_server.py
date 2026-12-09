@@ -1336,16 +1336,20 @@ def _seconds_text(seconds: float) -> str:
     return f"{total} с"
 
 
-def _proof_when(root: Path, plan_id: str, step_id: str) -> str:
-    """Когда был прогон: mtime свежайшего доказательства — в доказательстве времени нет."""
-    folder = proj.state_dir(root) / "runs"
-    prefix = f"plan-{plan_id}-{str(step_id).upper()}-"
+def _proof_when(root: Path, plan_id: str, step_id: str, sha: str) -> str:
+    """Когда был прогон: mtime того самого файла, из которого взяты числа (F3).
+
+    Второго обхода `.pipeline/state/runs` нет: имя доказательства — `plan-{план}-{шаг}-{sha}`
+    (полный sha), и путь строится по sha, уже прочитанному `snap._step_runs`. Два обхода
+    давали бы разный файл, если между ними появился новый прогон.
+    """
+    sha = str(sha or "")
+    if not sha:
+        return ""
+    path = (proj.state_dir(root) / "runs"
+            / f"plan-{plan_id}-{str(step_id).upper()}-{sha}.json")
     try:
-        files = sorted((path for path in folder.glob(f"{prefix}*.json")),
-                       key=lambda path: path.stat().st_mtime, reverse=True)
-        if not files:
-            return ""
-        return time.strftime("%d.%m.%Y %H:%M", time.localtime(files[0].stat().st_mtime))
+        return time.strftime("%d.%m.%Y %H:%M", time.localtime(path.stat().st_mtime))
     except OSError:
         return ""
 
@@ -1368,14 +1372,22 @@ def _build_view(root: Path, plan_id: str, step_id: str) -> dict:
     view.update(found=True, step=str(step_id), sha=str(proof.get("sha") or ""),
                 total=total, green=green, seconds=seconds,
                 text=f"Прогоны: {green}/{total}, {_seconds_text(seconds)}" if total else "",
-                when=_proof_when(root, plan_id, step_id))
+                when=_proof_when(root, plan_id, step_id, str(proof.get("sha") or "")))
     return view
 
 
 def _novice_empty(view: dict, reason: str) -> dict:
-    """Пустое состояние — не ошибка (Д6): план, шаг и объяснение отсутствуют честно."""
+    """Пустое состояние — не ошибка (Д6): план, шаг и объяснение отсутствуют честно.
+
+    Отмена здесь не наследует расчёт по принятому плану (§6.3, F1 реестра шага 21-S6):
+    при пустом состоянии (нет брифа, нет плана, все шаги закрыты) отменять нечего, и
+    `undo.available` обязан быть `False` с причиной, а не `True` с командой.
+    """
     view.update(empty=True, reason=str(reason), plan=None, step=None, explain=None)
     view["build"] = _empty_build()
+    plan_id = str((view.get("undo") or {}).get("plan") or "")
+    view["undo"] = {"plan": plan_id, "available": False, "reason": str(reason),
+                    "command": ""}
     return view
 
 

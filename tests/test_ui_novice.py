@@ -13,11 +13,13 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -77,6 +79,23 @@ DRAFT21 = PLAN21.replace(
 
 SHA = "a" * 40
 
+#: Время прогона в стенде: фиксированный mtime файла доказательства (07.12.2026 09:15 по
+#: часам машины прогона). Отметка считается из того же текста через `time.mktime`, поэтому
+#: в любом часовом поясе `when` в ответе обязан совпасть с этой строкой: он приходит из
+#: mtime файла, а не из часов панели. «Сейчас» в этом месте давало мигание на границе
+#: минуты — проверка «когда» переставала быть проверкой.
+RUN_WHEN_TEXT = "07.12.2026 09:15"
+
+
+def _stamp(text: str) -> float:
+    """Отметка времени из текста «ДД.ММ.ГГГГ ЧЧ:ММ» по часам машины прогона.
+
+    Текст и отметка — одно и то же время: `_proof_when` печатает mtime через
+    `time.localtime`, поэтому круговой переход текст → отметка → текст точен в любом
+    часовом поясе, а проверка «когда» перестаёт зависеть от часов в момент прогона.
+    """
+    return time.mktime(time.strptime(text, "%d.%m.%Y %H:%M"))
+
 SCRIPT_RE = re.compile(r"<script(?![^>]*\bsrc=)[^>]*>(?P<body>.*?)</script>", re.S)
 
 
@@ -121,11 +140,14 @@ def _write_brief(root: Path) -> Path:
 
 
 def _configure(root: Path, *, auto_accept: bool = True,
-               driven: list[str] | None = None) -> None:
+               driven: list[str] | None = None, undo_hours: int | None = None) -> None:
     """Ключи `novice` и ведение в `pipeline.json` стенда."""
     path = root / "pipeline.json"
     data = json.loads(path.read_text(encoding="utf-8"))
-    data["novice"] = {"auto_accept": auto_accept}
+    novice_cfg: dict[str, object] = {"auto_accept": auto_accept}
+    if undo_hours is not None:
+        novice_cfg["undo_hours"] = undo_hours
+    data["novice"] = novice_cfg
     if driven is not None:
         data["driven_plans"] = driven
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -139,16 +161,22 @@ def _write_draft(root: Path) -> Path:
     return path
 
 
-def _write_proof(root: Path, step: str = "S1", *, total: int = 1, green: int = 1,
-                 seconds: float = 3.2) -> Path:
-    """Доказательство прогона стража: имя `plan-21-<шаг>-<sha>.json`."""
+def _write_proof(root: Path, step: str = "S1", *, sha: str = SHA, total: int = 1,
+                 green: int = 1, seconds: float = 3.2,
+                 when: str = RUN_WHEN_TEXT) -> Path:
+    """Доказательство прогона стража: имя `plan-21-<шаг>-<sha>.json`.
+
+    mtime файла ставится на `when`: строка «когда» в ответе панели читается из mtime
+    файла, и вписанная отметка делает её проверяемой, а не «непустой».
+    """
     folder = root / ".pipeline" / "state" / "runs"
     folder.mkdir(parents=True, exist_ok=True)
-    path = folder / f"plan-21-{step}-{SHA}.json"
+    path = folder / f"plan-21-{step}-{sha}.json"
     path.write_text(json.dumps({
-        "sha": SHA, "total": total, "green": green, "seconds": seconds,
+        "sha": sha, "total": total, "green": green, "seconds": seconds,
         "runs": [{"command": "python -m pytest", "outcome": "green", "seconds": seconds}],
     }, ensure_ascii=False), encoding="utf-8")
+    os.utime(path, (_stamp(when), _stamp(when)))
     return path
 
 
@@ -256,18 +284,31 @@ def test_api_novice_returns_step_explain_build_and_journal(tmp_path, panel):
     assert data["step"]["owner"] == "pipeline"
     assert tuple(data["explain"]) == novice.EXPLAIN_KEYS
     assert all(value.strip() for value in data["explain"].values())
+    # Подписи строк — часть ответа, которым вкладка подписывает четыре строки: без них
+    # `renderNovice` печатал бы сырые ключи вместо «что делаем» и «чем проверим».
+    assert set(data["labels"]) >= set(novice.EXPLAIN_KEYS)
+    assert all(str(value).strip() for value in data["labels"].values())
     assert data["build"]["green"] == 1 and data["build"]["total"] == 1
     assert data["build"]["text"].startswith("Прогоны: 1/1")
-    assert data["build"]["when"]
+    # «Когда» приходит из mtime файла доказательства — сверим с тем, что сами поставили.
+    assert data["build"]["when"] == RUN_WHEN_TEXT
     assert len(data["journal"]["rows"]) == 2
     assert data["journal"]["columns"] == list(novice.DECISION_COLUMNS)
     assert data["undo"]["plan"] == "21"
 
 
 def test_api_novice_empty_without_brief(tmp_path, panel):
-    """Т4: без брифа — пустое состояние с причиной, а не ошибка."""
+    """Т4: без брифа — пустое состояние с причиной, а не ошибка.
+
+    F1 реестра шага: план УТВЕРЖДЁН, а брифа нет — отмена в пустом состоянии обязана быть
+    недоступной (`undo.available is False`, причина непустая, команды нет). Прежняя проверка
+    шла на непринятом плане, где `available` ложно само собой, и этот край не держала.
+    """
     root = install_project(tmp_path / "ui-project", board="uiboard")
-    _write_plan(root)
+    _configure(root, auto_accept=True, driven=["1"])
+    _write_draft(root)
+    accepted = novice.accept(root, "21")
+    assert accepted["ok"] is True and accepted["status"] == "approved"
     server = panel(root)
 
     code, data = _get(server["url"] + "/api/novice?plan=21")
@@ -277,6 +318,30 @@ def test_api_novice_empty_without_brief(tmp_path, panel):
     assert data["step"] is None and data["plan"] is None and data["explain"] is None
     assert data["build"]["found"] is False
     assert data["undo"]["available"] is False
+    assert data["undo"]["reason"]
+    assert data["undo"]["command"] == ""
+
+
+def test_build_status_takes_newest_proof(tmp_path, panel):
+    """Статус сборки: числа и время — из свежайшего доказательства, порядок файлов не влияет.
+
+    Два прогона шага S1 (старый 1/1 и свежий 2/2) с ВПИСАННЫМИ отметками: ответ обязан взять
+    числа свежего файла и время ЕГО файла. Проверка не смотрит на часы машины и на порядок
+    обхода каталога — обе отметки заданы заранее.
+    """
+    root = install_project(tmp_path / "ui-project", board="uiboard")
+    _write_brief(root)
+    _write_plan(root)
+    _write_proof(root, sha="b" * 40, total=1, green=1, seconds=3.2, when="01.12.2026 09:30")
+    _write_proof(root, sha="a" * 40, total=2, green=2, seconds=4.5, when="01.12.2026 10:30")
+    server = panel(root)
+
+    code, data = _get(server["url"] + "/api/novice?plan=21")
+    assert code == 200 and data["ok"] is True and data["empty"] is False
+    assert data["build"]["sha"] == "a" * 40
+    assert data["build"]["total"] == 2 and data["build"]["green"] == 2
+    assert data["build"]["when"] == "01.12.2026 10:30"
+    assert data["build"]["text"].startswith("Прогоны: 2/2")
 
 
 def test_journal_reads_and_tolerates_garbage(tmp_path, panel):
@@ -349,6 +414,29 @@ def test_undo_refuses_honestly(tmp_path, panel):
     assert after == before
 
 
+def test_undo_button_and_command_share_one_window(tmp_path):
+    """F2 реестра шага: кнопка (`undo_status`) и команда (`undo`) считают окно одинаково.
+
+    Окно — 1 ч, запись утверждения состарена на 2 ч: и кнопка, и команда говорят «истекло»,
+    и команды у кнопки нет. Второй расчёт окна рядом с `undo` дал бы «кнопка разрешает,
+    команда отказывает» — правка одного места молча расходилась бы с другим.
+    """
+    root = install_project(tmp_path / "ui-project", board="uiboard")
+    _configure(root, auto_accept=True, driven=["1"], undo_hours=1)
+    _write_draft(root)
+    assert novice.accept(root, "21")["status"] == "approved"
+    approval = Path(plan_accept.approval_file(root, "21"))
+    record = json.loads(approval.read_text(encoding="utf-8"))
+    record["review_reset_at"] = int(time.time()) - 2 * 3600
+    approval.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    status = novice.undo_status(root, "21")
+    assert status["available"] is False
+    assert "окно отмены" in status["reason"] and status["command"] == ""
+    refused = novice.undo(root, "21")
+    assert refused["ok"] is False and refused["status"] == "expired"
+
+
 # ───────────────────────── вкладка и встроенный JS (Т8–Т9) ─────────────────────────
 
 def test_novice_tab_is_in_place():
@@ -364,6 +452,13 @@ def test_novice_tab_is_in_place():
     assert "loadNovice()" in body
     labels = page.split("function actionLabel(action)", 1)[1].split("\n}", 1)[0]
     assert "novice_undo" in labels
+    # Кнопка отмены — не картинка: она привязана к обработчику, а обработчик зовёт то же
+    # действие панели (`novice_undo`), что Т6 дёргает по HTTP. Номер плана берётся из
+    # `dataset.plan`, который заполняет `renderNovice` из ответа `/api/novice`.
+    undo = page.split("function undoNovice()", 1)[1].split("\n}", 1)[0]
+    assert 'act("novice_undo"' in undo
+    assert "dataset.plan" in undo
+    assert '$("novice-undo").addEventListener("click", undoNovice)' in page
     overview = page.index('data-tab="overview"')
     mentor = page.index('data-tab="novice"')
     plans = page.index('data-tab="plans"')
