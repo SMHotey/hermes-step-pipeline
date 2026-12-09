@@ -1553,6 +1553,9 @@ F01_ALLOWED_PREFIXES = ("docs/", "tests/")
 F01_ALLOWED_FILES = ("CHANGELOG.md", "step_pipeline/plugin.yaml")
 #: Заголовок блока машинных проверок в карточках правок и ревью (S4, D6).
 MACHINE_CHECKS_HEADER = "МАШИННЫЕ ПРОВЕРКИ КОДОВ (гейт)"
+#: Предел имён файлов вне постановки в хвосте объёма журнала (план 22, S3, D3):
+#: больше — первые пять и остаток числом.
+JOURNAL_SCOPE_NAMES = 5
 
 
 def commit_files(p: Paths, sha: str) -> list[str]:
@@ -1615,6 +1618,41 @@ def step_file_offenders(p: Paths, step: dict, sha: str) -> list[str]:
             continue
         offenders.append(path)
     return offenders
+
+
+def _declared_covers(path: str, declared: list[str]) -> bool:
+    """Путь закрыт объявленным файлом шага: сам файл или вложенный в объявленный каталог.
+
+    Строже правила F01 (`_f01_allowed`): белого списка D7 здесь нет — `docs/`, `tests/`,
+    `CHANGELOG.md` и `step_pipeline/plugin.yaml` не закрывают ничего автоматически.
+    """
+    return any(path == item or path.startswith(item.rstrip("/") + "/") for item in declared)
+
+
+def journal_scope_tail(p: Paths, step: dict, sha: str) -> str:
+    """Хвост объёма для четвёртой колонки журнала: что шаг реально тронул (план 22, S3).
+
+    Три вида при читаемом коммите (`N` — файлов коммита, `k` — вне пункта «Файл:»):
+
+    - `k = 0`: `объём: 7 файлов (вне постановки: 0)`
+    - `k` от 1 до `JOURNAL_SCOPE_NAMES`: `объём: 7 файлов (вне постановки: 2: a.py, b.py)`
+    - `k` больше предела: первые пять имён и остаток числом — `…, ещё 2`
+
+    `объём: неизвестен` — три случая, и закрытие от них не падает: пустой sha, пустой
+    список файлов коммита (нечитаемый коммит, сбой git) и шаг без объявленных файлов.
+    Исключений наружу не летит: `commit_files` уже возвращает пустой список вместо падения.
+    """
+    declared = _f01_declared(step)
+    files = commit_files(p, sha)
+    if not str(sha or "").strip() or not files or not declared:
+        return "объём: неизвестен"
+    outside = [path for path in files if not _declared_covers(path, declared)]
+    if not outside:
+        return f"объём: {len(files)} файлов (вне постановки: 0)"
+    shown = outside[:JOURNAL_SCOPE_NAMES]
+    rest = len(outside) - len(shown)
+    names = ", ".join(shown) + (f", ещё {rest}" if rest else "")
+    return f"объём: {len(files)} файлов (вне постановки: {len(outside)}: {names})"
 
 
 def _one_line(text, limit: int) -> str:
@@ -4590,6 +4628,9 @@ def review_card_body(p: Paths, step: dict, attempt: int, report_rel: str,
         "  со статусом `не блокирует`; круга правок она не открывает.",
         "- Судят открытые строки и дифф правок: открытая строка держит шаг сильнее вердикта",
         "  отчёта, APPROVE с открытой строкой шаг не закроет.",
+        "- Объём шага страж назовёт сам в строке журнала при закрытии (`объём: N файлов "
+        "(вне постановки: k)`); F01 заводится только по файлам вне объявленных и вне белого",
+        "  списка D7 (`gate.py::step_file_offenders`), а по объёму — не заводить.",
         "РЕЕСТР СЕЙЧАС",
         *step_registry_lines(p, step),
         "",
@@ -11630,8 +11671,8 @@ def run_gate(p: Paths, execute: bool = True, create_card=_create_card,
                 return result
         remarks = int(decision.get("remarks") or 0)
         added = append_journal_row(p, step["id"], step["title"], commit,
-                                   _evidence(p, verdict, remarks, step["id"],
-                                             runs_only=runs_only, risk=risk))
+                                   f"{_evidence(p, verdict, remarks, step['id'], runs_only=runs_only, risk=risk)}; "
+                                   f"{journal_scope_tail(p, step, commit)}")
         if added and remarks:
             # Замечания не теряются (13-S1, §4.3): строки реестра — ПОСЛЕ журнала (он —
             # единственное доказательство закрытия) и ДО коммита (реестр входит в тот же

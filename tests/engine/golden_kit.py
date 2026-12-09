@@ -42,6 +42,11 @@ CARD_ID_RE = re.compile(r"\bt_[0-9a-f]{6,}\b")
 # менялись бы от машины к машине, и golden краснел бы на исправном коде — маскируются
 # длительность и её единица, а счётчик N/M остаётся контрактом.
 RUNS_SECONDS_RE = re.compile(r"(Прогоны: \d+/\d+), (?:\d+ мин )?\d+ с")
+# Хвост объёма в строке журнала (`объём: 7 файлов (вне постановки: 2: a.py, b.py)`) считается
+# по составу стенда: в его коммит попадают все модули `config.ENGINE_FILES`, и замороженное
+# число краснело бы эталоны от любой правки этого списка. Маскируется весь числовой хвост;
+# текст `объём: неизвестен` остаётся как есть — он от состава стенда не зависит.
+JOURNAL_SCOPE_RE = re.compile(r"объём: \d+ файлов \(вне постановки: [^)]*\)")
 
 
 def load_case(case_dir: Path) -> dict:
@@ -230,6 +235,7 @@ def _normalize(text: object, root: Path) -> str:
     value = value.replace("\\", "/")
     value = CARD_ID_RE.sub("<card>", value)
     value = SHA_RE.sub("<sha>", value)
+    value = JOURNAL_SCOPE_RE.sub("<объём>", value)
     value = RUNS_SECONDS_RE.sub(r"\1, <сек>", value)
     value = RU_DATE_RE.sub("<date>", value)
     return DATE_RE.sub("<time>", value)
