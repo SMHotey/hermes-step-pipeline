@@ -1590,6 +1590,12 @@ def _capacity(root: Path, state: State) -> dict[str, Any] | None:
     per_assignee: dict[str, int] = {}
     for item in running:
         per_assignee[item["assignee"]] = per_assignee.get(item["assignee"], 0) + 1
+    # `queued` — все `ready`-карточки профиля, а не только попавшие в очередь: карточка со
+    # свободным слотом ждёт тика диспетчера, и это тоже ожидание (19-S6). Считается до
+    # развилки `continue` ниже, `slot_waiting` — уже после неё.
+    queued_by: dict[str, int] = {}
+    for item in ready:
+        queued_by[item["assignee"]] = queued_by.get(item["assignee"], 0) + 1
     queue: list[dict[str, Any]] = []
     for item in ready:
         if occupied >= limits["limit"]:
@@ -1599,7 +1605,20 @@ def _capacity(root: Path, state: State) -> dict[str, Any] | None:
         else:
             continue    # слот есть: карточка ждёт тика диспетчера, а не лимита (D7)
         queue.append({**item, "reason": reason})
-    return {**limits, "occupied": occupied, "running": running, "queue": queue}
+    # Сводка по профилям — для строк ролей панели (19-S6). Существующие поля (`running`,
+    # `queue`, `occupied`) не меняются: их проверяют тесты ёмкости.
+    slot_by: dict[str, int] = {}
+    reason_by: dict[str, str] = {}
+    for item in queue:
+        slot_by[item["assignee"]] = slot_by.get(item["assignee"], 0) + 1
+        reason_by.setdefault(item["assignee"], item["reason"])
+    by_assignee = {
+        name: {"running": per_assignee.get(name, 0), "queued": queued_by.get(name, 0),
+               "slot_waiting": slot_by.get(name, 0), "queue_reason": reason_by.get(name, "")}
+        for name in sorted(set(per_assignee) | set(queued_by))
+    }
+    return {**limits, "occupied": occupied, "running": running, "queue": queue,
+            "by_assignee": by_assignee}
 
 
 def _plans_queue(plans: list[dict]) -> dict[str, Any]:
@@ -1639,7 +1658,40 @@ def _missing_snapshot(state: State) -> dict:
             "telegram": {"enabled": False, "chat": ""},
             "preview": state.preview, "plans": [], "plan": None, "package": None,
             "decision": None, "status": "", "metrics": {}, "cycle": {}, "cards": [], "journal": [],
+            # Строки ролей (19-S6): у проекта без конвейера их нет, но ключ обязан быть —
+            # страница получает ту же форму, что и у нормального снимка, и не угадывает.
+            "roles": [],
             "errors": [f"конвейер не установлен в проект: нет {root / '.pipeline' / 'gate.py'}"]}
+
+
+def _roles_with_capacity(data: dict, state: "State") -> None:
+    """Влить занятость профилей в строки ролей снимка (19-S6).
+
+    `snapshot()` отдаёт мелкую копию: строки ролей в ней — те же словари, что в кэше
+    снимка. Поэтому копируется каждая строка, иначе занятость текущего кадра записалась
+    бы в кэш и пережила следующий. Ёмкость не читается — четыре поля `null` и причина:
+    ноль означал бы «профиль свободен», а это утверждение, которого нет.
+    """
+    rows = [dict(row) for row in data.get("roles") or []]
+    data["roles"] = rows
+    if not rows:
+        return
+    preview = bool(getattr(state, "preview", False))
+    capacity = None if preview else _capacity(Path(state.project), state)
+    stats = (capacity or {}).get("by_assignee") or {}
+    for row in rows:
+        if capacity is None:
+            row.update({"running": None, "queued": None, "slot_waiting": None,
+                        "queue_reason": None})
+            if not preview:
+                reason = "ёмкость борды не читается: занятость неизвестна"
+                row["note"] = f"{row['note']}; {reason}" if row.get("note") else reason
+            continue
+        item = stats.get(str(row.get("profile") or "")) or {}
+        row["running"] = int(item.get("running") or 0)
+        row["queued"] = int(item.get("queued") or 0)
+        row["slot_waiting"] = int(item.get("slot_waiting") or 0)
+        row["queue_reason"] = str(item.get("queue_reason") or "")
 
 
 # ───────────────────── уведомления панели (план 3 S10) ─────────────────────
@@ -2624,6 +2676,9 @@ class Handler(BaseHTTPRequestHandler):
         # копируется, иначе правка ушла бы в кэш снимка.
         data["overview"] = dict(data.get("overview") or {})
         data["overview"]["checks"] = checks_summary(state)
+        # Занятость профилей — в строки ролей (19-S6): счётчики берутся у ёмкости борды,
+        # страница их не досчитывает, а кэш снимка не мутируется (строки копируются).
+        _roles_with_capacity(data, state)
         data["log"] = state.tail()
         data["plan_mode"] = plan_mode.read_mode(state.project)
         data["installed"] = _installed(state.project)

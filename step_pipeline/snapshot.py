@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import re
 import sqlite3
 import subprocess
@@ -410,6 +411,21 @@ def fingerprint(root: Path, plan: str | None = None, preview: bool = False,
     # Статус раскатки движка (S8B) читается из реестра профиля, поэтому его `stat` входит
     # в отпечаток: иначе панель отдала бы статус прошлого жеста до истечения CACHE_TTL.
     entries.append(_stat_entry("registry", proj.projects_file()))
+    # Конфиги ролей (19-S6): доверие и ключ провайдера читаются из `profiles/ИМЯ/config.yaml`,
+    # поэтому `hermes -p reviewer skills trust` обязан поднимать отпечаток — иначе панель
+    # показывала бы прошлое доверие до истечения SNAPSHOT_MAX_AGE. Берутся профили, которые
+    # называет `pipeline.json` (значения `profiles` и `routing`), а не все на машине: `stat`
+    # без чтения содержимого, как остальные источники.
+    names: set[str] = set()
+    raw_profiles = cfg.get("profiles")
+    if isinstance(raw_profiles, dict):
+        names.update(str(value).strip() for value in raw_profiles.values() if str(value).strip())
+    raw_routing = cfg.get("routing")
+    if isinstance(raw_routing, dict):
+        names.update(str(value).strip() for value in raw_routing.values()
+                     if isinstance(value, str) and value.strip())
+    for name in sorted(names):
+        entries.append(_stat_entry("profile:" + name, proj.profile_dir(name) / "config.yaml"))
     entries.extend([
         ("key:root", str(root), 0),
         ("key:plan", str(plan or ""), 0),
@@ -729,6 +745,134 @@ def _engine_parts() -> tuple[Any, Any, Any] | None:
     except ImportError:  # pragma: no cover - движка рядом нет: отказ не собирается
         return None
     return engine_config, engine_gate, engine_registry
+
+
+#: Строки раздела «Роли» (план 19, S6): метка шага и подпись по-русски. Порядок —
+#: контракт шага, страница и тест сверяют его как есть. Метка шага не является ключом
+#: вида карточки движка (`gate.PLAN_REVIEW_KEY` = `planreview`): это слово для таблицы.
+ROLE_KINDS = (
+    ("step", "Исполнение шага и правки"),
+    ("prompt", "Постановка шага и переписывание"),
+    ("review", "Ревью шага и постановки"),
+    ("scout", "Разведка"),
+    ("plan_review", "Ревью плана"),
+    ("plan_fix", "Правка плана"),
+)
+ROLE_PREVIEW_NOTE = "предпросмотр — только чтение: доверие и ключ профиля не проверяются"
+
+#: Замок подмены окружения на время чтения конфигурации в предпросмотре: `os.environ`
+#: общий на процесс, а панель обслуживает запросы в потоках.
+_ASSUME_DEFAULTS_LOCK = threading.Lock()
+
+
+def _engine_config_load(engine_config: Any, root: Path, preview: bool) -> Any:
+    """Конфигурация проекта для строк ролей; в предпросмотре — с умолчаниями движка.
+
+    Обычный путь — `config.load(root)`. Предпросмотр показывает проект, которого может
+    не быть на диске: файла `pipeline.json` там нет, и движок читает умолчания только
+    по переменной окружения `PIPELINE_ASSUME_DEFAULTS` — так же поступает панель,
+    запуская движок подпроцессом. Переменная возвращается в прежнее значение сразу,
+    иначе соседний запрос увидел бы умолчания вместо конфигурации проекта.
+    """
+    if not preview or (Path(root) / proj.MARKER).is_file():
+        return engine_config.load(root)
+    with _ASSUME_DEFAULTS_LOCK:
+        previous = os.environ.get("PIPELINE_ASSUME_DEFAULTS")
+        os.environ["PIPELINE_ASSUME_DEFAULTS"] = "1"
+        try:
+            return engine_config.load(root)
+        finally:
+            if previous is None:
+                os.environ.pop("PIPELINE_ASSUME_DEFAULTS", None)
+            else:
+                os.environ["PIPELINE_ASSUME_DEFAULTS"] = previous
+
+
+def _role_access(profile: str, root: Path, preview: bool) -> dict:
+    """Доверие проекту и ключ провайдера для строки роли — тремя различимыми формами.
+
+    `True`/`False` — проверено; `None` — не проверялось (предпросмотр или профиля нет
+    на машине), причина в `note`. Выдуманного `False` нет: «не доверен» и «не
+    проверяли» — разные вещи, и страница показывает их по-разному.
+    """
+    if not profile:
+        return {"trusted": None, "trust_command": "", "has_key": None, "provider": "",
+                "note": "профиль не определён — доверие и ключ не проверялись"}
+    command = f'hermes -p {profile} skills trust "{Path(root)}"'
+    if preview:
+        return {"trusted": None, "trust_command": command, "has_key": None,
+                "provider": "", "note": ROLE_PREVIEW_NOTE}
+    try:  # ленивый импорт: мастер тянет за собой движок, панели он нужен только здесь
+        from . import setup_flow
+    except ImportError:  # pragma: no cover - ручной запуск файлом
+        import setup_flow  # type: ignore[no-redef]
+    try:
+        config_path = proj.profile_dir(profile) / "config.yaml"
+    except Exception as exc:                                    # noqa: BLE001 - показываем в UI
+        return {"trusted": None, "trust_command": command, "has_key": None, "provider": "",
+                "note": f"каталог профилей не читается: {exc}"}
+    if not config_path.is_file():
+        return {"trusted": None, "trust_command": command, "has_key": None, "provider": "",
+                "note": f"профиля {profile} нет на машине — доверие и ключ не проверялись"}
+    has_key, provider = setup_flow.has_saved_credential(profile)
+    return {"trusted": setup_flow.is_project_trusted(profile, root), "trust_command": command,
+            "has_key": has_key, "provider": provider, "note": ""}
+
+
+def roles(root: Path, cfg: dict | None = None, preview: bool = False) -> tuple[list[dict], str]:
+    """Строки раздела «Роли»: шесть видов карточек — профиль, скиллы, лимит, доступ.
+
+    Правила роль→профиль, скиллы и лимиты берутся у движка плагина (`config` и `gate`),
+    а не переписываются здесь: второй экземпляр карты молча разошёлся бы со стражем.
+    Доверие и ключ провайдера читает `setup_flow` — панель только показывает.
+
+    Возвращает `(строки, причина)`: причина непустая — строк нет, и снимок кладёт её
+    в `errors`, а не падает. Поле `kind` — метка шага для таблицы; `routes` заполнено
+    только у шага (пары «предметка → профиль» из `routing`).
+    """
+    parts = _engine_parts()
+    if parts is None:
+        return [], "роли: движок плагина недоступен — строки ролей не собраны"
+    engine_config, engine_gate, _registry = parts
+    try:
+        engine_cfg = _engine_config_load(engine_config, root, preview)
+        routes = engine_config.routing_map(engine_cfg)
+    except engine_config.ConfigError as exc:
+        return [], f"роли: {exc}"
+    raw_cfg = cfg if isinstance(cfg, dict) else proj.read_config(root)
+    raw_profiles = raw_cfg.get("profiles") if isinstance(raw_cfg.get("profiles"), dict) else {}
+    declared = {str(value).strip() for value in raw_profiles.values() if str(value).strip()}
+    source = {
+        "step": (engine_cfg.driver, engine_cfg.step_skills, engine_cfg.step_runtime),
+        "prompt": (engine_cfg.prompter, engine_cfg.prompt_skills, engine_cfg.prompt_runtime),
+        "review": (engine_cfg.reviewer, engine_cfg.review_skills, engine_cfg.review_runtime),
+        "scout": (engine_gate.scout_profile(engine_cfg), engine_gate.scout_skills(engine_cfg),
+                  engine_gate.scout_runtime(engine_cfg)),
+        "plan_review": (engine_gate.plan_review_profile(engine_cfg),
+                        engine_gate.plan_review_skills(engine_cfg),
+                        engine_gate.plan_review_runtime(engine_cfg)),
+        "plan_fix": (engine_gate.plan_fix_profile(engine_cfg),
+                     engine_gate.plan_fix_skills(engine_cfg),
+                     engine_gate.plan_fix_runtime(engine_cfg)),
+    }
+    rows: list[dict] = []
+    for kind, title in ROLE_KINDS:
+        profile, skills, limit = source[kind]
+        profile = str(profile or "")
+        skill_list = [str(item) for item in skills or ()]
+        rows.append({
+            "kind": kind,
+            "title": title,
+            "profile": profile,
+            "declared": profile in declared,
+            "routes": ([{"area": str(area), "profile": str(target)}
+                        for area, target in routes.items()] if kind == "step" else []),
+            "skills": skill_list,
+            "limit": str(limit or ""),
+            "budget": dict(engine_cfg.budgets.get(kind) or {}),
+            **_role_access(profile, Path(root), preview),
+        })
+    return rows, ""
 
 
 def tick_refusal(root: Path, plan_id: str) -> str | None:
@@ -1856,7 +2000,17 @@ def _build_snapshot(root: Path, plan: str | None, preview: bool, board: str | No
         "cards": cards(proj.board_db(root, board)),
         "journal": [],
         "errors": [],
+        "roles": [],
     }
+    # Строки ролей (19-S6): шесть видов карточек с профилем, скиллами, лимитом и доступом.
+    # Правила берёт движок плагина; недоступный движок или битый конфиг роняют не снимок,
+    # а только этот раздел — причина строкой в `errors`.
+    try:
+        out["roles"], roles_error = roles(root, cfg, preview)
+        if roles_error:
+            out["errors"].append(roles_error)
+    except Exception as exc:                                    # noqa: BLE001 - показываем в UI
+        out["errors"].append(f"роли: {exc}")
     try:
         out["plans"] = _plans_rows(root, preview, engine_dir, extra_env)
     except Exception as exc:                                    # noqa: BLE001 - показываем в UI

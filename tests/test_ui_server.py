@@ -2508,6 +2508,179 @@ def test_capacity_falls_back_to_defaults(tmp_path: Path, hermes_stub: Path,
     assert "по умолчанию" in html
 
 
+# ───────────────────── роли панели (план 19, S6) ─────────────────────
+
+ROLE_ORDER = ["step", "prompt", "review", "scout", "plan_review", "plan_fix"]
+
+
+def roles_by_kind(data: dict) -> dict:
+    """Строки `roles` снимка по метке вида карточки."""
+    return {row["kind"]: row for row in data.get("roles") or []}
+
+
+def write_profile(profile: str, text: str) -> Path:
+    """`config.yaml` профиля в изолированном home: живой профиль разработчика не тронется."""
+    path = project.profile_dir(profile) / "config.yaml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_roles_snapshot_has_six_rows(server):
+    """C1: шесть строк в фиксированном порядке, профили и скиллы — от движка."""
+    status, data = get(server["url"] + "/api/snapshot")
+    assert status == 200
+    roles = data["roles"]
+    assert [row["kind"] for row in roles] == ROLE_ORDER
+    assert roles[0]["profile"] == "demo"        # водитель фикстуры
+    for row in roles:
+        assert row["title"], row
+        assert row["profile"], row
+        assert row["skills"], row               # умолчания движка, а не пустой список
+        assert row["limit"], row
+        assert isinstance(row["trusted"], (bool, type(None)))
+        assert row["trust_command"].startswith("hermes -p ")
+    # Свод этапов пакета шага не переехал и не задвоился: ключ `roles` остался один.
+    source = (PLUGIN / "step_pipeline" / "snapshot.py").read_text(encoding="utf-8")
+    assert source.count('"roles": _plan_roles') == 1
+
+
+def test_roles_step_row_routes_to_profile(tmp_path: Path, hermes_stub: Path):
+    """C1: маршрут предметки виден в строке шага, пустой `routing` маршрутов не выдумывает."""
+    root = install_project(tmp_path / "alpha", board="uiboard")
+    config = json.loads((root / "pipeline.json").read_text(encoding="utf-8"))
+    config["routing"] = {"backend": "api"}
+    (root / "pipeline.json").write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
+    with running(root) as (url, _httpd):
+        _, data = get(url + "/api/snapshot")
+    rows = roles_by_kind(data)
+    assert rows["step"]["profile"] == "demo"
+    assert rows["step"]["routes"] == [{"area": "backend", "profile": "api"}]
+    for kind in ROLE_ORDER[1:]:
+        assert rows[kind]["routes"] == []
+
+
+def test_roles_marks_untrusted_profile(tmp_path: Path, hermes_stub: Path):
+    """C2: профиль без доверия — `trusted is False` и копируемая команда доверия."""
+    root = install_project(tmp_path / "alpha", board="uiboard")
+    write_profile("reviewer", "model:\n  provider: opencode-go\n")
+    with running(root) as (url, _httpd):
+        _, data = get(url + "/api/snapshot")
+    row = roles_by_kind(data)["review"]
+    assert row["profile"] == "reviewer"
+    assert row["trusted"] is False
+    assert row["trust_command"] == f'hermes -p reviewer skills trust "{root.resolve()}"'
+    assert row["has_key"] is False and row["provider"] == "opencode-go"
+    # Профиль проверялся: строки «профиля нет — не проверялись» в причине быть не должно
+    # (причиной может остаться только недоступная ёмкость борды).
+    assert "не проверялись" not in row["note"]
+
+
+def test_roles_missing_profile_reads_as_null(server):
+    """C2: профиля нет на машине — оба флага `null` и причина, а не выдуманный `False`."""
+    _, data = get(server["url"] + "/api/snapshot")
+    row = roles_by_kind(data)["step"]
+    assert row["profile"] == "demo"
+    assert row["trusted"] is None and row["has_key"] is None
+    assert "demo" in row["note"] and "не проверялись" in row["note"]
+
+
+def test_roles_preview_does_not_check_trust(tmp_path: Path, hermes_stub: Path):
+    """C2: предпросмотр доверие и ключ не проверяет — `null` даже у доверенного профиля."""
+    root = install_project(tmp_path / "alpha", board="uiboard")
+    write_profile("reviewer",
+                  "model:\n  provider: opencode-go\nskills:\n  trusted_project_dirs:\n"
+                  f'    - "{root.resolve()}"\n')
+    with running(root, preview=True) as (url, _httpd):
+        _, data = get(url + "/api/snapshot")
+    row = roles_by_kind(data)["review"]
+    assert data["preview"] is True
+    assert row["trusted"] is None and row["has_key"] is None
+    assert "предпросмотр — только чтение" in row["note"]
+
+
+def test_roles_capacity_counts_running_and_queue(tmp_path: Path, hermes_stub: Path,
+                                                isolated_hermes_home: Path):
+    """C3: `queued` и `slot_waiting` различимы — занятый профиль ждёт слота, свободный нет."""
+    first = install_project(tmp_path / "alpha", board="uiboard")
+    (isolated_hermes_home / "config.yaml").write_text(
+        "kanban:\n  max_in_progress: 6\n  max_in_progress_per_profile: 1\n",
+        encoding="utf-8")
+    now = int(time.time())
+    seed_tasks(hermes_stub, [
+        {"id": "run-review", "assignee": "reviewer", "worker_pid": 2001,
+         "last_heartbeat_at": now - 30, "started_at": now - 300,
+         "max_runtime_seconds": 1800},
+        {"id": "wait-review", "status": "ready", "assignee": "reviewer"},
+        {"id": "wait-prompter", "status": "ready", "assignee": "prompter"},
+    ])
+    with running(first) as (url, _httpd):
+        _, data = get(url + "/api/snapshot")
+    rows = roles_by_kind(data)
+    review = rows["review"]
+    assert review["running"] == 1 and review["queued"] == 1
+    assert review["slot_waiting"] == 1 and review["queue_reason"] == "профиль занят"
+    prompt = rows["prompt"]
+    assert prompt["running"] == 0 and prompt["queued"] == 1
+    assert prompt["slot_waiting"] == 0 and prompt["queue_reason"] == ""
+
+
+def test_roles_trust_shows_without_cache_wait(tmp_path: Path, hermes_stub: Path):
+    """C4: `skills trust` поднимает отпечаток — второй GET видит доверие без паузы."""
+    root = install_project(tmp_path / "alpha", board="uiboard")
+    path = write_profile("reviewer", "model:\n  provider: opencode-go\n")
+    with running(root) as (url, _httpd):
+        _, before = get(url + "/api/snapshot")
+        assert roles_by_kind(before)["review"]["trusted"] is False
+        path.write_text("model:\n  provider: opencode-go\nskills:\n  trusted_project_dirs:\n"
+                        f'    - "{root.resolve()}"\n', encoding="utf-8")
+        _, after = get(url + "/api/snapshot")
+    assert roles_by_kind(after)["review"]["trusted"] is True
+
+
+def test_roles_page_has_table_anchors():
+    """C5: якоря таблицы ролей и вызов отрисовки внутри «Обзора»."""
+    html = (PLUGIN / "step_pipeline" / "ui" / "index.html").read_text(encoding="utf-8")
+    for anchor in ('id="roles-table"', 'id="roles-rows"', 'id="roles-note"'):
+        assert anchor in html, anchor
+    overview = html[html.index("function renderOverview"):html.index("function renderCycle")]
+    assert "renderRoles(data)" in overview
+
+
+def test_roles_page_renders_preview_note():
+    """C5: тело функции ролей говорит про предпросмотр и не заводит ни одного действия."""
+    html = (PLUGIN / "step_pipeline" / "ui" / "index.html").read_text(encoding="utf-8")
+    body = html[html.index("function renderRoles"):]
+    body = body[:body.index("\nfunction ", 1)]
+    assert "предпросмотр — только чтение" in body
+    for hook in ("data-disp-op", "data-plan-actions", "data-plan-act", "data-plan-panel",
+                 "data-approve", "data-remove-project", "data-file"):
+        assert hook not in body, hook
+    assert "act(" not in body and "fetch(" not in body
+
+
+def test_roles_empty_in_missing_snapshot(tmp_path: Path, hermes_stub: Path):
+    """C6: проекта без конвейера — 200, `roles: []` и `installed: false`."""
+    root = tmp_path / "bare"
+    root.mkdir()
+    (root / "pipeline.json").write_text(
+        json.dumps({"project": "bare", "board": "uiboard"}), encoding="utf-8")
+    with running(root) as (url, _httpd):
+        status, data = get(url + "/api/snapshot")
+    assert status == 200
+    assert data["roles"] == []
+    assert data["installed"] is False
+
+
+def test_roles_engine_unavailable_is_not_error(server, monkeypatch):
+    """C7: движка рядом нет — снимок отдаётся, причина строкой в `errors`, код 200."""
+    monkeypatch.setattr(snapshot, "_engine_parts", lambda: None)
+    status, data = get(server["url"] + "/api/snapshot")
+    assert status == 200
+    assert data["roles"] == []
+    assert any("роли" in line for line in data["errors"])
+
+
 def test_index_hotkeys_markup():
     """Клавиши страницы: один обработчик, поиск, подсказка, Esc и «/» (C6)."""
     html = (PLUGIN / "step_pipeline" / "ui" / "index.html").read_text(encoding="utf-8")

@@ -463,6 +463,16 @@
            Своего фильтра и своего простоя страница не считает — правило отрисовки одно. -->
       <div class="plans-title">Планы в работе</div>
       <div class="plans" id="ov-running"><span class="muted">—</span></div>
+      <!-- Роли (план 19, S6): кто исполнит каждый вид карточки. Данные — ключ `roles`
+           из /api/snapshot: профиль, скиллы, лимит, доверие и очередь считает сервер. -->
+      <div class="plans-title">Роли</div>
+      <div class="muted" id="roles-note"></div>
+      <table id="roles-table">
+        <thead><tr><th>Роль</th><th>Профиль</th><th>Скиллы</th><th>Лимит</th>
+                   <th>Бюджет</th><th>Доверие</th><th>Ключ</th>
+                   <th>В работе / ждут слота</th></tr></thead>
+        <tbody id="roles-rows"><tr><td colspan="8" class="muted">данных нет</td></tr></tbody>
+      </table>
       <!-- Исполненные планы (0.33): отдельный свёрнутый блок с выбором проекта. Данные —
            те же строки `/api/projects`, что на вкладке «Планы»: второго расчёта нет. -->
       <details class="block" id="ov-closed">
@@ -2204,6 +2214,74 @@ function renderOverview(data) {
   tick.textContent = ov.tick_label || "Тик";
   tick.title = tickAllowed ? (ov.tick_label || "Тик") : (ov.tick_disabled_reason || "");
   tick.disabled = !tickAllowed || panelBusy;
+  // Таблица ролей (19-S6): данные — ключ `roles` снимка, страница ничего не досчитывает.
+  renderRoles(data);
+}
+
+// Таблица ролей (план 19, S6): профиль, скиллы, лимит, доступ и очередь каждого вида
+// карточки. Все значения приходят готовыми из снимка — ни очередей, ни причин страница
+// не считает, а склеивает числа в строку. Действий записи здесь нет: только показ и
+// копирование команды доверия (профиль и путь подставил сервер).
+function renderRoles(data) {
+  const rows = (data && data.roles) || [];
+  const note = $("roles-note");
+  const body = $("roles-rows");
+  if (!body) return;
+  if (note) {
+    note.textContent = (data && data.preview)
+      ? "предпросмотр — только чтение: доверие и ключ профиля не проверяются"
+      : "профиль, скиллы и лимит — из движка; занятость — из борды проекта";
+  }
+  if (!rows.length) {
+    body.innerHTML = '<tr><td colspan="8" class="muted">данных нет</td></tr>';
+    return;
+  }
+  body.innerHTML = rows.map((row) => {
+    const routes = (row.routes || []).map((r) => `маршрут: ${esc(r.area)} → ${esc(r.profile)}`);
+    const profile = `${esc(row.profile || "—")}` +
+      (row.declared === false ? ' <i class="muted">умолчание</i>' : "") +
+      (routes.length ? `<div class="muted">${routes.join(", ")}</div>` : "");
+    const skills = (row.skills || []).map((skill) => esc(skill)).join(", ") || "—";
+    const budget = row.budget && Object.keys(row.budget).length
+      ? Object.keys(row.budget).map((name) => `${esc(name)}: ${esc(row.budget[name])}`).join(", ")
+      : "—";
+    // `true` — проверено и доверен, `false` — проверено и НЕ доверен, `null` — не проверяли.
+    // «—» для null обязателен: «не доверен» и «не проверяли» — разные вещи.
+    let trust = "—";
+    if (row.trusted === true) {
+      trust = "доверен";
+    } else if (row.trusted === false) {
+      trust = 'НЕ доверен <button type="button" title="скопировать команду доверия"' +
+        ' onclick="copyTrustCommand(this)">копировать</button>' +
+        `<div><code>${esc(row.trust_command || "")}</code></div>`;
+    }
+    let key = "—";
+    const provider = row.provider ? " · " + esc(row.provider) : "";
+    if (row.has_key === true) key = `есть${provider}`;
+    else if (row.has_key === false) key = `нет ключа${provider}`;
+    let busy = "—";
+    if (row.running !== null && row.running !== undefined) {
+      const queued = Number(row.queued || 0);
+      const waiting = Number(row.slot_waiting || 0);
+      busy = `${Number(row.running)} в работе · ${waiting} ждут слота`;
+      if (queued > waiting) busy += ` · ${queued} ждут диспетчера`;
+      if (row.queue_reason) busy += ` · ${esc(row.queue_reason)}`;
+    }
+    return `<tr><td>${esc(row.title || row.kind || "—")}</td><td>${profile}</td>` +
+      `<td>${skills}</td><td class="mono">${esc(row.limit || "—")}</td><td>${budget}</td>` +
+      `<td>${trust}</td><td>${key}</td><td class="mono">${busy}</td></tr>`;
+  }).join("");
+}
+
+// Копирование команды доверия: отметка — по исходу записи в буфер, как planRowCommandText.
+function copyTrustCommand(button) {
+  const code = button && button.parentNode ? button.parentNode.querySelector("code") : null;
+  const command = code ? code.textContent : "";
+  if (!command) return;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(command).then(() => { button.textContent = "скопировано"; })
+      .catch(() => {});
+  }
 }
 
 function renderCycle(data) {
