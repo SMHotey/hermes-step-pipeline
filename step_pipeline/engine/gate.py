@@ -6236,8 +6236,9 @@ def runtime_guard_decision(ctx: dict) -> dict | None:
 #: всё, что не подошло, остаётся содержательным провалом и стопит конвейер как раньше.
 INFRA_FAILURE_TEXTS = ("kanban owner refused", "managed worker lost",
                        "gateway starting", "owner silent")
-#: Сколько раз одна карточка перезаказывается молча. Второй инфраструктурный сбой
-#: по той же карточке — стоп владельцу: значит платформа лежит, а не моргнула.
+#: Сколько раз одна карточка возвращается в очередь без стопа и без круга правок. Второй
+#: инфраструктурный сбой по той же карточке — стоп владельцу: значит платформа лежит,
+#: а не моргнула.
 INFRA_RETRY_LIMIT = 1
 #: Статусы, которые `hermes kanban unblock` возвращает в очередь. Карточка в `crashed`
 #: или `timed_out` в этот список не входит: её поднимает диспетчер борды, а не страж.
@@ -6251,13 +6252,15 @@ def infra_failure(detail: str) -> bool:
 
 
 def infra_retry_decision(ctx: dict, kind: str, card: dict | None, detail: str) -> dict | None:
-    """Один молчаливый повтор карточки при инфраструктурном сбое (план 19, S4).
+    """Один повтор карточки при инфраструктурном сбое (план 19, S4).
 
     `None` — сбой содержательный либо повтор по этой карточке уже был: решение идёт
     прежним путём, то есть стопом. Иначе — действие `retry_card`: ту же карточку
     возвращают в очередь (`hermes kanban unblock`), ключ попытки не меняется, круг
-    правок и бюджет шага не расходуются. Чистая функция: `decide` обязана оставаться
-    решением от `ctx`, а счётчик повторов живёт в состоянии и приходит в `ctx`.
+    правок и бюджет шага не расходуются. «Молча» здесь значит «без стопа и без круга
+    правок», а не «без строки»: о перезаказе владельцу сообщает ветвь `retry_card`.
+    Чистая функция: `decide` обязана оставаться решением от `ctx`, а счётчик повторов
+    живёт в состоянии и приходит в `ctx`.
     """
     if not infra_failure(detail):
         return None
@@ -6271,7 +6274,7 @@ def infra_retry_decision(ctx: dict, kind: str, card: dict | None, detail: str) -
         return None
     return {"action": "retry_card", "kind": kind, "card": cid,
             "reason": (f"инфраструктурный сбой карточки {cid} ({kind}): шлюз был недоступен — "
-                       f"перезаказываю ту же попытку молча, круг правок не тратится")}
+                       f"перезаказываю ту же попытку без стопа, круг правок не тратится")}
 
 
 #: Расшифровка машинного кода блокировки (`VALID_BLOCK_KINDS` ядра борды) для текста стопа.
@@ -7133,6 +7136,9 @@ def _decide_base(ctx: dict) -> dict:
                               f"({this_fix[-1]['status']})"}
         if this_fix and this_fix[-1]["status"] != "done":
             detail = card_failure_detail(this_fix[-1])
+            retry = infra_retry_decision(ctx, "fix", this_fix[-1], detail)
+            if retry:
+                return dict(retry, step=sid)
             return {"action": "stop", "step": sid,
                     "reason": f"карточка правок {this_fix[-1]['id']} в статусе "
                               f"{this_fix[-1]['status']}: {detail}"}
@@ -7155,6 +7161,9 @@ def _decide_base(ctx: dict) -> dict:
                                   f"({last_return['status']})"}
             if last_return["status"] != "done":
                 detail = card_failure_detail(last_return)
+                retry = infra_retry_decision(ctx, "fixreturn", last_return, detail)
+                if retry:
+                    return dict(retry, step=sid)
                 return {"action": "stop", "step": sid,
                         "reason": f"карточка возврата правок {last_return['id']} в статусе "
                                   f"{last_return['status']}: {detail}"}
@@ -8011,6 +8020,9 @@ def _plan_review_decision(ctx: dict) -> dict | None:
                                f"({fix_status})")}
         if fix_status != "done":
             detail = card_failure_detail(last_fix)
+            retry = infra_retry_decision(ctx, "planfix", last_fix, detail)
+            if retry:
+                return dict(retry, plan_review=True)
             return {"action": "stop", "plan_review": True, "code": "plan_review_failed",
                     "reason": (f"правка плана {plan_id} упала: карточка {last_fix.get('id')} "
                                f"в статусе {fix_status}: {detail}")}
@@ -8286,6 +8298,9 @@ def _prompt_review_decision(ctx: dict, step: dict) -> dict | None:
                                f"{last_card['id']} ({last_card['status']})")}
         if last_card["status"] != "done":
             detail = card_failure_detail(last_card)
+            retry = infra_retry_decision(ctx, "promptfix", last_card, detail)
+            if retry:
+                return dict(retry, step=sid)
             return {"action": "stop", "step": sid,
                     "reason": f"{noun} постановки {sid} упало ({last_card['status']}): {detail}"}
 
@@ -8352,6 +8367,9 @@ def _prompt_review_decision(ctx: dict, step: dict) -> dict | None:
                 "reason": f"ревью постановки {sid} идёт: карточка {card['id']} ({card['status']})"}
     if card["status"] != "done":
         detail = card_failure_detail(card)
+        retry = infra_retry_decision(ctx, "promptreview", card, detail)
+        if retry:
+            return dict(retry, step=sid)
         return {"action": "stop", "step": sid, "code": "review_failed",
                 "reason": f"ревью постановки {sid} упало ({card['status']}): {detail}"}
     verdict = ctx.get("prompt_verdict")
@@ -11735,6 +11753,12 @@ def run_gate(p: Paths, execute: bool = True, create_card=_create_card,
         result.update(applied=True, detail=reason)
         touch(f"retry_card:{cid}")
         print(f"карточка {cid} возвращена в очередь ({kind}): {reason}", file=sys.stderr)
+        # Владелец видит перезаказ каналом уведомления, а не только строкой stderr (Д4):
+        # «молча» в классе сбоя значит «без стопа и без круга правок», а не «без сообщения».
+        # Одно уведомление на один повтор: ветвь отказа `unblock` выше зовёт `say` сама, и
+        # сюда управление не доходит.
+        say(f"🔁 карточка {cid} ({kind}) перезаказана: шлюз перезапускался — это сбой "
+            f"доставки, а не провал работы; круг правок не тратится")
         return result
     if action == "stop":
         reason = decision.get("reason", "")
