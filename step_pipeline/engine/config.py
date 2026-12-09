@@ -332,10 +332,9 @@ def _one_step_per_repo(value: object) -> bool:
 
     Строгий, а не `bool(raw.get(...))`, как у `require_prompt`: строка `"false"` от
     `false` неотличима, и правило молча включилось бы там, где владелец его выключил
-    (Д11). Отсутствующий ключ — умолчание `True`.
+    (Д11). Отсутствующий ключ сюда не доходит — умолчание приходит из `DEFAULTS`, —
+    а явный `null` в `pipeline.json` остаётся ошибкой, как и обещает PLAN-FORMAT §7.
     """
-    if value is None:
-        return True
     if not isinstance(value, bool):
         raise ConfigError(f"one_step_per_repo должен быть true или false (JSON), "
                           f"получено: {value!r}")
@@ -347,10 +346,9 @@ def _queue_wait_limit(value: object) -> int:
 
     Разбор — `parse_duration` (он не бросает), строгость здесь: число без единицы
     (`12`) длительностью не считается — именно на такой записи владелец не отличит
-    секунды от часов, а правило молча ждало бы не то время (Д11).
+    секунды от часов, а правило молча ждало бы не то время (Д11). Умолчание — из
+    `DEFAULTS` (`12h`); явный `null` — ошибка, а не умолчание (PLAN-FORMAT §7).
     """
-    if value is None:
-        return 12 * 3600
     seconds = parse_duration(value)
     if seconds is None:
         raise ConfigError(f"queue_wait_limit должен быть длительностью вида 12h/720m "
@@ -1097,8 +1095,8 @@ def load(repo: Path | str | None = None) -> Config:
         driven=driven,
         require_prompt=bool(raw.get("require_prompt", True)),
         prefetch_prompt=bool(raw.get("prefetch_prompt", True)),
-        one_step_per_repo=_one_step_per_repo(raw.get("one_step_per_repo")),
-        queue_wait_limit=_queue_wait_limit(raw.get("queue_wait_limit")),
+        one_step_per_repo=_one_step_per_repo(raw["one_step_per_repo"]),
+        queue_wait_limit=_queue_wait_limit(raw["queue_wait_limit"]),
         prompt_review=prompt_review,
         risk_gate=risk_gate,
         max_fix_rounds=_fix_rounds(raw.get("max_fix_rounds")),

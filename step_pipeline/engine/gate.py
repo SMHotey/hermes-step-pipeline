@@ -6334,7 +6334,9 @@ def load_queue(p: Paths) -> dict:
 
     Битый файл не переписывается и не игнорируется: он — состояние дерева, и молчаливое
     «очередь пуста» пустило бы два плана одновременно. Причина уходит стражу стопом, а
-    руками файл не правят (С7 постановки).
+    руками файл не правят (С7 постановки). JSON не-объект (массив, строка, `null`) —
+    такая же порча, а не пустая очередь: следующий `apply_queue` переписал бы файл своим
+    объектом, и причина ожидания пропала бы молча.
     """
     path = queue_path(p)
     if not path.exists():
@@ -6343,7 +6345,10 @@ def load_queue(p: Paths) -> dict:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise GateError(f"файл очереди не читается: {path}: {exc}", plan_id=p.plan_id) from exc
-    return data if isinstance(data, dict) else {}
+    if not isinstance(data, dict):
+        raise GateError(f"файл очереди не объект JSON: {path}: {type(data).__name__}",
+                        plan_id=p.plan_id)
+    return data
 
 
 def _queue_age_text(seconds: object) -> str:
@@ -6395,17 +6400,21 @@ def apply_queue(p: Paths, ctx: dict, decision: dict) -> None:
 def queue_holder(ctx: dict) -> dict | None:
     """Живая карточка шага чужого плана — держатель дерева, либо `None`.
 
-    Держатель — карточка шага (ключ `planloop:<план>:<шаг>:step`) со статусом вне
-    `TERMINAL`; `ready` держит наравне с `running` (Д3, ответ владельца Q-2 = B): между
-    заказом карточки и её взятием воркером есть окно, и без него второй шаг успел бы
-    начаться. Правки и ревью деревом не владеют — они живут внутри шага.
+    Держатель — карточка шага со статусом вне `TERMINAL`; `ready` держит наравне с
+    `running` (Д3, ответ владельца Q-2 = B): между заказом карточки и её взятием
+    воркером есть окно, и без него второй шаг успел бы начаться. Правки и ревью
+    деревом не владеют — они живут внутри шага.
+
+    Вид карточки распознаётся тем же `card_of`, что и в остальном движке: ключ шага
+    бывает `planloop:<план>:<шаг>:step` (первая попытка) и `planloop:<план>:<шаг>:step:<N>`
+    (эскалация убитой по лимиту попытки, 17-S4). Вторая форма — та же карточка шага:
+    иначе повтор чужого шага не держал бы дерево и правило обходилось бы им.
     """
     plan_id = str(ctx.get("plan_id") or "")
-    for card in ctx.get("repo_cards") or []:
-        if not isinstance(card, dict):
-            continue
+    cards = [card for card in (ctx.get("repo_cards") or []) if isinstance(card, dict)]
+    for card in card_of(cards, "step"):
         parts = str(card.get("key") or "").split(":")
-        if len(parts) != 4 or parts[0] != "planloop" or parts[3] != "step":
+        if len(parts) < 4 or parts[0] != "planloop":
             continue
         if parts[1] == plan_id:
             continue
@@ -10768,6 +10777,17 @@ def run_gate(p: Paths, execute: bool = True, create_card=_create_card,
         cleared = decision.get("reason", "")
         clear_stop(p)
         decision = decide(ctx)
+    # Очередь дерева на пути эскалации (17-S8, F1 круга 1): карточку шага заказывает не
+    # только `create_step`, но и повтор убитой по лимиту попытки (17-S4). Правило «одно
+    # дерево — один шаг» обязано держаться и здесь: при живом чужом шаге решение
+    # становится ожиданием (или стопом по пределу), карточка не заказывается. Иначе
+    # второй план начинал бы шаг в занятом дереве ровно на дорогих исходах.
+    if (execute and str(decision.get("action") or "") == "escalate_attempt"
+            and str(decision.get("kind") or "") == "step"):
+        queued = queue_decision(ctx, {"action": "create_step",
+                                      "step": str((ctx.get("next") or {}).get("id") or "")})
+        if queued:
+            decision = queued
     detail = closed[-1]["message"] if closed else ""
     if closed:
         # Автовыбор закрыл вопрос: тик на этом заканчивается, карточка шага — следующим
@@ -12556,6 +12576,15 @@ def tick(cfg: config_mod.Config, execute: bool = True,
             result = run_gate(p, execute=execute, ctx=ctx)
             duration = round(time.monotonic() - started, 3)
             last_decision = result.get("decision") or decision
+            # Ожидание, полученное пересчётом внутри `run_gate` (17-S8, F2 круга 1): снятие
+            # инцидентного стопа в этом же тике или эскалация убитой попытки при занятом
+            # дереве. Это ожидание, а не «действие не применилось»: ни счётчика зависания,
+            # ни `finish`, ни второй попытки — Б5 постановки запрещает ровно эти ветви.
+            if str(last_decision.get("action") or "") == "queue_wait":
+                wait_reason = str(last_decision.get("reason") or "") or wait_reason
+                status_by_plan[spec.id] = str(result.get("status")
+                                              or status_by_plan.get(spec.id, ""))
+                continue
             # Действие в записи — применённое, а не выбранное до `run_gate`: фаза прогонов
             # (план 9) может пересчитать решение в том же тике, и «step_runs: журнал:
             # добавлена строка» описывало бы не то, что произошло.

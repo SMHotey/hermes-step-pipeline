@@ -7,7 +7,9 @@
 на тике, где чужой шаг закрылся; дольше `queue_wait_limit` — стоп владельцу.
 Ключ `one_step_per_repo: false` выключает правило целиком.
 
-Девять случаев: Т1–Т9 (постановка шага 17-S8, раздел Б7). Стенд — как у соседей:
+Девять случаев Б7 (Т1–Т9) плюс случаи круга правок 1: чужой повтор `:step:<N>`,
+эскалация своей убитой попытки при занятом дереве, снятие инцидентного стопа и
+`null` в строгих ключах. Стенд — как у соседей:
 две плановые дорожки файлами планов (`make_project` + `write_approval`), поддельная
 борда `hermes_stub`, часы — подменой `gate._now`, как в `test_artifact_first.py`.
 """
@@ -21,6 +23,7 @@ import pytest
 
 import config as config_mod
 import gate
+import step_metrics
 from engine_kit import PLAN, cards, write_approval
 
 #: Момент «сейчас»: один на файл — иначе «13 часов ожидания» в двух тестах означали бы разное.
@@ -80,19 +83,67 @@ def two_plans(stand: Path, **overrides) -> config_mod.Config:
 
 
 def seed_step(db: Path, card_id: str = "t_foreign", *, plan: str = "2", step: str = "S1",
-              status: str = "running", started_ago: int = 3600) -> None:
-    """Карточка шага чужого плана: её и видит правило держателем дерева."""
+              status: str = "running", started_ago: int = 3600,
+              attempt: int | None = None) -> None:
+    """Карточка шага чужого плана: её и видит правило держателем дерева.
+
+    `attempt` — номер эскалированной попытки (17-S4): её ключ `planloop:<план>:<шаг>:step:<N>`
+    — такая же карточка шага, и дерево она держит наравне с первой.
+    """
+    key = f"planloop:{plan}:{step}:step" + (f":{attempt}" if attempt else "")
     con = sqlite3.connect(db)
     try:
         con.executescript(TASKS)
         con.execute("INSERT OR REPLACE INTO tasks (id, title, status, assignee,"
                     " idempotency_key, created_at, started_at, max_runtime_seconds)"
                     " VALUES (?,?,?,?,?,?,?,?)",
-                    (card_id, f"шаг {step}", status, "demo", f"planloop:{plan}:{step}:step",
+                    (card_id, f"шаг {step}", status, "demo", key,
                      int(NOW) - LIMIT, int(NOW) - started_ago, 3600))
         con.commit()
     finally:
         con.close()
+
+
+def seed_killed(stand: Path, db: Path, card_id: str = "t_own", *,
+                plan: str = "1", step: str = "S1") -> None:
+    """Убитая по лимиту карточка шага своего плана: вход правила эскалации (17-S4)."""
+    con = sqlite3.connect(db)
+    try:
+        con.executescript(TASKS)
+        con.execute("INSERT OR REPLACE INTO tasks (id, title, status, assignee,"
+                    " idempotency_key, created_at, started_at, max_runtime_seconds)"
+                    " VALUES (?,?,?,?,?,?,?,?)",
+                    (card_id, f"шаг {step}", "timed_out", "demo",
+                     f"planloop:{plan}:{step}:step", int(NOW) - LIMIT,
+                     int(NOW) - 3600, 10800))
+        con.commit()
+    finally:
+        con.close()
+
+
+def seed_attempt(stand: Path, card_id: str = "t_own", *, plan: str = "1",
+                 step: str = "S1") -> None:
+    """Строка метрики убитой попытки — то, что записал бы тик убийства (17-S4)."""
+    cfg = config_mod.load(stand)
+    path = step_metrics.metrics_path(cfg)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = {"plan": plan, "step": step, "card": card_id, "card_kind": "step",
+            "run_id": "1", "killed_by": "runtime", "limit_s": 10800,
+            "model": "m-1", "body_sha": "a" * 64, "method": False,
+            "wall_ms": 10_802_000, "attempt": 1, "stall": False, "stall_tool": "",
+            "stall_s": 0, "ts": int(NOW) - 200}
+    path.write_text(json.dumps(line, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def write_stop_file(root: Path, *, kind: str = "incident",
+                    reason: str = "инцидент: чужой прогон не закрылся") -> Path:
+    """Стоп-флаг плана 1: инцидентный стоп снимает сам страж, владельческий — нет."""
+    path = stop_file(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"reason": reason, "code": "gate_stop", "source": "gate",
+                                "kind": kind, "at": "01.01.2026 00:00:00"},
+                               ensure_ascii=False), encoding="utf-8")
+    return path
 
 
 def set_status(db: Path, card_id: str, status: str) -> None:
@@ -160,6 +211,8 @@ def test_queue_releases_after_foreign_done(stand: Path, hermes_stub: Path):
 
     assert "planloop:1:S1:step" in keys(hermes_stub, "1")
     assert "1" not in read_queue(stand)
+    # Опустевший файл очереди удаляется, а не остаётся пустым объектом (Д5, F4 круга 1).
+    assert not queue_file(stand).is_file()
 
 
 # ────────────────────────────── Т3: предел ожидания ──────────────────────────────
@@ -253,6 +306,16 @@ def test_config_keys_are_strict(stand: Path):
         load_cfg(stand, one_step_per_repo="false")
     assert "one_step_per_repo" in str(exc.value)
 
+    # Явный `null` — ошибка, а не умолчание: PLAN-FORMAT §7 обещает `ConfigError`,
+    # а умолчание приходит из `DEFAULTS`, не из ветки `None` (F3 круга 1).
+    with pytest.raises(config_mod.ConfigError) as exc:
+        load_cfg(stand, one_step_per_repo=None, queue_wait_limit="12h")
+    assert "one_step_per_repo" in str(exc.value)
+
+    with pytest.raises(config_mod.ConfigError) as exc:
+        load_cfg(stand, one_step_per_repo=True, queue_wait_limit=None)
+    assert "queue_wait_limit" in str(exc.value)
+
 
 # ──────────────────────── Т8–Т9: статус и молчание правила ────────────────────────
 
@@ -296,3 +359,83 @@ def test_rule_silent_without_repo_cards():
                                queue_wait_limit=0, queue={}, now=int(NOW)))
     assert decision["action"] == "queue_wait"
     assert decision["waits_for"] == "2-S1"
+
+
+# ─────────── круг 1: держатель-повтор, эскалация и снятие стопа ───────────
+
+def test_foreign_escalated_step_holds_tree(stand: Path, hermes_stub: Path):
+    """F1. Чужой повтор `planloop:2:S1:step:2` — та же карточка шага: дерево занято."""
+    cfg = two_plans(stand)
+    seed_step(hermes_stub, status="running", attempt=2)
+
+    gate.tick(cfg)
+
+    assert keys(hermes_stub, "1") == []
+    assert read_queue(stand)["1"]["waits_for"] == "2-S1"
+
+    # На чистом решении тот же ключ тоже держит дерево: вид карточки — `card_of`.
+    foreign = {"id": "t_x", "status": "running", "key": "planloop:2:S1:step:2",
+               "created_at": 1, "started_at": 1}
+    decision = gate.decide(ctx(repo_cards=[foreign], one_step_per_repo=True,
+                               queue_wait_limit=0, queue={}, now=int(NOW)))
+    assert decision["action"] == "queue_wait"
+
+
+def test_escalation_waits_when_tree_busy(stand: Path, hermes_stub: Path):
+    """F1. Эскалация убитой попытки при живом чужом шаге — ожидание, карточки нет.
+
+    Карточку шага заказывает не только `create_step`: повтор убитой по лимиту попытки
+    (`escalate_attempt`) делает то же самое и обязан уважать правило очереди.
+    """
+    cfg = two_plans(stand)
+    seed_step(hermes_stub, status="running")
+    seed_killed(stand, hermes_stub)
+    seed_attempt(stand)
+    # Вход правила: база не `create_step`, а эскалация убитой попытки — иначе тест
+    # проверял бы обычную ветку очереди, а не её применение на пути `escalate_attempt`.
+    assert gate.decide(gate.build_ctx(gate.resolve_paths(cfg, "1")))["action"] \
+        == "escalate_attempt"
+
+    result = gate.tick(cfg)
+
+    assert result["decision"]["action"] == "queue_wait"
+    assert "planloop:1:S1:step:2" not in keys(hermes_stub, "1")
+    assert read_queue(stand)["1"]["waits_for"] == "2-S1"
+
+
+def test_incident_clear_wait_is_not_a_stall(stand: Path, hermes_stub: Path):
+    """F2. Снятие инцидентного стопа при живом чужом шаге — ожидание, а не зависание.
+
+    `queue_wait` из пересчёта после `clear_incident` не должно доходить до ветви
+    «действие не применилось» и до счётчика `action_streak`: причина тика — ожидание.
+    """
+    cfg = two_plans(stand)
+    seed_step(hermes_stub, status="running")
+    write_stop_file(stand)
+    # Вход ветви: `decide` даёт `create_step` со снятием инцидента; после `clear_stop`
+    # пересчёт в `run_gate` даёт `queue_wait` — ровно тот путь, который чинится.
+    pending = gate.decide(gate.build_ctx(gate.resolve_paths(cfg, "1")))
+    assert pending["action"] == "create_step" and pending.get("clear_incident") is True
+
+    result = gate.tick(cfg)
+
+    assert result["decision"]["action"] == "queue_wait"
+    assert "ждёт закрытия" in result["reason"]
+    assert keys(hermes_stub, "1") == []
+    assert not stop_file(stand).is_file()
+    state_path = Path(stand) / ".pipeline" / "state" / "plan_1_state.json"
+    state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.is_file() else {}
+    assert "action_streak" not in state
+
+
+def test_load_queue_rejects_non_object(stand: Path):
+    """F5. JSON не-объект в `queue.json` — `GateError` с путём, а не «очередь пуста»."""
+    cfg = two_plans(stand)
+    p = gate.resolve_paths(cfg, "1")
+    path = queue_file(stand)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("[1, 2]", encoding="utf-8")
+
+    with pytest.raises(gate.GateError) as exc:
+        gate.load_queue(p)
+    assert "queue.json" in str(exc.value)
