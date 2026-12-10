@@ -605,7 +605,7 @@ def _write_cron(root: Path, driver: str = "pipeline") -> Path:
 
 def test_silent_cron_line_when_history_stale(sandbox: SimpleNamespace,
                                              monkeypatch) -> None:
-    """F2/F9: живая метка cron и история старше интервала — строка «cron молчит» с `решение`."""
+    """F2/F9: живая метка cron и история старше периода джобы с запасом — строка «cron молчит»."""
     root = _project(sandbox)
     monkeypatch.setenv("PIPELINE_PROJECTS_FILE",
                        str(make_registry(sandbox.tmp, [root], BLOCK)))
@@ -659,4 +659,75 @@ def test_cron_without_history_is_skipped_not_silent(sandbox: SimpleNamespace,
     source = [item for item in result["sources"] if item["name"] == "cron"][0]
     assert source["status"] == "skipped"
     assert "истории нет" in source["detail"]
+    assert "cron молчит" not in text
+
+
+def test_one_hour_silence_is_not_cron_death(sandbox: SimpleNamespace,
+                                            monkeypatch) -> None:
+    """F14/F07: час молчания при `interval_minutes: 45` — норма живого часового cron.
+
+    История проекта обновляется самим проходом наблюдения раз в час, поэтому порог
+    молчания — период джобы смотрителя плюс запас, а не интервал наблюдения.
+    """
+    root = _project(sandbox)
+    monkeypatch.setenv("PIPELINE_PROJECTS_FILE",
+                       str(make_registry(sandbox.tmp, [root], BLOCK)))
+    cfg = config_mod.load(root)
+    _write_last(root, NOW - 3600)
+    _write_cron(root, "pipeline")
+    _write_history(root, [int(NOW) - 60 * 60])
+
+    result = observer.observe(cfg, now=NOW, run=sandbox.run)
+
+    text = _report_text(result)
+    source = [item for item in result["sources"] if item["name"] == "cron"][0]
+    assert source["status"] == "ok", source
+    assert "последняя запись истории 1 ч 0 мин назад" in source["detail"]
+    assert "cron молчит" not in text
+
+
+def test_silence_beyond_hour_and_grace_names_cron_death(sandbox: SimpleNamespace,
+                                                        monkeypatch) -> None:
+    """F14/F07: молчание сверх часа с запасом — строка «cron молчит» с меткой `решение`."""
+    root = _project(sandbox)
+    monkeypatch.setenv("PIPELINE_PROJECTS_FILE",
+                       str(make_registry(sandbox.tmp, [root], BLOCK)))
+    cfg = config_mod.load(root)
+    _write_last(root, NOW - 3600)
+    _write_cron(root, "pipeline")
+    _write_history(root, [int(NOW) - 90 * 60])
+
+    result = observer.observe(cfg, now=NOW, run=sandbox.run)
+
+    text = _report_text(result)
+    line = [row for row in text.splitlines() if "cron молчит" in row][0]
+    assert "1 ч 30 мин" in line
+    assert "периода джобы" in line
+    assert "1 ч 15 мин" in line
+    assert "(решение:" in line
+
+
+def test_silence_measure_comes_from_cron_period() -> None:
+    """F14/F07: мера молчания — период джобы плюс запас; длинный интервал её поднимает."""
+    assert observer._silence_limit(45 * 60) == 75 * 60
+    assert observer._silence_limit(0) == 75 * 60
+    assert observer._silence_limit(120 * 60) == 135 * 60
+
+
+def test_long_interval_raises_silence_limit(sandbox: SimpleNamespace,
+                                            monkeypatch) -> None:
+    """F14/F07, соседняя ветка: интервал 2 ч делает нормальным возраст истории 90 мин."""
+    root = _project(sandbox)
+    monkeypatch.setenv("PIPELINE_PROJECTS_FILE",
+                       str(make_registry(sandbox.tmp, [root],
+                                         {**BLOCK, "interval_minutes": 120})))
+    cfg = config_mod.load(root)
+    _write_last(root, NOW - 7200)
+    _write_cron(root, "pipeline")
+    _write_history(root, [int(NOW) - 90 * 60])
+
+    result = observer.observe(cfg, now=NOW, run=sandbox.run)
+
+    text = _report_text(result)
+    assert result["status"] == "reported", result["status"]
     assert "cron молчит" not in text

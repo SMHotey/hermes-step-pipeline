@@ -77,6 +77,14 @@ HISTORY_SCAN_LINES = 500        # сколько последних строк �
 LOG_TAIL_LINES = 40             # хвост лога роли, который читается перед отбором ошибок
 ERROR_LINES_LIMIT = 3           # строк ошибок на роль
 
+#: Мера молчания cron (Д6). Период джобы смотрителя — часовой обход (`5 * * * *`,
+#: `setup_flow.KEEPER_CRON`), и история проекта обновляется не чаще одного раза за
+#: проход наблюдения. Поэтому нормальный возраст последней записи равен периоду джобы,
+#: а не интервалу наблюдения: при `interval_minutes: 45` живой часовой cron иначе
+#: объявлялся бы мёртвым на каждом тихом проходе. Запас покрывает задержку тика cron.
+CRON_PERIOD_MINUTES = 60        # период джобы смотрителя (`5 * * * *`)
+CRON_GRACE_MINUTES = 15         # запас сверх периода: тик cron вправе опоздать
+
 #: Строка ошибки в логе роли: модели пишут и `ERROR`, и `Traceback`.
 ERROR_RE = re.compile(r"(?i)\b(error|traceback|exception)\b")
 
@@ -553,23 +561,37 @@ def _history_age(cfg_p: config_mod.Config, moment: float) -> int | None:
     return None
 
 
+def _silence_limit(interval_seconds: float) -> float:
+    """Порог молчания истории: период джобы смотрителя плюс запас (Д6).
+
+    Мера берётся от периода cron, а не от интервала наблюдения: история проекта
+    обновляется самим проходом, поэтому при живом часовом cron нормальный возраст
+    последней записи ≈ час. Если интервал наблюдения больше периода (разбор раз в
+    2 часа), нормальным становится именно интервал — он и берётся за основу.
+    """
+    period = float(CRON_PERIOD_MINUTES) * 60
+    base = max(period, float(interval_seconds)) if interval_seconds > 0 else period
+    return base + float(CRON_GRACE_MINUTES) * 60
+
+
 def _cron(cfg_p: config_mod.Config, moment: float, interval_seconds: float,
           data: dict) -> None:
     """Свежесть cron косвенно (Д6): метка `.pipeline/cron.json` и возраст истории.
 
     Метка без возраста истории не доказывает, что джоба жива: мёртвый cron читается
     успокаивающе («метка есть, профиль есть»). Поэтому возраст считается всегда, когда
-    метка на месте, и молчание сверх интервала становится строкой разбора.
+    метка на месте, и молчание сверх периода джобы плюс запас становится строкой разбора.
     """
     marker = Path(cfg_p.repo) / ".pipeline" / "cron.json"
     payload = _read_json(marker) if marker.is_file() else {}
     silence = _history_age(cfg_p, moment) if marker.is_file() else None
+    limit = _silence_limit(interval_seconds)
     data["cron"] = {"marker": marker.is_file(),
                     "skipped": bool(payload.get("skipped")),
                     "profile": str(payload.get("driver") or ""),
                     "silence_s": silence,
-                    "silent": bool(silence is not None and interval_seconds > 0
-                                   and silence > interval_seconds)}
+                    "limit_s": int(limit),
+                    "silent": bool(silence is not None and silence > limit)}
     if not marker.is_file():
         _source(data, "cron", "skipped", "метки cron нет — проект, похоже, не установлен")
         return
@@ -661,8 +683,10 @@ def _rows(data: dict, wait_limit: int) -> dict:
     cron = data.get("cron") or {}
     if cron.get("silent"):
         # Д6: мёртвый cron виден по молчанию истории — без этой строки он выглядел бы живым.
+        limit = int(cron.get("limit_s") or 0)
         stands.append({"text": (f"cron молчит {_age_text(cron['silence_s'])}:"
-                                f" последняя запись истории старше интервала"),
+                                f" последняя запись истории старше периода джобы"
+                                f" с запасом ({_age_text(limit)})"),
                        "mark": MARK_DECISION,
                        "why": "разбор cron не перезапускает: джобу чинит владелец"})
     for error in data["errors"]:
