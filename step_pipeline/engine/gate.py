@@ -109,6 +109,10 @@ import next_step  # noqa: E402 - шаги плана: проверка номе�
 import check_task_prompt  # noqa: E402 - форма постановки: спека high-шага (8-S2B)
 import state_io  # noqa: E402 - атомарная запись состояния и блокировка тика
 import step_metrics  # noqa: E402 - метрика попытки шага: время по фазам (план 17, S1)
+# Корень установки Hermes (19-S7): доверие профиля лежит в `{корень}/profiles/{имя}/config.yaml`.
+# Своей третьей копии правил разрешения пути не заводим — `install_home` уже зеркалит мастер
+# установки, и паритет стережёт `test_keeper_dispatcher.py`.
+import keeper_scan  # noqa: E402 - корень установки для чтения доверия профиля
 
 # ──────────────────── целостность движка ────────────────────
 # Проект работает на КОПИИ движка в `.pipeline/`. Если движок правили в плагине,
@@ -641,6 +645,9 @@ STOP_CODES = {
     # Ожидание очереди дерева дольше предела (17-S8, Д7): чужой шаг не движется, и молчать
     # об этом нельзя — иначе зависший чужой шаг прятался бы за очередью.
     "queue_stuck": "очередь дерева не движется",
+    # Доверие профиля к проекту (19-S7): роль без своего скилла — тихая деградация, и в
+    # режиме `enforce` карточка не заказывается, пока владелец не доверит проект профилю.
+    "trust_untrusted": "профиль роли не доверяет проекту",
     "gate_stop": "остановка стражем",
 }
 
@@ -4087,6 +4094,139 @@ def assignee_error(p: Paths, step: dict) -> str:
     return ""
 
 
+# ──────────────────── доверие профиля к проекту (19-S7) ────────────────────
+# Зачем: `skills trust` — это и есть допуск проектных скиллов. Роль, которой проект не
+# доверен, работает без своего скилла: карточки идут, статусы зелёные, качество ниже, и
+# никто об этом не узнаёт. Движок обязан видеть доверие САМ: он копируется в проект без
+# пакета `step_pipeline`, поэтому импортировать `step_pipeline.setup_flow` нельзя, а разбор
+# тех же двух форм заводится рядом и сверяется с плагином паритет-тестом.
+
+def trust_profile_file(profile: str) -> Path:
+    """`config.yaml` профиля: `{корень установки}/profiles/{имя}/config.yaml`.
+
+    Корень берётся у `keeper_scan.install_home`: он уже схлопывает `HERMES_HOME`,
+    указывающий на `profiles/{имя}`, до корня установки — третьей копии правил не заводим.
+    """
+    return Path(keeper_scan.install_home()) / "profiles" / str(profile) / "config.yaml"
+
+
+def _trust_value(raw: str) -> str:
+    """Значение из YAML-списка: без обрамляющих кавычек и хвостового комментария."""
+    value = raw.split(" #", 1)[0].strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+        value = value[1:-1].strip()
+    return value
+
+
+def parse_trusted_dirs(text: str) -> list[str]:
+    """Разбор `skills.trusted_project_dirs` из `config.yaml` без PyYAML.
+
+    Поддерживает обе живые формы: блок-список (`- путь` с отступом больше, чем у ключа)
+    и строчный список (`[a, b]`, `[]`). Чужие ключи не читаются, битый файл даёт пустой
+    список, а не исключение. Разбор парный к `setup_flow._parse_trusted_dirs`; паритет
+    стережёт `test_trust_parser_matches_setup_flow` — иначе два разбора разъедутся молча.
+    """
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        match = re.match(r"^(\s*)trusted_project_dirs\s*:\s*(.*)$", line)
+        if not match:
+            continue
+        indent = len(match.group(1))
+        rest = match.group(2).strip()
+        if rest.startswith("["):
+            inner = rest[1:rest.rfind("]")] if "]" in rest else rest[1:]
+            return [value for value in (_trust_value(part) for part in inner.split(","))
+                    if value]
+        entries: list[str] = []
+        for follow in lines[index + 1:]:
+            if not follow.strip():
+                continue
+            item = re.match(r"^(\s*)-\s*(.*)$", follow)
+            if not item or len(item.group(1)) <= indent:
+                break
+            value = _trust_value(item.group(2))
+            if value:
+                entries.append(value)
+        return entries
+    return []
+
+
+def trust_state(profile: str, project: Path | str) -> dict:
+    """Доверие профиля проекту — четырьмя полями, различимыми в данных, а не в тексте.
+
+    `state`:
+        `trusted`   — ключ найден, один из путей равен корню проекта;
+        `untrusted` — ключ найден, корня проекта в списке нет (в том числе `[]`);
+        `unknown`   — данных нет: файла профиля нет (`exists=False`), файл не читается
+                      или ключа `trusted_project_dirs` в нём нет (`exists=True`).
+    «Нет данных» и «не доверен» — разные вещи: выдуманное «не доверен» остановило бы
+    конвейер на машине, где роль ещё не создана.
+    """
+    name = str(profile or "").strip()
+    entry: dict = {"state": "unknown", "profile": name, "project": str(project),
+                   "file": "", "exists": False, "paths": []}
+    if not name:
+        return entry
+    path = trust_profile_file(name)
+    entry["file"] = str(path)
+    try:
+        target = Path(project).expanduser().resolve()
+    except OSError:
+        target = Path(project)
+    entry["project"] = str(target)
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return entry
+    entry["exists"] = True
+    if not re.search(r"(?m)^\s*trusted_project_dirs\s*:", text):
+        return entry
+    paths = parse_trusted_dirs(text)
+    entry["paths"] = paths
+    for value in paths:
+        try:
+            if Path(value).expanduser().resolve() == target:
+                entry["state"] = "trusted"
+                return entry
+        except OSError:
+            continue
+    entry["state"] = "untrusted"
+    return entry
+
+
+def trust_command(profile: str, project: Path | str) -> str:
+    """Копируемая команда доверия: кавычки вокруг пути — как у `doctor` и панели (S6).
+
+    Путь с пробелами иначе разваливается на слова, и владелец получает команду, которая
+    молча доверяет не тому каталогу.
+    """
+    return f'hermes -p {profile} skills trust "{project}"'
+
+
+def trust_untrusted_text(profile: str, project: Path | str, command: str | None = None) -> str:
+    """Строка о недоверенном профиле — одна и та же в предупреждении и в причине стопа."""
+    return (f"профиль {profile} не доверяет проекту {project}: роль работает без своего "
+            f"скилла. Доверить: {command or trust_command(profile, project)}")
+
+
+def trust_block_reason(p: Paths, state: dict) -> str:
+    """Причина стопа доверия, пока условие есть, — пере-вывод из состояния плана.
+
+    Стоп, записанный только в ветке исполнения, `decide` снял бы на следующем тике и
+    карточка всё-таки заказалась бы (так живёт правило «исполнитель не профиль»,
+    `ctx["assignee_error"]`). Поэтому маркер `trust_block` пере-проверяется здесь: доверие
+    появилось — причина пустая, стоп уходит сам, без `--resume`.
+    """
+    marker = (state or {}).get("trust_block") or {}
+    profile = str(marker.get("profile") or "").strip()
+    if not profile:
+        return ""
+    info = trust_state(profile, p.repo)
+    if info.get("state") != "untrusted":
+        return ""
+    return str(marker.get("reason") or trust_untrusted_text(profile, info.get("project") or p.repo))
+
+
 def scout_card_body(p: Paths, steps: list[dict]) -> str:
     """Тело карточки разведки: план, вопрос, состав шагов, границы и приёмка (C6).
 
@@ -5533,6 +5673,12 @@ def build_ctx(p: Paths) -> dict:
                  # Шаги, допуск по которым владелец уже снимал: автоматический риск-hold
                  # по ним не ставится повторно (D4).
                  "released": _list_field(state.get("hold_released"))}
+    # Доверие профиля-ассайни к проекту (19-S7): режим — из конфигурации проекта, а маркер
+    # стопа пере-выводит причину здесь, до решения. Иначе `decide` снял бы инцидент на
+    # следующем тике и карточка всё-таки заказалась бы — `enforce` не удержал бы ничего.
+    ctx["trust_check"] = str(getattr(p.cfg, "trust_check", "warn") or "warn").strip().lower()
+    ctx["trust_block"] = (trust_block_reason(p, state)
+                          if ctx["trust_check"] == "enforce" else "")
     ctx["plan_id"] = p.plan_id
     ctx["review_prefix"] = p.review_prefix
     # Файл плана: причина hold обязана ссылаться на раздел плана, а у `decide` нет `Paths`.
@@ -7027,6 +7173,13 @@ def _decide_base(ctx: dict) -> dict:
                            f"«### <ШАГ>. название» не распознан). Файл {ctx.get('plan_file')}: "
                            f"поправь заголовок — иначе шаг теряется или план закрывается молча")}
     step = ctx.get("next")
+    # Доверие профиля к проекту (19-S7): в режиме `enforce` причина стопа пере-выведена
+    # `build_ctx` из маркера состояния. Решение обязано вернуть `stop`, пока условие есть:
+    # иначе ветка `if stop:` в `decide` превратит его в `idle` с `clear_incident` и карточка
+    # закажется через тик (та же ловушка, что у `assignee_error`).
+    if ctx.get("trust_block"):
+        return {"action": "stop", "kind": "incident", "code": "trust_untrusted",
+                "reason": str(ctx["trust_block"])}
     if not step:
         if ctx.get("collector_error"):
             return {"action": "stop",
@@ -10832,9 +10985,15 @@ def run_gate(p: Paths, execute: bool = True, create_card=_create_card,
     decision = decide(ctx)
     cleared = ""
     if execute and decision.get("clear_incident"):
+        blocked_code = str((ctx.get("stop") or {}).get("code") or "")
         ctx["stop"] = None
         cleared = decision.get("reason", "")
         clear_stop(p)
+        if blocked_code == "trust_untrusted":
+            # Условие стопа доверия исчезло (профиль получил доступ): маркер пере-вывода
+            # больше не нужен — иначе он остался бы в состоянии плана навсегда.
+            ctx["state"].pop("trust_block", None)
+            save_state(p, ctx["state"])
         decision = decide(ctx)
     # Очередь дерева на пути эскалации (17-S8, F1 круга 1): карточку шага заказывает не
     # только `create_step`, но и повтор убитой по лимиту попытки (17-S4). Правило «одно
@@ -10922,6 +11081,87 @@ def run_gate(p: Paths, execute: bool = True, create_card=_create_card,
                     "watchdog_notice_at", "watchdog_notice_reason"):
             state.pop(key, None)
         save_state(p, state)
+
+    # Доверие профиля-ассайни перед заказом карточки (19-S7). Проверка стоит на ОДНОМ пути
+    # заказа — обёртке `create_card` (14 заказов в ветках ниже): отдельная ветка «только
+    # карточка шага» оставила бы слепыми постановку, ревью, разведку и правки, то есть
+    # ровно те места, где роль без своего скилла и деградирует. Читается один раз на
+    # профиль за тик: ретраи и фаза прогонов проходят тик несколько раз.
+    trust_mode = str(getattr(p.cfg, "trust_check", "warn") or "warn").strip().lower()
+    trust_cache: dict[str, dict] = {}
+    trust_warned: set[str] = set()
+    #: Факт срабатывания правила в этом тике: ветка, которая на пустом `cid` пишет свой
+    #: стоп, не должна перебивать причину доверия своим текстом.
+    trust_hit: dict = {}
+
+    def trust_of(profile: str) -> dict:
+        name = str(profile or "").strip()
+        if name not in trust_cache:
+            trust_cache[name] = trust_state(name, p.repo)
+        return trust_cache[name]
+
+    def trust_gate(assignee: str) -> bool:
+        """True — карточку ставить можно; False — заказ остановлен правилом доверия."""
+        nonlocal decision
+        info = trust_of(assignee)
+        name = str(info.get("profile") or assignee)
+        status = str(info.get("state") or "unknown")
+        project = str(info.get("project") or p.repo)
+        if status == "trusted":
+            return True
+        if status == "unknown":
+            # Профиля на машине нет — «не проверяли», а не «не доверен»: стопа нет вовсе.
+            if not info.get("exists"):
+                return True
+            # Файл есть, ключ не разобран: правило, которое останавливает конвейер, на
+            # неразобранном файле не включается — но и молчать нельзя, иначе та же слепота.
+            if name not in trust_warned:
+                trust_warned.add(name)
+                say(f"⚠️ доверие профиля {name} не прочитано — проверка не выполнена "
+                    f"({info.get('file', '')}); карточка заказывается без сверки")
+            return True
+        command = trust_command(name, project)
+        if trust_mode != "enforce":
+            # `warn` (умолчание): карточка заказывается как обычно, а недоверие становится
+            # видимым — строкой владельцу и записью в состоянии плана (переживает тик).
+            if name in trust_warned:
+                return True
+            trust_warned.add(name)
+            state["trust_warn"] = {"profile": name, "project": project,
+                                   "command": command,
+                                   "at": time.strftime("%d.%m.%Y %H:%M:%S")}
+            say("⚠️ " + trust_untrusted_text(name, project, command))
+            touch(f"trust_warn:{name}")
+            return True
+        # `enforce`: карточки нет, инцидентный стоп с командой доверия; маркер в состоянии
+        # пере-выводит причину на следующих тиках (`trust_block_reason`), поэтому `decide`
+        # не снимет стоп — и снимет сам, как только доверие появится.
+        reason = trust_untrusted_text(name, project, command)
+        trust_hit.update(profile=name, reason=reason, command=command)
+        state["trust_block"] = {"profile": name, "project": project, "command": command,
+                                "reason": reason,
+                                "at": time.strftime("%d.%m.%Y %H:%M:%S")}
+        write_stop(p, reason, "gate", kind="incident", code="trust_untrusted")
+        decision = {"action": "stop", "kind": "incident", "code": "trust_untrusted",
+                    "reason": reason}
+        result.update(decision=decision, applied=True, detail=reason,
+                      status=status_text(ctx, decision))
+        touch("stop:trust")
+        say("⛔ " + reason)
+        return False
+
+    if execute:
+        # Сигнатура вызова `create_card` и порядок позиционных аргументов не меняются:
+        # на них стоят 52 подмены в чужих тестах.
+        _plain_create_card = create_card
+
+        def _trusted_create_card(*args, **kwargs):
+            assignee = args[3] if len(args) > 3 else kwargs.get("assignee", "")
+            if not trust_gate(str(assignee or "")):
+                return None
+            return _plain_create_card(*args, **kwargs)
+
+        create_card = _trusted_create_card
 
     def assignee_or_stop(step: dict) -> tuple[str | None, str]:
         """Исполнитель карточки или инцидентный стоп — одна проверка на шаг и правки (S7).
@@ -11100,6 +11340,10 @@ def run_gate(p: Paths, execute: bool = True, create_card=_create_card,
             skills = p.cfg.prompt_skills
         cid = create_card(p, title, body, assignee, key, skills,
                           max_runtime=f"{limit_s // 60}m" if limit_s else None)
+        if trust_hit:
+            # Заказ остановлен правилом доверия (19-S7): свой стоп «повтор не заказан» здесь
+            # перебил бы причину доверия и увёл владельца не к той команде.
+            return result
         if reused_card(cid, key, f"повтор {step_id}"):
             return result
         if not cid:

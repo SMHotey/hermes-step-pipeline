@@ -47,6 +47,10 @@ DEFAULTS: dict = {
         "step": ["pipeline-next-step"],
         "review": ["pipeline-reviewer"],
         "prompt": ["pipeline-prompter", "agent-prompt-authoring"],
+        # Проверка доверия профиля-ассайни к проекту (план 19, S7): `warn` — предупреждение
+        # владельцу, `enforce` — инцидентный стоп вместо карточки. Правило, которое
+        # останавливает конвейер, не включается само (допущение 4): умолчание — `warn`.
+        "trust_check": "warn",
     },
     # Каталог ревью хранит и реестр находок плана (`plan-N-findings.md`), и реестр находок
     # постановки (`prompt-N-ШАГ-findings.md`): путь реестра выводится из отчёта ревью (план)
@@ -227,6 +231,12 @@ PROMPT_REVIEW_MODES = ("auto", "always", "never")
 # `hold` — прежний ручной допуск. Мусор — `ConfigError`, а не молчаливое умолчание:
 # владелец должен узнать, что его настройка не подействовала.
 RISK_GATE_MODES = ("spec", "hold")
+
+# Режимы проверки доверия профиля к проекту (план 19, S7): `warn` — карточка заказывается,
+# владелец получает строку; `enforce` — карточки нет, инцидентный стоп с командой доверия.
+# Мусор — `ConfigError`: владелец должен узнать, что ключ не подействовал, а не получить
+# молчаливое умолчание.
+TRUST_CHECK_MODES = ("warn", "enforce")
 
 # Предметки, которые движок знает по имени (план 5, S7). Их не надо объявлять в конфиге:
 # маршрут лишь говорит, какому профилю предметка соответствует. Предметки без записи в
@@ -850,6 +860,8 @@ class Config:
     step_skills: tuple[str, ...]
     review_skills: tuple[str, ...]
     prompt_skills: tuple[str, ...]
+    # Режим проверки доверия профиля-ассайни к проекту (план 19, S7): `warn` | `enforce`.
+    trust_check: str
     plans_dir: Path
     reviews_dir: Path
     prompts_dir: Path
@@ -1074,6 +1086,13 @@ def load(repo: Path | str | None = None) -> Config:
         raise ConfigError(f"risk_gate: неизвестный режим {risk_gate!r}; допустимо: "
                           f"spec | hold")
 
+    # Доверие профиля к проекту (план 19, S7): регистр и пробелы не значимы, мусор — ошибка
+    # конфигурации. Молчаливое `warn` скрыло бы от владельца, что его `enforce` не работает.
+    trust_check = str(skills.get("trust_check") or DEFAULTS["skills"]["trust_check"]).strip().lower()
+    if trust_check not in TRUST_CHECK_MODES:
+        raise ConfigError(f"skills.trust_check: неизвестный режим {trust_check!r}; допустимо: "
+                          f"warn | enforce")
+
     cfg = Config(
         repo=root,
         project=str(raw.get("project") or root.name),
@@ -1084,6 +1103,7 @@ def load(repo: Path | str | None = None) -> Config:
         step_skills=tuple(skills.get("step") or ()),
         review_skills=tuple(skills.get("review") or ()),
         prompt_skills=tuple(skills.get("prompt") or ()),
+        trust_check=trust_check,
         plans_dir=root / str(paths.get("plans") or "docs/plans"),
         reviews_dir=root / str(paths.get("reviews") or "docs/reviews"),
         prompts_dir=root / str(paths.get("prompts") or "docs/prompts"),
