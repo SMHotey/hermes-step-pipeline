@@ -155,6 +155,7 @@ docs/                контекст, формат плана, планы, ре
 | разведка | `docs/research/<N>-prior-art.md` | разведчик | гейт `scout_report`, страж, анализатор |
 | ревью плана | `docs/reviews/plan-<N>.md` | ревьюер плана | страж (`approval.review_status`) |
 | реестр находок плана | `docs/reviews/plan-<N>-findings.md` | ревьюер плана, страж | страж (реестр сильнее отчёта) |
+| реестр находок шага | `docs/reviews/step-<N>-<S>-findings.md` | ревьюер шага; статус `закрыто` ставит владелец командой `hermes pipeline plan --finding` | страж (держит шаг, пока статус с кодом не `закрыто`) |
 | постановка | `docs/prompts/<дата>_<N>-<S>_prompt.md` | постановщик | исполнитель, гейты свежести и формы |
 | ревью постановки | `docs/reviews/<N>-<S>-prompt.md` | ревьюер постановки | страж |
 | ревью шага | `docs/reviews/<N>-<S>.md` | ревьюер шага | страж |
@@ -649,7 +650,8 @@ cron 5 * * * *  →  scripts/pipeline_keeper.py (профиль-драйвер, 
 
 `hermes pipeline …` (`cli.py`): `setup [--upgrade]`, `status [--json]`, `run`, `ui`
 (`--detach`, `--stop`, `--port`, `--preview`), `doctor [--plan N]`, `notify-test`,
-`config --get/--set`, `plan --list/--check/--accept`, `plan-mode status|on|off`, `update
+`config --get/--set`, `plan --list/--check/--accept/--list-findings/--finding`, `plan-mode
+status|on|off`, `update
 [--check]`. Проект ищется вверх от текущего каталога по `pipeline.json`, явно —
 `--project`, `PIPELINE_REPO`, либо ключом схемы плагина `project_root`.
 
