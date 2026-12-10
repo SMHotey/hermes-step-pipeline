@@ -33,6 +33,7 @@ import cli  # noqa: E402 - алиас пакета из helpers
 import config as config_mod  # noqa: E402 - движок на sys.path
 import observer  # noqa: E402
 import snapshot  # noqa: E402
+import step_metrics  # noqa: E402
 
 #: Фиксированный момент: 20.11.2026, 12:00 MSK — как в соседних тестах смотрителя.
 NOW = 1795164000.0
@@ -533,3 +534,129 @@ def test_projects_path_matches_project_module(tmp_path: Path, monkeypatch) -> No
 
     (home / "projects.json").write_text("{}", encoding="utf-8")
     assert observer.projects_path() == project_mod.projects_file() == home / "projects.json"
+
+
+# ──────────────── профиль карточки и хвост лога роли (F1, реестр 17-S9) ────────────────
+
+def test_card_profile_and_log_errors_reach_report(sandbox: SimpleNamespace,
+                                                  monkeypatch) -> None:
+    """F1/F8: профиль карточки доходит до разбора, хвост лога роли даёт строку «решение».
+
+    До правки `_read_cards` не отдавал `assignee`, поэтому источник логов всегда был
+    `skipped` с ложной причиной, а строка карточки печатала «профиль —».
+    """
+    root = _project(sandbox)
+    monkeypatch.setenv("PIPELINE_PROJECTS_FILE",
+                       str(make_registry(sandbox.tmp, [root], BLOCK)))
+    cfg = config_mod.load(root)
+    _write_last(root, NOW - 3600)
+    insert_card(sandbox.db, "t_run00001", "running", key="planloop:17:S9",
+                title="шаг S9", assignee="pipeline", heartbeat=int(NOW) - 120)
+    log = sandbox.tmp / "agent.log"
+    log.write_text("INFO: старт\nERROR: постановка не собралась\n", encoding="utf-8")
+    monkeypatch.setattr(step_metrics, "agent_log",
+                        lambda role: log if role == "pipeline" else None)
+
+    result = observer.observe(cfg, now=NOW, run=sandbox.run)
+
+    text = _report_text(result)
+    source = [item for item in result["sources"] if item["name"] == "logs"][0]
+    assert source["status"] == "ok", source
+    assert "профиль pipeline" in text
+    line = [row for row in text.splitlines() if "ошибки в логе роли pipeline" in row][0]
+    assert "(решение:" in line
+
+
+def test_cards_without_profile_are_named_honestly(sandbox: SimpleNamespace,
+                                                  monkeypatch) -> None:
+    """F1: карточка без профиля — причина `skipped` названа точно, а не «ролей нет»."""
+    root = _project(sandbox)
+    monkeypatch.setenv("PIPELINE_PROJECTS_FILE",
+                       str(make_registry(sandbox.tmp, [root], BLOCK)))
+    cfg = config_mod.load(root)
+    _write_last(root, NOW - 3600)
+    insert_card(sandbox.db, "t_run00002", "running", key="planloop:17:S9",
+                title="шаг S9", assignee="")
+
+    result = observer.observe(cfg, now=NOW, run=sandbox.run)
+
+    source = [item for item in result["sources"] if item["name"] == "logs"][0]
+    assert source["status"] == "skipped"
+    assert "нет профиля-исполнителя" in source["detail"]
+
+
+# ──────────────── свежесть cron по возрасту истории (F2, реестр 17-S9) ────────────────
+
+def _write_history(root: Path, stamps: list[int]) -> Path:
+    """Строки истории хоста: `ts` и действие, как их пишет `gate.append_history`."""
+    path = root / ".pipeline" / "state" / "history.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rows = [{"ts": stamp, "at": "20.11.2026 12:00:00", "plan": "", "step": "",
+             "action": "observer_report", "detail": "", "report": ""} for stamp in stamps]
+    path.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
+    return path
+
+
+def _write_cron(root: Path, driver: str = "pipeline") -> Path:
+    path = root / ".pipeline" / "cron.json"
+    path.write_text(json.dumps({"driver": driver}), encoding="utf-8")
+    return path
+
+
+def test_silent_cron_line_when_history_stale(sandbox: SimpleNamespace,
+                                             monkeypatch) -> None:
+    """F2/F9: живая метка cron и история старше интервала — строка «cron молчит» с `решение`."""
+    root = _project(sandbox)
+    monkeypatch.setenv("PIPELINE_PROJECTS_FILE",
+                       str(make_registry(sandbox.tmp, [root], BLOCK)))
+    cfg = config_mod.load(root)
+    _write_last(root, NOW - 3600)
+    _write_cron(root, "pipeline")
+    _write_history(root, [int(NOW) - 6 * 3600])
+
+    result = observer.observe(cfg, now=NOW, run=sandbox.run)
+
+    text = _report_text(result)
+    source = [item for item in result["sources"] if item["name"] == "cron"][0]
+    assert source["status"] == "ok", source
+    assert "последняя запись истории 6 ч 0 мин назад" in source["detail"]
+    line = [row for row in text.splitlines() if "cron молчит" in row][0]
+    assert "6 ч 0 мин" in line
+    assert "(решение:" in line
+
+
+def test_fresh_history_keeps_cron_quiet(sandbox: SimpleNamespace, monkeypatch) -> None:
+    """F2: история свежее интервала — строки «cron молчит» нет."""
+    root = _project(sandbox)
+    monkeypatch.setenv("PIPELINE_PROJECTS_FILE",
+                       str(make_registry(sandbox.tmp, [root], BLOCK)))
+    cfg = config_mod.load(root)
+    _write_last(root, NOW - 3600)
+    _write_cron(root, "pipeline")
+    _write_history(root, [int(NOW) - 300])
+
+    result = observer.observe(cfg, now=NOW, run=sandbox.run)
+
+    text = _report_text(result)
+    source = [item for item in result["sources"] if item["name"] == "cron"][0]
+    assert source["status"] == "ok", source
+    assert "cron молчит" not in text
+
+
+def test_cron_without_history_is_skipped_not_silent(sandbox: SimpleNamespace,
+                                                    monkeypatch) -> None:
+    """F2: метка есть, истории нет — `skipped` с причиной, а не выдуманная строка молчания."""
+    root = _project(sandbox)
+    monkeypatch.setenv("PIPELINE_PROJECTS_FILE",
+                       str(make_registry(sandbox.tmp, [root], BLOCK)))
+    cfg = config_mod.load(root)
+    _write_last(root, NOW - 3600)
+    _write_cron(root, "pipeline")
+
+    result = observer.observe(cfg, now=NOW, run=sandbox.run)
+
+    text = _report_text(result)
+    source = [item for item in result["sources"] if item["name"] == "cron"][0]
+    assert source["status"] == "skipped"
+    assert "истории нет" in source["detail"]
+    assert "cron молчит" not in text

@@ -373,6 +373,20 @@ def _stops(cfg_p: config_mod.Config, moment: float, data: dict) -> None:
     _source(data, "stops", "ok", f"стоп-флагов {found}")
 
 
+def _assignees(con: sqlite3.Connection) -> dict[str, str]:
+    """Профили карточек борды своим запросом (только чтение).
+
+    `keeper_scan._read_cards` колонку `assignee` в выборку не берёт, поэтому профиль
+    исполнителя читается здесь отдельной картой `id → assignee`. Колонки нет в старой
+    борде — пустая карта: проход не падает, а строка карточки честно печатает «профиль —».
+    """
+    have = {row[1] for row in con.execute("PRAGMA table_info(tasks)")}
+    if "assignee" not in have:
+        return {}
+    return {str(card_id): str(profile or "")
+            for card_id, profile in con.execute("SELECT id, assignee FROM tasks")}
+
+
 def _cards(cfg_p: config_mod.Config, moment: float, data: dict) -> None:
     """Карточки `running`/`blocked` со свежестью heartbeat — только чтение борды."""
     db = Path(cfg_p.kanban_db)
@@ -383,6 +397,10 @@ def _cards(cfg_p: config_mod.Config, moment: float, data: dict) -> None:
         con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
         try:
             cards = keeper_scan._read_cards(con)
+            # Профиль карточки сканер не отдаёт (его выборка колонку `assignee` не берёт),
+            # а без него мёртв источник «хвосты ошибок из логов карточек»: режим читает
+            # колонку своим запросом, не расширяя чужой файл вне §3 постановки.
+            assignees = _assignees(con)
         finally:
             con.close()
     except sqlite3.Error as exc:
@@ -393,11 +411,12 @@ def _cards(cfg_p: config_mod.Config, moment: float, data: dict) -> None:
         if status not in ("running", "blocked"):
             continue
         heartbeat = _stamp(card.get("last_heartbeat_at")) or _stamp(card.get("last_event"))
+        card_id = str(card.get("id") or "")
         data["cards"].append({
-            "id": str(card.get("id") or ""),
+            "id": card_id,
             "title": str(card.get("title") or ""),
             "status": status,
-            "assignee": str(card.get("assignee") or ""),
+            "assignee": str(card.get("assignee") or assignees.get(card_id) or ""),
             "key": str(card.get("idempotency_key") or ""),
             "heartbeat_age_s": max(0, int(moment - heartbeat)) if heartbeat else 0,
         })
@@ -446,7 +465,10 @@ def _errors(cfg_p: config_mod.Config, data: dict) -> None:
     import step_metrics                         # noqa: PLC0415 - нужен только здесь
     roles = sorted({card["assignee"] for card in data["cards"] if card["assignee"]})
     if not roles:
-        _source(data, "logs", "skipped", "ролей карточек нет")
+        # Причина называется точно: пустой профиль и отсутствие карточек — разные беды.
+        _source(data, "logs", "skipped",
+                "у карточек нет профиля-исполнителя" if data["cards"]
+                else "карточек running/blocked нет")
         return
     found = 0
     for role in roles:
@@ -503,17 +525,61 @@ def _queue(cfg_p: config_mod.Config, moment: float, data: dict) -> None:
             "очередь пуста" if not entries else f"ожиданий {len(entries)}")
 
 
-def _cron(cfg_p: config_mod.Config, data: dict) -> None:
-    """Свежесть cron косвенно (Д6): метка `.pipeline/cron.json` и возраст истории."""
+def _history_age(cfg_p: config_mod.Config, moment: float) -> int | None:
+    """Возраст последней записи истории хоста (Д6); нет файла или меток — `None`.
+
+    Точное время прогона cron `hermes cron list` не отдаёт, поэтому свежесть меряется
+    косвенно — молчанием истории (`gate.append_history`). Второй источник не заводим.
+    """
+    path = _gate().history_path(cfg_p)
+    if not path.is_file():
+        return None
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines[-HISTORY_SCAN_LINES:]):
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(record, dict):
+            continue
+        stamp = _stamp(record.get("ts"))
+        if stamp > 0:
+            return max(0, int(moment - stamp))
+    return None
+
+
+def _cron(cfg_p: config_mod.Config, moment: float, interval_seconds: float,
+          data: dict) -> None:
+    """Свежесть cron косвенно (Д6): метка `.pipeline/cron.json` и возраст истории.
+
+    Метка без возраста истории не доказывает, что джоба жива: мёртвый cron читается
+    успокаивающе («метка есть, профиль есть»). Поэтому возраст считается всегда, когда
+    метка на месте, и молчание сверх интервала становится строкой разбора.
+    """
     marker = Path(cfg_p.repo) / ".pipeline" / "cron.json"
     payload = _read_json(marker) if marker.is_file() else {}
+    silence = _history_age(cfg_p, moment) if marker.is_file() else None
     data["cron"] = {"marker": marker.is_file(),
                     "skipped": bool(payload.get("skipped")),
-                    "profile": str(payload.get("driver") or "")}
+                    "profile": str(payload.get("driver") or ""),
+                    "silence_s": silence,
+                    "silent": bool(silence is not None and interval_seconds > 0
+                                   and silence > interval_seconds)}
     if not marker.is_file():
         _source(data, "cron", "skipped", "метки cron нет — проект, похоже, не установлен")
         return
-    _source(data, "cron", "ok", f"метка cron есть, профиль {data['cron']['profile'] or '—'}")
+    if silence is None:
+        _source(data, "cron", "skipped",
+                "метка cron есть, истории нет — свежесть cron не измерить")
+        return
+    _source(data, "cron", "ok",
+            f"метка cron есть, профиль {data['cron']['profile'] or '—'},"
+            f" последняя запись истории {_age_text(silence)} назад")
 
 
 def build_input(cfg_p: config_mod.Config, moment: float, interval_seconds: float,
@@ -535,7 +601,7 @@ def build_input(cfg_p: config_mod.Config, moment: float, interval_seconds: float
     _actions(cfg_p, moment, interval_seconds, data)
     _errors(cfg_p, data)
     _queue(cfg_p, moment, data)
-    _cron(cfg_p, data)
+    _cron(cfg_p, moment, interval_seconds, data)
     return data
 
 
@@ -592,6 +658,13 @@ def _rows(data: dict, wait_limit: int) -> dict:
         until = (data.get("pause") or {}).get("until") or ""
         stands.append({"text": f"{PAUSE_TEXT} до {until or '—'}",
                        "mark": MARK_SELF, "why": "пауза снимется сама по расписанию"})
+    cron = data.get("cron") or {}
+    if cron.get("silent"):
+        # Д6: мёртвый cron виден по молчанию истории — без этой строки он выглядел бы живым.
+        stands.append({"text": (f"cron молчит {_age_text(cron['silence_s'])}:"
+                                f" последняя запись истории старше интервала"),
+                       "mark": MARK_DECISION,
+                       "why": "разбор cron не перезапускает: джобу чинит владелец"})
     for error in data["errors"]:
         stands.append({"text": f"ошибки в логе роли {error['role']}:"
                                f" {error['lines'][-1][:120]}",
