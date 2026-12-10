@@ -6,8 +6,10 @@
 прогон с именем инструмента и `code: null`, а не `FileNotFoundError`. Ключ
 `step_runs.path: off` возвращает прежнее поведение: только `PATH`.
 
-Тесты T1–T9 постановки `docs/prompts/2026-12-10_17-S10_prompt.md` §4.1. Стенд —
-фикстуры `project`/`hermes_stub` и `gate.Paths`, как в `test_runs_exec.py::stand`.
+Тесты T1–T9 постановки `docs/prompts/2026-12-10_17-S10_prompt.md` §4.1 плюс T10 —
+круг правок по ревью (находки F1–F3: цепочка `a && b`, отдельная строка сбоя, полный
+`ruff check .`). Стенд — фикстуры `project`/`hermes_stub` и `gate.Paths`, как в
+`test_runs_exec.py::stand`.
 """
 from __future__ import annotations
 
@@ -89,6 +91,20 @@ def stand(root: Path, runs: list[str], *,
 def venv_dir(root: Path) -> Path:
     """Каталог venv проекта: `Scripts` на Windows, `bin` на POSIX (Д1)."""
     return root / ".venv" / ("Scripts" if os.name == "nt" else "bin")
+
+
+def ruff_config_text() -> str:
+    """`ruff.toml` стенда T9: тот же узкий набор правил, что у репозитория (F1).
+
+    Копия движка в `.pipeline/` линтеру проекта не подотчётна: без `exclude` прогон
+    `ruff check .` краснел бы на чужих файлах (`Found 192 errors`) и доказывал бы не
+    резолв инструмента, а чужую базу. Проверка `argv[0]` при этом не ослабляется.
+    """
+    return ("# Стенд T9: копия движка в `.pipeline` — не предмет линта проекта.\n"
+            'target-version = "py311"\n'
+            'exclude = [".pipeline", ".venv"]\n\n'
+            "[lint]\n"
+            'select = ["E4", "E7", "E9", "F"]\n')
 
 
 def make_tool(folder: Path, name: str, text: str) -> Path:
@@ -264,7 +280,14 @@ def test_t8_step_runs_path_parsing(project: Path):
 
 
 def test_t9_real_ruff_with_clean_path(project: Path, monkeypatch: pytest.MonkeyPatch):
-    """T9: настоящий ruff при вычищенном `PATH` — зелёный прогон «All checks passed» (Д7)."""
+    """T9: настоящий ruff при вычищенном `PATH` — зелёный прогон «All checks passed» (Д7).
+
+    Прогон ровно `ruff check .`, как требует «Готово =» плана: стенд несёт копию движка
+    в `.pipeline/`, и без конфига линтер находил бы в ней чужие ошибки (`Found 192
+    errors`), а не резолв. Поэтому в стенд пишется `ruff.toml` с тем же узким набором
+    правил, что у репозитория, и с `exclude` для `.pipeline`/`.venv` (F1): проверка
+    `argv[0]` не ослаблена — инструмент обязан прийти из `.venv` проекта.
+    """
     repo = Path(__file__).resolve().parents[2]
     source = repo / ".venv" / ("Scripts" if os.name == "nt" else "bin") / \
         ("ruff.exe" if os.name == "nt" else "ruff")
@@ -278,14 +301,43 @@ def test_t9_real_ruff_with_clean_path(project: Path, monkeypatch: pytest.MonkeyP
     target = target_dir / ("ruff.exe" if os.name == "nt" else "ruff")
     shutil.copy2(source, target)
     target.chmod(0o755)
+    (project / "ruff.toml").write_text(ruff_config_text(), encoding="utf-8")
     (project / "app").mkdir(exist_ok=True)
     (project / "app" / "step.py").write_text("def f():\n    return 1\n", encoding="utf-8")
-    p = stand(project, ["- Прогон: `ruff check app/step.py` → exit 0"])
+    p = stand(project, ["- Прогон: `ruff check .` → exit 0"])
     restrict_path(monkeypatch)
 
-    argv = gate.runs_argv(p, "ruff check app/step.py")
+    argv = gate.runs_argv(p, "ruff check .")
     row = run_row(project, p)
 
     assert Path(argv[0]).resolve().parent == target_dir.resolve()
     assert (row["outcome"], row["code"]) == ("green", 0)
     assert "All checks passed" in row["tail"]
+
+
+# ─────────────────────────── T10: цепочка `a && b` ───────────────────────────
+
+
+def test_t10_chain_second_tool_missing_is_red(project: Path,
+                                              monkeypatch: pytest.MonkeyPatch):
+    """T10 (F2): `a && b`, вторая команда не найдена — красный с её именем, первая отработала.
+
+    Ветвь «инструмент не найден» стоит внутри цикла по сегментам, и покрытие одной
+    командой её не держало: склейка `argv` и признака ломается именно на цепочке.
+    Проверяется факт выполнения первой команды (её отметка в хвосте), имя второго
+    инструмента, `code: null` и то, что текст сбоя начат отдельной строкой (F3).
+    """
+    make_tool(venv_dir(project), "tool_s10_ok", "first_ok_s10")
+    p = stand(project, ["- Прогон: `tool_s10_ok && tool_s10_gone` → exit 0"])
+    restrict_path(monkeypatch)
+
+    row = run_row(project, p)
+
+    assert (row["outcome"], row["code"]) == ("red", None)
+    tail = row["tail"]
+    assert "first_ok_s10" in tail, "первая команда цепочки не исполнилась"
+    assert "не найден ни в venv проекта, ни в PATH" in tail
+    assert "FileNotFoundError" not in tail
+    assert row["reason"] == "прогон не запустился"
+    marker = tail.index("инструмент tool_s10_gone")
+    assert tail[:marker].endswith("\n"), "текст сбоя склеен с выводом первой команды"

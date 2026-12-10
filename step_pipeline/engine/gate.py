@@ -1865,7 +1865,7 @@ def runs_proof_for(p: Paths, step_id: str, sha: str) -> dict | None:
     return proof if proof is not None else load_runs_proof(p, step_id, head_commit(p))
 
 
-def _runs_exe(p: Paths, token: str) -> tuple[str, str | None]:
+def _runs_exe(p: Paths, token: str, probe: bool | None = None) -> tuple[str, str | None]:
     """Первый токен прогона и признак «не найден» (план 17, S10, Д2).
 
     Порядок: токен с разделителем пути уходит как есть (Д5 — `./x`, `sub/y`,
@@ -1878,10 +1878,15 @@ def _runs_exe(p: Paths, token: str) -> tuple[str, str | None]:
     Второй элемент — имя токена, которого не нашлось нигде при включённой пробе; `None` —
     токен разрешён или искать было нечего. `step_runs.path: off` выключает и пробу, и
     признак: поведение прежнее (только `PATH`, сбой — исключение в хвосте, Д3).
+
+    `probe` — уже вычисленный флаг пробы: исполнение читает настройки один раз
+    (`settings = p.cfg.step_runs`) и передаёт его сюда, чтобы не обращаться к конфигу
+    второй раз и не проверять одну и ту же строку на каждом токене (F4).
     """
     if _has_path_sep(token):
         return token, None
-    probe = _path_probe(p)
+    if probe is None:
+        probe = _path_probe(getattr(p.cfg, "step_runs", None) or {})
     found = _venv_exe(p, token) if probe else None
     resolved = shutil.which(token) or ""
     if found:
@@ -1891,13 +1896,14 @@ def _runs_exe(p: Paths, token: str) -> tuple[str, str | None]:
     return token, (token if probe else None)
 
 
-def _path_probe(p: Paths) -> bool:
-    """Включена ли проба venv проекта: `step_runs.path` — `venv` (умолчание) или `off`."""
-    settings = getattr(p.cfg, "step_runs", None) or {}
-    try:
-        mode = str(settings.get("path") or "venv").strip().lower()
-    except AttributeError:
-        return True
+def _path_probe(settings: dict) -> bool:
+    """Включена ли проба venv проекта: `step_runs.path` — `venv` (умолчание) или `off`.
+
+    Настройки приходят словарём, который исполнение уже прочитало
+    (`settings = p.cfg.step_runs` в `run_step_runs`): второе обращение к конфигу и защита
+    от не-словаря не нужны — `getattr(..., None) or {}` на стороне вызова и так даёт dict (F4).
+    """
+    mode = str(settings.get("path") or "venv").strip().lower()
     return mode != "off"
 
 
@@ -1959,17 +1965,18 @@ def runs_argv(p: Paths, command: str) -> list[str]:
     return _runs_argv_of(p, shlex.split(str(command or ""), posix=True))
 
 
-def _runs_argv_of(p: Paths, tokens: list[str]) -> list[str]:
+def _runs_argv_of(p: Paths, tokens: list[str], probe: bool | None = None) -> list[str]:
     """`argv` одной команды из готовых токенов: первый токен — интерпретатор, venv, `PATH`.
 
     Отдельно от `runs_argv`, потому что цепочка `a && b` — это несколько команд в одной
     строке плана, и разворот первого токена нужен КАЖДОЙ из них: иначе `python ... &&
     python ...` исполнил бы вторую половину чужим `python` из `PATH`.
     """
-    return _runs_argv_full(p, tokens)[0]
+    return _runs_argv_full(p, tokens, probe)[0]
 
 
-def _runs_argv_full(p: Paths, tokens: list[str]) -> tuple[list[str], str | None]:
+def _runs_argv_full(p: Paths, tokens: list[str],
+                    probe: bool | None = None) -> tuple[list[str], str | None]:
     """`argv` и имя ненайденного инструмента: признак нужен исполнению (`run_step_runs`).
 
     Публичные `runs_argv`/`runs_segments` отдают только `argv` — их форма остаётся
@@ -1980,7 +1987,7 @@ def _runs_argv_full(p: Paths, tokens: list[str]) -> tuple[list[str], str | None]
     if argv and argv[0] in ("python", "python3"):
         argv[0] = _python(p)
     if argv:
-        argv[0], missing = _runs_exe(p, argv[0])
+        argv[0], missing = _runs_exe(p, argv[0], probe)
     return argv, missing
 
 
@@ -2006,15 +2013,20 @@ def runs_segments(p: Paths, command: str) -> list[list[str]]:
     return [argv for argv, _missing in _runs_segments_full(p, command)]
 
 
-def _runs_segments_full(p: Paths, command: str) -> list[tuple[list[str], str | None]]:
-    """Команды строки «Прогон» вместе с именем ненайденного инструмента каждой (S10)."""
+def _runs_segments_full(p: Paths, command: str,
+                        probe: bool | None = None) -> list[tuple[list[str], str | None]]:
+    """Команды строки «Прогон» вместе с именем ненайденного инструмента каждой (S10).
+
+    `probe` — флаг пробы venv, прочитанный исполнением из `p.cfg.step_runs` один раз:
+    цепочка `a && b` не должна перечитывать конфиг на каждом сегменте (F4).
+    """
     segments: list[list[str]] = [[]]
     for token in shlex.split(str(command or ""), posix=True):
         if token == RUNS_AND:
             segments.append([])
         else:
             segments[-1].append(token)
-    return [_runs_argv_full(p, segment) for segment in segments if segment]
+    return [_runs_argv_full(p, segment, probe) for segment in segments if segment]
 
 
 def _seconds_text(seconds: float) -> str:
@@ -2136,6 +2148,8 @@ def run_step_runs(p: Paths, step: dict) -> dict | None:
                         plan_id=p.plan_id)
     settings = p.cfg.step_runs
     limit = runs_budget_limit(settings, declared)
+    # Проба venv включается конфигом один раз на весь вызов: `off` — только `PATH` (Д3, F4).
+    probe = _path_probe(settings)
     rows: list[dict] = []
     spent = 0.0
     for run in declared:
@@ -2150,7 +2164,7 @@ def run_step_runs(p: Paths, step: dict) -> dict | None:
                          "value": str(run.get("value") or ""), "outcome": "skipped",
                          "code": None, "seconds": 0.0, "tail": ""})
             continue
-        segments = _runs_segments_full(p, command)
+        segments = _runs_segments_full(p, command, probe)
         started = time.monotonic()
         deadline = started + timeout
         code: int | None = None
@@ -2160,8 +2174,11 @@ def run_step_runs(p: Paths, step: dict) -> dict | None:
             if missing is not None:
                 # Инструмента нет ни в venv проекта, ни в PATH (S10, Д4): красный прогон с
                 # именем инструмента и `code: null`, а не `FileNotFoundError` в хвосте.
+                # Текст идёт отдельной строкой: в цепочке `a && b` первая команда уже
+                # могла что-то напечатать, и склейка читалась бы как «…выводинструмент b не
+                # найден…» (F3). Исход и поведение от разделителя не зависят.
                 code = None
-                output += (f"инструмент {missing} не найден ни в venv проекта, ни в PATH")
+                output += f"\nинструмент {missing} не найден ни в venv проекта, ни в PATH"
                 break
             # Таймаут пункта «Прогон» считается на всю цепочку `&&`, а не на каждый её шаг:
             # иначе `a && b` держал бы шаг вдвое дольше объявленного в плане.
