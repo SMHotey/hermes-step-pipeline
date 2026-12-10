@@ -19,7 +19,7 @@ import pytest
 
 import config as config_mod
 import gate
-from engine_kit import cards, make_project
+from engine_kit import cards, complete, make_project
 
 STEP_CARD = "planloop:1:S1:step"
 PROMPT_CARD = "planloop:1:S1:prompt"
@@ -95,7 +95,15 @@ def step_cards(db: Path) -> list[dict]:
 def prompt_cards(db: Path) -> list[dict]:
     try:
         return [row for row in cards(db) if row["key"] == PROMPT_CARD]
-    except Exception:  # noqa: BLE001 - борды ещё нет, значит и карточки нет
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def cards_like(db: Path, suffix: str) -> list[dict]:
+    """Карточки, ключ которых оканчивается на `suffix` (вид заказа, а не шаг)."""
+    try:
+        return [row for row in cards(db) if str(row["key"]).endswith(suffix)]
+    except Exception:  # noqa: BLE001 - борды нет, значит и карточек нет
         return []
 
 
@@ -308,6 +316,72 @@ def test_enforce_clears_when_profile_trusts_project(tmp_path, hermes_stub,
     assert result["decision"]["action"] == "create_step"
     assert [row["assignee"] for row in step_cards(hermes_stub)] == ["demo"]
     assert gate.load_stop(p) is None
+
+
+def test_enforce_prompt_order_keeps_trust_stop(tmp_path, hermes_stub, isolated_hermes_home):
+    """C4/F1: отказ по доверию не выдаётся за «постановку заказать не удалось».
+
+    Ветка «нет постановки» заказывает карточку промптеру и пишет свой `prompt_missing`.
+    Правило доверия останавливало заказ раньше, `create_card` возвращал None — и ветка
+    затирала стоп `trust_untrusted` ложным «заказана роли … (карточку заказа создать
+    не удалось)». Владелец получал стоп без команды `skills trust`.
+    """
+    root = stand(tmp_path, "enforce-prompt", mode="enforce", prompt=False)
+    write_profile(isolated_hermes_home, "prompter", trust_block([OTHER_PROJECT]))
+    write_profile(isolated_hermes_home, "demo", trust_block([str(Path(root).resolve())]))
+
+    p, result, sent = run(root)
+
+    assert result["decision"]["action"] == "stop"
+    assert result["applied"] is True
+    stop = gate.load_stop(p)
+    assert stop and stop["kind"] == "incident"
+    assert stop["code"] == "trust_untrusted"
+    assert "prompter" in stop["reason"]
+    assert "skills trust" in stop["reason"]
+    assert str(Path(root).resolve()) in stop["reason"]
+    assert prompt_cards(hermes_stub) == []
+    assert step_cards(hermes_stub) == []
+    # `result.detail` и `last_action` не называют несуществующую карточку.
+    assert "не удалось" not in str(result["detail"])
+    assert ": None" not in str(result["detail"])
+    assert gate.load_state(p).get("last_action") == "stop:trust"
+    sent_before = len(sent)
+
+    second = gate.run_gate(p, notify_fn=sent.append)
+
+    assert second["decision"]["action"] == "idle"
+    assert second["decision"].get("incident") is True
+    assert second["applied"] is False
+    assert len(sent) == sent_before
+    assert (gate.load_stop(p) or {}).get("reason") == stop["reason"]
+    assert prompt_cards(hermes_stub) == []
+
+
+def test_enforce_review_order_keeps_trust_stop(tmp_path, hermes_stub, isolated_hermes_home):
+    """C4/F1: та же грань на соседней ветке — ревью не заказано, стоп про доверие.
+
+    Находка — класс, а не строка: все ветки заказа после отказа по доверию обязаны
+    промолчать о борде. Здесь проверяется ветка `create_review`: `detail` называл
+    «карточка ревью: None», а `touch("create_review:None")` стирал ожидание.
+    """
+    root = stand(tmp_path, "enforce-review", mode="enforce")
+    write_profile(isolated_hermes_home, "demo", trust_block([str(Path(root).resolve())]))
+    p, _first, _sent = run(root)
+    assert complete(hermes_stub, ":step") == 1
+    write_profile(isolated_hermes_home, "reviewer", trust_block([OTHER_PROJECT]))
+
+    sent: list[str] = []
+    result = gate.run_gate(p, notify_fn=sent.append)
+
+    assert result["decision"]["action"] == "stop"
+    stop = gate.load_stop(p) or {}
+    assert stop.get("code") == "trust_untrusted"
+    assert "reviewer" in str(stop.get("reason") or "")
+    assert "skills trust" in str(stop.get("reason") or "")
+    assert cards_like(hermes_stub, ":review:1") == []
+    assert ": None" not in str(result["detail"])
+    assert gate.load_state(p).get("last_action") == "stop:trust"
 
 
 # --- C5. Доверенный профиль — полная тишина ----------------------------------------

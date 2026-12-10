@@ -11094,6 +11094,16 @@ def run_gate(p: Paths, execute: bool = True, create_card=_create_card,
     #: стоп, не должна перебивать причину доверия своим текстом.
     trust_hit: dict = {}
 
+    def trust_stopped() -> bool:
+        """Заказ карточки не состоялся по правилу доверия, а не по отказу борды.
+
+        Ветки заказа различают эти два случая (находка F1 ревью 19-S7): при `trust_hit`
+        стоп уже записан `trust_gate` с профилем, путём и командой, `result` заполнен его
+        причиной, и собственный стоп ветки («создать не удалось») перебил бы её текстом
+        про борду, а `touch("create_<вид>:None")` стёр бы ожидание. Образец — `escalate_attempt`.
+        """
+        return bool(trust_hit)
+
     def trust_of(profile: str) -> dict:
         name = str(profile or "").strip()
         if name not in trust_cache:
@@ -11340,7 +11350,7 @@ def run_gate(p: Paths, execute: bool = True, create_card=_create_card,
             skills = p.cfg.prompt_skills
         cid = create_card(p, title, body, assignee, key, skills,
                           max_runtime=f"{limit_s // 60}m" if limit_s else None)
-        if trust_hit:
+        if trust_stopped():
             # Заказ остановлен правилом доверия (19-S7): свой стоп «повтор не заказан» здесь
             # перебил бы причину доверия и увёл владельца не к той команде.
             return result
@@ -11383,6 +11393,10 @@ def run_gate(p: Paths, execute: bool = True, create_card=_create_card,
             order_id = create_card(p, f"[постановка {plan_id} {step['id']}] {step['title']}",
                                    prompt_order_body(p, step), p.cfg.prompter, order_key,
                                    p.cfg.prompt_skills, max_runtime=p.cfg.prompt_runtime)
+            if trust_stopped():
+                # Постановщик не доверен проекту: стоп `trust_untrusted` уже стоит, и текст
+                # про «заказана роли … (карточку создать не удалось)» был бы ложью (19-S7, F1).
+                return result
             where = f"карточка {order_id}" if order_id else "карточку заказа создать не удалось"
             reason = (f"нет постановки шага {step['id']}: заказана роли {p.cfg.prompter} ({where}); "
                       f"ожидается {p.cfg.rel(Path(p.cfg.prompts_dir))}/<дата>_{plan_id}-{step['id']}"
@@ -11408,6 +11422,10 @@ def run_gate(p: Paths, execute: bool = True, create_card=_create_card,
         cid = create_card(p, f"[план {plan_id} {step['id']}] {step['title']}",
                           step_card_body(p, step, prompt, package=package), assignee, key,
                           p.cfg.step_skills, max_runtime=p.cfg.step_runtime)
+        if trust_stopped():
+            # Профиль-исполнитель не доверен проекту: причина и стоп уже от `trust_gate`,
+            # карточки нет — «не смог создать» и `create_step:None` были бы ложью (F1).
+            return result
         if reused_card(cid, key, f"шаг {step['id']}"):
             return result
         result.update(applied=bool(cid), detail=f"карточка шага: {cid}")
@@ -11449,6 +11467,9 @@ def run_gate(p: Paths, execute: bool = True, create_card=_create_card,
         cid = create_card(p, f"[разведка {plan_id}] Разведка плана: готовые решения",
                           scout_card_body(p, ctx.get("steps") or []), profile, key,
                           scout_skills(p.cfg), max_runtime=scout_runtime(p.cfg))
+        if trust_stopped():
+            # Профиль разведки не доверен: стоп `trust_untrusted` уже стоит (F1, 19-S7).
+            return result
         if reused_card(cid, key, "разведка плана"):
             return result
         result.update(applied=bool(cid),
@@ -11475,6 +11496,9 @@ def run_gate(p: Paths, execute: bool = True, create_card=_create_card,
                                                 profile, round_no=round_no),
                           profile, key, plan_review_skills(p.cfg),
                           max_runtime=plan_review_runtime(p.cfg))
+        if trust_stopped():
+            # Ревьюер плана не доверен: стоп с командой доверия уже записан (F1, 19-S7).
+            return result
         if reused_card(cid, key, "ревью плана"):
             return result
         result.update(applied=bool(cid), detail=f"карточка ревью плана: {cid}")
@@ -11517,6 +11541,9 @@ def run_gate(p: Paths, execute: bool = True, create_card=_create_card,
                                              max_rounds=plan_fix_budget(ctx)),
                           profile, key, plan_fix_skills(p.cfg),
                           max_runtime=plan_fix_runtime(p.cfg))
+        if trust_stopped():
+            # Правка плана не заказана: профиль не доверен, стоп уже с командой (F1, 19-S7).
+            return result
         if reused_card(cid, key, "правка плана по ревью"):
             return result
         result.update(applied=bool(cid), detail=f"карточка правок плана: {cid}")
@@ -11551,6 +11578,9 @@ def run_gate(p: Paths, execute: bool = True, create_card=_create_card,
             p, f"[правка по разведке {plan_id}] Правка плана по разведке (круг {round_no})",
             scout_fix_card_body(p, ctx, round_no), profile, key, plan_fix_skills(p.cfg),
             max_runtime=plan_fix_runtime(p.cfg))
+        if trust_stopped():
+            # Правка по разведке не заказана: профиль не доверен, причина уже в стопе (F1).
+            return result
         if reused_card(cid, key, "правка плана по разведке"):
             return result
         result.update(applied=bool(cid), detail=f"карточка правки плана по разведке: {cid}")
@@ -11585,6 +11615,9 @@ def run_gate(p: Paths, execute: bool = True, create_card=_create_card,
         cid = create_card(p, f"[постановка {plan_id} {step_id}] {data.get('title', '')}",
                           prompt_order_body(p, data), p.cfg.prompter, key,
                           p.cfg.prompt_skills, max_runtime=p.cfg.prompt_runtime)
+        if trust_stopped():
+            # Постановка не заказана: профиль промптера не доверен, стоп уже стоит (F1).
+            return result
         where = f"карточка {cid}" if cid else "карточку заказа создать не удалось"
         ordered = f"постановка {step_id} заказана заранее: {where}"
         result.update(applied=bool(cid),
@@ -11605,6 +11638,9 @@ def run_gate(p: Paths, execute: bool = True, create_card=_create_card,
                           p.cfg.reviewer, key, p.cfg.review_skills,
                           parent=decision.get("parent"),
                           max_runtime=p.cfg.review_runtime)
+        if trust_stopped():
+            # Ревью не заказано: профиль ревьюера не доверен проекту, стоп уже стоит (F1).
+            return result
         result.update(applied=bool(cid), detail=f"карточка ревью: {cid}")
         touch(f"create_review:{cid}")
         if cid:
@@ -11639,6 +11675,9 @@ def run_gate(p: Paths, execute: bool = True, create_card=_create_card,
                                                   round_no=round_no),
                           p.cfg.reviewer, key, p.cfg.review_skills,
                           max_runtime=p.cfg.review_runtime)
+        if trust_stopped():
+            # Ревью постановки не заказано: профиль ревьюера не доверен (F1, 19-S7).
+            return result
         result.update(applied=bool(cid), detail=f"карточка ревью постановки: {cid}")
         if cid:
             # Опора отпечатка входа (план 12, S1): «эта редакция уходит ревьюеру». Пишется и
@@ -11691,6 +11730,9 @@ def run_gate(p: Paths, execute: bool = True, create_card=_create_card,
                                         spec=spec_items)
         cid = create_card(p, title, body, p.cfg.prompter, key, p.cfg.prompt_skills,
                           max_runtime=p.cfg.prompt_runtime)
+        if trust_stopped():
+            # Переписывание постановки не заказано: профиль промптера не доверен (F1).
+            return result
         result.update(applied=bool(cid), detail=f"карточка переписывания постановки: {cid}")
         if cid and not stale and not decision.get("spec"):
             # База правила «0 закрытых» (12-S2): что было открыто до правки. Пишется только
@@ -11748,6 +11790,9 @@ def run_gate(p: Paths, execute: bool = True, create_card=_create_card,
                                            prompt_rel(p, prev_id)),
                           p.cfg.reviewer, key, p.cfg.review_skills,
                           parent=decision.get("parent"), max_runtime=p.cfg.review_runtime)
+        if trust_stopped():
+            # Повторное ревью не заказано: профиль ревьюера не доверен (F1, 19-S7).
+            return result
         result.update(applied=bool(cid), detail=f"повторное ревью {prev_id}: {cid}")
         touch(f"create_rereview:{cid}")
         if cid:
@@ -11794,6 +11839,9 @@ def run_gate(p: Paths, execute: bool = True, create_card=_create_card,
                                                     .get("verdict") or ""))
         cid = create_card(p, title, body, assignee, key, p.cfg.step_skills,
                           parent=decision.get("parent"), max_runtime=p.cfg.step_runtime)
+        if trust_stopped():
+            # Правки не заказаны: профиль исполнителя не доверен, стоп уже стоит (F1).
+            return result
         result.update(applied=bool(cid), detail=f"карточка правок: {cid}")
         touch(f"create_fix:{cid}")
         if cid and by_runs:
@@ -11871,6 +11919,9 @@ def run_gate(p: Paths, execute: bool = True, create_card=_create_card,
             fix_return_card_body(p, step, round_no, problems, report_rel),
             assignee, key, p.cfg.step_skills,
             parent=fix_card_id, max_runtime=p.cfg.step_runtime)
+        if trust_stopped():
+            # Возврат правок не заказан: профиль не доверен, причина уже в стопе (F1).
+            return result
         ids = ", ".join(problems)
         result.update(applied=bool(cid), detail=f"возврат карточки правок: {cid}, "
                                                f"без формы: {ids}")
