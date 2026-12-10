@@ -1865,19 +1865,83 @@ def runs_proof_for(p: Paths, step_id: str, sha: str) -> dict | None:
     return proof if proof is not None else load_runs_proof(p, step_id, head_commit(p))
 
 
-def _runs_exe(token: str) -> str:
-    """Первый токен прогона — так, как его нашла бы оболочка: `shutil.which` по `PATH`.
+def _runs_exe(p: Paths, token: str) -> tuple[str, str | None]:
+    """Первый токен прогона и признак «не найден» (план 17, S10, Д2).
 
-    На Windows `npm`, `npx`, `yarn`, `gradle` — это `*.cmd`-обёртки в `PATH`, а
-    `CreateProcess` дописывает к имени только `.exe`: строка «- Прогон» вида
-    `npm --prefix web ci` падала `FileNotFoundError [WinError 2]`, хотя человек ту же
-    строку в `cmd` исполняет. `which` читает `PATHEXT` и отдаёт полный путь с
-    расширением, обёртка запускается напрямую — оболочка для этого не нужна (D1).
+    Порядок: токен с разделителем пути уходит как есть (Д5 — `./x`, `sub/y`,
+    абсолютный путь); иначе сначала проба в `.venv` проекта (`.venv/Scripts` на Windows,
+    `.venv/bin` на POSIX, Д1), затем `shutil.which` по `PATH` — ровно один вызов на
+    неразвёрнутый токен (его держит соседний тест, F11). На Windows `which` читает
+    `PATHEXT` и отдаёт полный путь с расширением: `npm`, `npx`, `yarn`, `gradle` — это
+    `*.cmd`-обёртки, а `CreateProcess` дописывает к имени только `.exe` (D1 шага 9-S2).
 
-    Файла нет — токен остаётся дословно, и прогон краснеет по-настоящему: имя команды
-    пришло из строки плана (D8), а не из движка.
+    Второй элемент — имя токена, которого не нашлось нигде при включённой пробе; `None` —
+    токен разрешён или искать было нечего. `step_runs.path: off` выключает и пробу, и
+    признак: поведение прежнее (только `PATH`, сбой — исключение в хвосте, Д3).
     """
-    return shutil.which(token) or token
+    if _has_path_sep(token):
+        return token, None
+    probe = _path_probe(p)
+    found = _venv_exe(p, token) if probe else None
+    resolved = shutil.which(token) or ""
+    if found:
+        return found, None
+    if resolved:
+        return resolved, None
+    return token, (token if probe else None)
+
+
+def _path_probe(p: Paths) -> bool:
+    """Включена ли проба venv проекта: `step_runs.path` — `venv` (умолчание) или `off`."""
+    settings = getattr(p.cfg, "step_runs", None) or {}
+    try:
+        mode = str(settings.get("path") or "venv").strip().lower()
+    except AttributeError:
+        return True
+    return mode != "off"
+
+
+def _has_path_sep(token: str) -> bool:
+    """Токен содержит разделитель пути? Тогда venv не спрашиваем (Д5)."""
+    return any(sep and sep in token for sep in
+               (os.sep, os.altsep, "/", "\\"))
+
+
+def _venv_tool_dir(p: Paths) -> Path:
+    """Каталог инструментов venv проекта: `.venv/Scripts` (Windows) или `.venv/bin`.
+
+    Ровно `.venv`: у проектов реестра каталог называется так, а `venv/` и `VIRTUAL_ENV`
+    не добавляются — расширение мест поиска без требования шага (Д1).
+    """
+    return Path(p.repo) / ".venv" / ("Scripts" if os.name == "nt" else "bin")
+
+
+def _venv_exe(p: Paths, token: str) -> str | None:
+    """Файловая проба инструмента в venv проекта по правилам `shutil.which` (Д2).
+
+    На Windows имя дополняется расширениями `PATHEXT` (`ruff` → `ruff.exe`); если
+    расширение уже своё (`npm.cmd`), оно не дублируется. На POSIX требуется право на
+    исполнение. Найденный путь полный: `CreateProcess` иначе допишет своё расширение.
+    """
+    folder = _venv_tool_dir(p)
+    if not folder.is_dir():
+        return None
+    names = [token]
+    if os.name == "nt":
+        exts = [ext for ext in
+                os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(os.pathsep) if ext]
+        if Path(token).suffix.lower() not in {ext.lower() for ext in exts}:
+            names = [token + ext for ext in exts] + [token]
+    for name in names:
+        candidate = folder / name
+        try:
+            if not candidate.is_file():
+                continue
+        except OSError:
+            continue
+        if os.name == "nt" or os.access(str(candidate), os.X_OK):
+            return str(candidate)
+    return None
 
 
 def runs_argv(p: Paths, command: str) -> list[str]:
@@ -1885,27 +1949,39 @@ def runs_argv(p: Paths, command: str) -> list[str]:
     `shell` не участвует (D1): поведение `cmd.exe` и `sh` на одной строке различается, а
     план обязан давать один и тот же результат на любой машине.
 
-    Первый токен `python`/`python3` заменяется на интерпретатор движка (D2): голый
-    `python` в PATH — чужой venv, а строки «- Прогон» почти всегда начинаются с него.
-    Остальные имена разворачиваются по `PATH` (`_runs_exe`): без этого `*.cmd`-обёртки
-    Windows не запускаются вовсе.
+    Первый токен `python`/`python3` заменяется на интерпретатор движка (D2 шага 9-S2):
+    голый `python` в `PATH` — чужой venv, а строки «- Прогон» почти всегда начинаются с
+    него. Остальные имена ищутся сначала в `.venv` проекта, затем в `PATH` (S10): иначе
+    `ruff`, лежащий только в venv, давал `FileNotFoundError`, а `pytest` из чужого venv
+    в `PATH` исполнялся молча. Форма возврата — прежняя `list[str]`: признак «не найден»
+    зовут только внутри движка (`_runs_exe`).
     """
     return _runs_argv_of(p, shlex.split(str(command or ""), posix=True))
 
 
 def _runs_argv_of(p: Paths, tokens: list[str]) -> list[str]:
-    """`argv` одной команды из готовых токенов: первый токен — интерпретатор и `PATH`.
+    """`argv` одной команды из готовых токенов: первый токен — интерпретатор, venv, `PATH`.
 
     Отдельно от `runs_argv`, потому что цепочка `a && b` — это несколько команд в одной
     строке плана, и разворот первого токена нужен КАЖДОЙ из них: иначе `python ... &&
     python ...` исполнил бы вторую половину чужим `python` из `PATH`.
     """
+    return _runs_argv_full(p, tokens)[0]
+
+
+def _runs_argv_full(p: Paths, tokens: list[str]) -> tuple[list[str], str | None]:
+    """`argv` и имя ненайденного инструмента: признак нужен исполнению (`run_step_runs`).
+
+    Публичные `runs_argv`/`runs_segments` отдают только `argv` — их форма остаётся
+    внешним контрактом (F11), а «не найден» доносится внутренним путём.
+    """
     argv = list(tokens)
+    missing: str | None = None
     if argv and argv[0] in ("python", "python3"):
         argv[0] = _python(p)
     if argv:
-        argv[0] = _runs_exe(argv[0])
-    return argv
+        argv[0], missing = _runs_exe(p, argv[0])
+    return argv, missing
 
 
 #: Разделитель команд внутри одной строки «Прогон»: вторая команда идёт только после
@@ -1922,14 +1998,23 @@ def runs_segments(p: Paths, command: str) -> list[list[str]]:
     Пустые сегменты (`a &&`, `&& b`) отбрасываются: оболочка ругается на них синтаксисом,
     а прогону нужен код возврата, а не текст разбора. Ни одного сегмента — пустой список,
     и прогон краснеет «не запустился», как на пустой команде.
+
+    Форма — `list[list[str]]`, прежняя (F11). Признак «инструмент не найден» несёт
+    внутренний двойник `_runs_segments_full`: исполнение пишет по нему красную строку с
+    именем инструмента (S10).
     """
+    return [argv for argv, _missing in _runs_segments_full(p, command)]
+
+
+def _runs_segments_full(p: Paths, command: str) -> list[tuple[list[str], str | None]]:
+    """Команды строки «Прогон» вместе с именем ненайденного инструмента каждой (S10)."""
     segments: list[list[str]] = [[]]
     for token in shlex.split(str(command or ""), posix=True):
         if token == RUNS_AND:
             segments.append([])
         else:
             segments[-1].append(token)
-    return [_runs_argv_of(p, segment) for segment in segments if segment]
+    return [_runs_argv_full(p, segment) for segment in segments if segment]
 
 
 def _seconds_text(seconds: float) -> str:
@@ -2015,7 +2100,9 @@ def run_step_runs(p: Paths, step: dict) -> dict | None:
     Первым читается доказательство текущего sha: файл есть — возвращается он как есть и
     НЕ запускается ни одной команды (F03, тест 7). Иначе прогоны идут по порядку списка
     `step["runs"]` в корне проекта: `argv` собирают `runs_argv`/`runs_segments` (без
-    `shell`, D1), цепочка `a && b` идёт по порядку и встаёт на первом ненулевом коде
+    `shell`, D1); первый токен ищется в `.venv` проекта, затем в `PATH` (S10), а не
+    найденный нигде даёт красную строку с именем инструмента и `code: null`, не запуская
+    процесса. Цепочка `a && b` идёт по порядку и встаёт на первом ненулевом коде
     (код строки — код последней исполненной команды), вывод читается в UTF-8 с
     `errors="replace"`, stdout и stderr склеиваются, хвост — 2000
     символов. Исход каждого прогона — строка доказательства: `green`, `red`, `timeout`
@@ -2063,13 +2150,19 @@ def run_step_runs(p: Paths, step: dict) -> dict | None:
                          "value": str(run.get("value") or ""), "outcome": "skipped",
                          "code": None, "seconds": 0.0, "tail": ""})
             continue
-        segments = runs_segments(p, command)
+        segments = _runs_segments_full(p, command)
         started = time.monotonic()
         deadline = started + timeout
         code: int | None = None
         output = ""
         timed_out = False
-        for argv in segments:
+        for argv, missing in segments:
+            if missing is not None:
+                # Инструмента нет ни в venv проекта, ни в PATH (S10, Д4): красный прогон с
+                # именем инструмента и `code: null`, а не `FileNotFoundError` в хвосте.
+                code = None
+                output += (f"инструмент {missing} не найден ни в venv проекта, ни в PATH")
+                break
             # Таймаут пункта «Прогон» считается на всю цепочку `&&`, а не на каждый её шаг:
             # иначе `a && b` держал бы шаг вдвое дольше объявленного в плане.
             left = deadline - time.monotonic()
