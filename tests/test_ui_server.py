@@ -4056,3 +4056,377 @@ def test_step_card_shows_metrics_text(server):
     assert status == 200 and data["ok"]
     empty = data["cards"][0]
     assert empty["metrics"] == {} and empty["metrics_text"] == ""
+
+
+# ─────────────── девять ключей поведения из формы (план 19, S8) ───────────────
+#
+# План 19 / S8: простой, который лечится одной цифрой, лечится из панели, а не правкой
+# файла руками. Правила панели повторяют правила движка (движок не импортируется —
+# инвариант `project.py`), поэтому у каждого ключа свой тест: сохранение, отказ с адресом
+# ключа на битом значении и паритет с `engine/config.py`.
+
+#: Четырнадцать имён полей формы — контракт разметки (на них смотрит проверка C8).
+BEHAVIOR_FIELDS = (
+    "max_fix_rounds", "max_fix_rounds_high", "max_stale_rebuilds", "max_actions",
+    "risk_gate", "prompt_review", "watchdog_enabled", "git_push",
+    "budget_step_calls", "budget_step_tokens", "budget_review_calls", "budget_review_tokens",
+    "budget_prompt_calls", "budget_prompt_tokens",
+)
+
+#: Патч всех девяти ключей разом: круговой рейс и сохранность чужих ключей (C7).
+ALL_NINE = {
+    "max_fix_rounds": 3,
+    "max_fix_rounds_high": 5,
+    "max_stale_rebuilds": 1,
+    "max_actions": 0,
+    "risk_gate": "hold",
+    "prompt_review": "always",
+    "watchdog": {"enabled": False},
+    "git": {"push": False},
+    "budgets": {"step": {"max_calls": 12, "max_output_tokens": 9000},
+                "review": {"max_calls": 4}},
+}
+
+
+def read_config(server) -> dict:
+    """Текущий `pipeline.json` стенда разобранным — то, что панель записала на диск."""
+    return json.loads(config_file(server).read_text(encoding="utf-8"))
+
+
+def write_config(server, cfg: dict) -> Path:
+    """Положить конфигу в стенд как есть: тесты готовят файл до правки формой."""
+    path = config_file(server)
+    path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+# C1. Четыре числовых ключа: целое ≥ 1 (круги правок) и ≥ 0 (пересборки, действия).
+
+@pytest.mark.parametrize("key,value", [
+    ("max_fix_rounds", 3),
+    ("max_fix_rounds_high", 5),
+    ("max_stale_rebuilds", 0),   # ноль законен: «пересборок нет»
+    ("max_actions", 2),
+])
+def test_number_keys_accept_and_persist(server, key, value):
+    """Каждое число пишется в файл числом, а не строкой (C1)."""
+    status, data = post(server["url"], {"action": "save_config", "config": {key: value}})
+    assert status == 200 and data["ok"], data
+    cfg = read_config(server)
+    assert cfg[key] == value and isinstance(cfg[key], int), (key, cfg.get(key))
+
+
+@pytest.mark.parametrize("key", ["max_fix_rounds", "max_fix_rounds_high",
+                                 "max_stale_rebuilds", "max_actions"])
+def test_number_keys_reject_garbage(server, key):
+    """Мусор отклоняется с адресом ключа, файл байт в байт не тронут (C1)."""
+    path = config_file(server)
+    before = path.read_bytes()
+    for bad in ("", "два", "1.5", -1, True, None, [1], {"a": 1}, "  "):
+        status, data = post(server["url"], {"action": "save_config", "config": {key: bad}})
+        assert status == 400 and not data["ok"], (key, bad)
+        assert data["error"].startswith(f"{key}:"), (bad, data["error"])
+    assert path.read_bytes() == before, "отказ не пишет файл"
+
+
+def test_number_keys_accept_digit_strings(server):
+    """Строка из цифр — та же форма, что у движка: в файл идёт числом (C1)."""
+    status, data = post(server["url"], {"action": "save_config",
+                                        "config": {"max_fix_rounds": "3"}})
+    assert status == 200 and data["ok"], data
+    cfg = read_config(server)
+    assert cfg["max_fix_rounds"] == 3 and isinstance(cfg["max_fix_rounds"], int)
+
+
+# C2. Два режимных ключа: белый список движка, регистр и пробелы не значимы.
+
+@pytest.mark.parametrize("key,value", [
+    ("risk_gate", "spec"), ("risk_gate", "hold"),
+    ("prompt_review", "auto"), ("prompt_review", "always"), ("prompt_review", "never"),
+])
+def test_mode_keys_accept_and_persist(server, key, value):
+    """Пять законных режимов сохраняются как есть (C2)."""
+    status, data = post(server["url"], {"action": "save_config", "config": {key: value}})
+    assert status == 200 and data["ok"], data
+    assert read_config(server)[key] == value
+
+
+def test_mode_keys_normalize_case(server):
+    """`" HOLD "` даёт `hold` в файле — как нормализует движок (C2)."""
+    status, data = post(server["url"], {"action": "save_config",
+                                        "config": {"risk_gate": " HOLD ",
+                                                   "prompt_review": " Always "}})
+    assert status == 200 and data["ok"], data
+    cfg = read_config(server)
+    assert cfg["risk_gate"] == "hold" and cfg["prompt_review"] == "always", cfg
+
+
+@pytest.mark.parametrize("key,bad", [
+    ("risk_gate", "strict"), ("risk_gate", "off"), ("risk_gate", ""),
+    ("prompt_review", "on"), ("prompt_review", ""), ("prompt_review", True),
+])
+def test_mode_keys_reject_unknown(server, key, bad):
+    """Неизвестный режим: адрес ключа и перечень допустимых в тексте (C2)."""
+    status, data = post(server["url"], {"action": "save_config", "config": {key: bad}})
+    assert status == 400 and not data["ok"], (key, bad)
+    assert data["error"].startswith(f"{key}:"), data["error"]
+    allowed = ("spec", "hold") if key == "risk_gate" else ("auto", "always", "never")
+    for mode in allowed:
+        assert mode in data["error"], (mode, data["error"])
+
+
+# C3. `git.push`: строгий JSON-bool и слияние блока (строка "false" включила бы push).
+
+def test_git_push_is_strict_bool(server):
+    """Строка `"false"` и числа отклоняются; настоящие true/false пишутся (C3)."""
+    path = config_file(server)
+    before = path.read_bytes()
+    for bad in ("false", "true", 1, 0, None, [], {"a": 1}):
+        status, data = post(server["url"], {"action": "save_config",
+                                            "config": {"git": {"push": bad}}})
+        assert status == 400 and not data["ok"], bad
+        assert data["error"].startswith("git.push"), (bad, data["error"])
+    assert path.read_bytes() == before
+    for good in (True, False):
+        status, data = post(server["url"], {"action": "save_config",
+                                            "config": {"git": {"push": good}}})
+        assert status == 200 and data["ok"], (good, data)
+        assert read_config(server)["git"]["push"] is good
+
+
+def test_git_push_keeps_sibling_keys(server):
+    """Правка `push` не стирает `commit` и незнакомый панели подключ блока (C3)."""
+    cfg = read_config(server)
+    cfg["git"] = {"commit": False, "push": False, "tag": True}
+    write_config(server, cfg)
+    status, data = post(server["url"], {"action": "save_config",
+                                        "config": {"git": {"push": True}}})
+    assert status == 200 and data["ok"], data
+    assert read_config(server)["git"] == {"commit": False, "push": True, "tag": True}
+
+
+# C4. `watchdog.enabled`: три состояния — false, null (снять), отказ на всё прочее.
+
+def test_watchdog_flag_writes_false_and_keeps_thresholds(server):
+    """`false` выводит проект из-под сторожа, пороги блока остаются (C4)."""
+    cfg = read_config(server)
+    cfg["watchdog"] = {"heartbeat_fresh_minutes": 45, "crash_loop_runs": 4}
+    write_config(server, cfg)
+    status, data = post(server["url"], {"action": "save_config",
+                                        "config": {"watchdog": {"enabled": False}}})
+    assert status == 200 and data["ok"], data
+    after = read_config(server)["watchdog"]
+    assert after["enabled"] is False
+    assert after["heartbeat_fresh_minutes"] == 45 and after["crash_loop_runs"] == 4, after
+
+
+def test_watchdog_flag_null_removes_key(server):
+    """`null` снимает флаг; пустой блок исчезает целиком, чтобы не оставлять `{}` (C4)."""
+    cfg = read_config(server)
+    cfg["watchdog"] = {"enabled": False, "card_deadline_hours": 6}
+    write_config(server, cfg)
+    status, data = post(server["url"], {"action": "save_config",
+                                        "config": {"watchdog": {"enabled": None}}})
+    assert status == 200 and data["ok"], data
+    after = read_config(server)["watchdog"]
+    assert "enabled" not in after and after["card_deadline_hours"] == 6, after
+    # Второй случай: в блоке был только флаг — ключа `watchdog` в файле не остаётся.
+    cfg = read_config(server)
+    cfg["watchdog"] = {"enabled": False}
+    write_config(server, cfg)
+    status, data = post(server["url"], {"action": "save_config",
+                                        "config": {"watchdog": {"enabled": None}}})
+    assert status == 200 and data["ok"], data
+    assert "watchdog" not in read_config(server)
+
+
+@pytest.mark.parametrize("bad", [True, "false", 1, [], {"a": 1}])
+def test_watchdog_flag_rejects_true_and_strings(server, bad):
+    """Явный `true` не пишется: движок ключа не знает и печатает WARNING (C4)."""
+    path = config_file(server)
+    before = path.read_bytes()
+    status, data = post(server["url"], {"action": "save_config",
+                                        "config": {"watchdog": {"enabled": bad}}})
+    assert status == 400 and not data["ok"], bad
+    assert data["error"].startswith("watchdog.enabled"), data["error"]
+    assert path.read_bytes() == before
+
+
+# C5. `budgets`: белые списки роли и поля, слияние и удаление опустевшей роли.
+
+def test_budgets_accept_and_merge(server):
+    """Правка `step` не стирает `review` и не тронутые поля той же роли (C5)."""
+    cfg = read_config(server)
+    cfg["budgets"] = {"step": {"max_calls": 5, "max_output_tokens": 100},
+                      "review": {"max_calls": 9}}
+    write_config(server, cfg)
+    status, data = post(server["url"], {"action": "save_config",
+                                        "config": {"budgets": {"step": {"max_calls": 12}}}})
+    assert status == 200 and data["ok"], data
+    after = read_config(server)["budgets"]
+    assert after["review"] == {"max_calls": 9}, after
+    assert after["step"] == {"max_calls": 12, "max_output_tokens": 100}, after
+    assert isinstance(after["step"]["max_calls"], int)
+
+
+def test_budgets_reject_unknown_role(server):
+    """Неизвестная роль: адрес `budgets.qa` и перечень допустимых (C5)."""
+    path = config_file(server)
+    before = path.read_bytes()
+    status, data = post(server["url"], {"action": "save_config",
+                                        "config": {"budgets": {"qa": {"max_calls": 3}}}})
+    assert status == 400 and not data["ok"]
+    assert data["error"].startswith("budgets.qa"), data["error"]
+    for role in ("step", "review", "prompt"):
+        assert role in data["error"], (role, data["error"])
+    assert path.read_bytes() == before
+
+
+def test_budgets_reject_unknown_field(server):
+    """Неизвестное поле: полный путь `budgets.step.max_tokens` в ошибке (C5)."""
+    status, data = post(server["url"], {"action": "save_config",
+                                        "config": {"budgets": {"step": {"max_tokens": 3}}}})
+    assert status == 400 and not data["ok"]
+    assert data["error"].startswith("budgets.step.max_tokens"), data["error"]
+
+
+@pytest.mark.parametrize("bad", [0, -1, True, "12", 1.5])
+def test_budgets_reject_bad_values(server, bad):
+    """Ноль, отрицательное, `bool`, строка и дробное отклоняются с полным путём (C5)."""
+    path = config_file(server)
+    before = path.read_bytes()
+    status, data = post(server["url"], {"action": "save_config",
+                                        "config": {"budgets": {"step": {"max_calls": bad}}}})
+    assert status == 400 and not data["ok"], bad
+    assert data["error"].startswith("budgets.step.max_calls"), (bad, data["error"])
+    assert path.read_bytes() == before
+
+
+def test_budgets_empty_role_is_removed(server):
+    """Роль без единого поля из блока убирается — как хранит движок (C5)."""
+    cfg = read_config(server)
+    cfg["budgets"] = {"step": {"max_calls": 4}, "review": {"max_calls": 2}}
+    write_config(server, cfg)
+    status, data = post(server["url"], {"action": "save_config",
+                                        "config": {"budgets": {"step": {}}}})
+    assert status == 200 and data["ok"], data
+    after = read_config(server)["budgets"]
+    assert "step" not in after and after["review"] == {"max_calls": 2}, after
+
+
+# C6. Панель и движок не расходятся в режимах и белых списках.
+
+def test_new_key_rules_match_engine():
+    """Четыре кортежа панели совпадают с движком и по значениям, и по порядку (C6)."""
+    engine = (PLUGIN / "step_pipeline" / "engine" / "config.py").read_text(encoding="utf-8")
+    pairs = (("RISK_GATE_MODES", ui_server.RISK_GATE_MODES),
+             ("PROMPT_REVIEW_MODES", ui_server.PROMPT_REVIEW_MODES),
+             ("BUDGET_ROLES", ui_server.BUDGET_ROLES),
+             ("BUDGET_FIELDS", ui_server.BUDGET_FIELDS))
+    for name, ui_value in pairs:
+        found = re.search(rf"^{name} = \((.*?)\)$", engine, re.M)
+        assert found, f"в движке нет {name} — панель разошлась с ним"
+        assert ui_value == tuple(re.findall(r'"([^"]+)"', found.group(1))), name
+
+
+# C7. Круговой рейс, версия файла и чужие ключи.
+
+def test_nine_keys_roundtrip_matches_file(server):
+    """Девять ключей из формы читаются `GET /api/config` в том же виде, что файл (C7)."""
+    status, data = post(server["url"], {"action": "save_config", "config": dict(ALL_NINE)})
+    assert status == 200 and data["ok"], data
+    file_cfg = read_config(server)
+    got_status, view = get(server["url"] + "/api/config")
+    assert got_status == 200 and view["ok"]
+    served = view["config"]
+    for key in ("max_fix_rounds", "max_fix_rounds_high", "max_stale_rebuilds",
+                "max_actions", "risk_gate", "prompt_review"):
+        assert served[key] == file_cfg[key], key
+        assert type(served[key]) is type(file_cfg[key]), key
+    assert served["watchdog"] == file_cfg["watchdog"] == {"enabled": False}
+    assert served["git"] == file_cfg["git"] and served["git"]["push"] is False
+    assert served["budgets"] == file_cfg["budgets"] == ALL_NINE["budgets"]
+    assert isinstance(served["max_fix_rounds"], int)
+
+
+def test_new_keys_respect_base_sha256(server):
+    """Чужая правка файла между проверкой и сохранением нового ключа — `stale` (C7)."""
+    path = config_file(server)
+    ok, preview = post(server["url"], {"action": "preview_config",
+                                       "config": {"max_fix_rounds": 4}})
+    assert ok == 200 and preview["ok"] and preview["base_sha256"], preview
+    cfg = read_config(server)
+    cfg["max_actions"] = 7
+    write_config(server, cfg)
+    changed = path.read_bytes()
+    status, saved = post(server["url"], {"action": "save_config",
+                                         "config": {"max_fix_rounds": 4},
+                                         "base_sha256": preview["base_sha256"]})
+    assert status == 400 and not saved["ok"] and saved["stale"] is True, saved
+    assert "изменился" in saved["error"], saved["error"]
+    assert path.read_bytes() == changed, "чужая правка не затёрта"
+
+
+def test_unknown_keys_survive_new_key_saves(server):
+    """Неизвестные панели ключи и подключи переживают запись всех девяти (C7)."""
+    cfg = read_config(server)
+    cfg["custom_x"] = {"a": 1}
+    cfg["skills"] = {"trust_check": "warn"}
+    cfg["git"] = {"commit": False, "push": False}
+    cfg["watchdog"] = {"heartbeat_fresh_minutes": 45}
+    cfg["budgets"] = {"review": {"max_calls": 7}}
+    cfg["runtimes"]["extra"] = "9m"
+    cfg["paths"]["extra"] = "docs/extra"
+    write_config(server, cfg)
+    # `budgets.review` в файле — чужой для этого патча: пишем только `budgets.step`,
+    # роль `review` обязана пережить сохранение (C7).
+    patch = dict(ALL_NINE)
+    patch["budgets"] = {"step": {"max_calls": 12, "max_output_tokens": 9000}}
+    status, data = post(server["url"], {"action": "save_config", "config": patch})
+    assert status == 200 and data["ok"], data
+    after = read_config(server)
+    assert after["custom_x"] == {"a": 1}
+    assert after["skills"] == {"trust_check": "warn"}
+    assert after["profiles"] == cfg["profiles"]
+    assert after["git"] == {"commit": False, "push": False}, after["git"]
+    assert after["watchdog"] == {"heartbeat_fresh_minutes": 45, "enabled": False}
+    assert after["budgets"] == {"step": {"max_calls": 12, "max_output_tokens": 9000},
+                                "review": {"max_calls": 7}}, after["budgets"]
+    assert after["runtimes"]["extra"] == "9m" and after["paths"]["extra"] == "docs/extra"
+
+
+# C8. Форма: четырнадцать полей, снимок показанного, только изменённое.
+
+def test_index_has_behavior_fields():
+    """Поля девяти ключей, снимок `configLoaded` и правило загрузки флажков (C8)."""
+    html = (PLUGIN / "step_pipeline" / "ui" / "index.html").read_text(encoding="utf-8")
+    for name in BEHAVIOR_FIELDS:
+        assert f'name="{name}"' in html, name
+    body = html[html.index("function configPatch"):]
+    body = body[:body.index("function configAction")]
+    for anchor in ("configLoaded", "watchdog_enabled", "git_push", "budgets"):
+        assert anchor in body, f"в configPatch нет {anchor}"
+    # Загрузка `git_push`: сравнение с `false`, а не приведение истинности — иначе
+    # проект без блока `git` показывал бы «не пушить» при работающем push.
+    loader = html[html.index("function loadConfigForm"):]
+    line = next(ln for ln in loader.splitlines() if "git_push.checked" in ln)
+    assert "!== false" in line and "Boolean(" not in line, line
+    behavior = "\n".join(ln for ln in html.splitlines()
+                         if any(f'name="{name}"' in ln for name in BEHAVIOR_FIELDS))
+    assert 'type="number"' not in behavior, "мусор обязан доходить до сервера"
+
+
+# C9. Записки о последствиях: выключающая правка объясняется в предпросмотре.
+
+@pytest.mark.parametrize("patch,needle", [
+    ({"max_actions": 0}, "починки смотрителя выключены"),
+    ({"max_stale_rebuilds": 0}, "автоматических пересборок постановки нет"),
+    ({"prompt_review": "never"}, "ревью постановки не выполняется"),
+    ({"watchdog": {"enabled": False}}, "сторож пропускает проект"),
+    ({"git": {"push": False}}, "коммиты шага не пушатся"),
+])
+def test_preview_notes_explain_switches(server, patch, needle):
+    """Пять выключателей дают строку в `notes` предпросмотра (C9)."""
+    status, data = post(server["url"], {"action": "preview_config", "config": patch})
+    assert status == 200 and data["ok"], data
+    assert any(needle in note for note in data["notes"]), (patch, data["notes"])

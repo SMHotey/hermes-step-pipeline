@@ -934,6 +934,56 @@
     </div>
     <div class="muted" id="pause-hint">время системное (из ОС); окно через полночь задаётся
       как «с 23:00 по 07:00», конец окна не включается — в 07:00 тик уже работает</div>
+    <hr style="border-color:var(--line);margin:14px 0">
+    <label style="font-weight:600">Поведение движка</label>
+    <div class="row">
+      <div><label for="max-fix-rounds">Кругов правок, авто (≥ 1)</label>
+        <input type="text" inputmode="numeric" id="max-fix-rounds" name="max_fix_rounds"></div>
+      <div><label for="max-fix-rounds-high">Кругов правок, шаг «Риск: high» (≥ 1)</label>
+        <input type="text" inputmode="numeric" id="max-fix-rounds-high" name="max_fix_rounds_high"></div>
+    </div>
+    <div class="row">
+      <div><label for="max-stale-rebuilds">Пересборок протухшей постановки (≥ 0)</label>
+        <input type="text" inputmode="numeric" id="max-stale-rebuilds" name="max_stale_rebuilds"></div>
+      <div><label for="max-actions">Действий за тик (≥ 0; 0 — починки смотрителя выключены)</label>
+        <input type="text" inputmode="numeric" id="max-actions" name="max_actions"></div>
+    </div>
+    <div class="row">
+      <div><label for="risk-gate">Допуск шага «Риск: high»</label>
+        <select id="risk-gate" name="risk_gate">
+          <option value="">как в движке</option>
+          <option value="spec">spec — по спеке</option>
+          <option value="hold">hold — ручной допуск</option>
+        </select></div>
+      <div><label for="prompt-review">Ревью постановок</label>
+        <select id="prompt-review" name="prompt_review">
+          <option value="">как в движке</option>
+          <option value="auto">auto — по риску шага</option>
+          <option value="always">always — каждая постановка</option>
+          <option value="never">never — не выполняется</option>
+        </select></div>
+    </div>
+    <label><input type="checkbox" name="git_push"> пушить коммиты шага</label>
+    <label><input type="checkbox" name="watchdog_enabled"> сторож пропускает этот проект</label>
+    <div class="muted">Потолки попытки по роли: пусто — потолка нет</div>
+    <div class="row">
+      <div><label for="budget-step-calls">Шаг: вызовов</label>
+        <input type="text" inputmode="numeric" id="budget-step-calls" name="budget_step_calls"></div>
+      <div><label for="budget-step-tokens">Шаг: токенов вывода</label>
+        <input type="text" inputmode="numeric" id="budget-step-tokens" name="budget_step_tokens"></div>
+    </div>
+    <div class="row">
+      <div><label for="budget-review-calls">Ревью: вызовов</label>
+        <input type="text" inputmode="numeric" id="budget-review-calls" name="budget_review_calls"></div>
+      <div><label for="budget-review-tokens">Ревью: токенов вывода</label>
+        <input type="text" inputmode="numeric" id="budget-review-tokens" name="budget_review_tokens"></div>
+    </div>
+    <div class="row">
+      <div><label for="budget-prompt-calls">Постановка: вызовов</label>
+        <input type="text" inputmode="numeric" id="budget-prompt-calls" name="budget_prompt_calls"></div>
+      <div><label for="budget-prompt-tokens">Постановка: токенов вывода</label>
+        <input type="text" inputmode="numeric" id="budget-prompt-tokens" name="budget_prompt_tokens"></div>
+    </div>
     <div class="config-preview">
       <div class="config-preview-head">
         <b>Дифф конфигурации</b>
@@ -3842,6 +3892,12 @@ let configVersion = 0;
 // с текущим файлом. Пока проверки не было, сверять нечего — кнопка «Сохранить» и так
 // погашена (`clearConfigDiff`).
 let configBaseSha = "";
+// Снимок показанных формой значений девяти ключей поведения (S8): по нему `configPatch`
+// понимает, что владелец действительно изменил, и не отправляет пустые поля — у проекта
+// без этих ключей (их большинство) иначе не сохранился бы даже бейдж борды. В снимке
+// лежит то, что ВИДНО в поле, а не сырое содержимое файла: у флажков — действующее
+// значение движка. Имя переменной — контракт, на него смотрит проверка разметки.
+let configLoaded = {};
 
 function clearConfigDiff() {
   // Дифф относится к прежним значениям: любая правка поля его обнуляет и гасит
@@ -3863,7 +3919,7 @@ function configPatch() {
     from: (form[`pause_from_${index}`].value || "").trim(),
     to: (form[`pause_to_${index}`].value || "").trim(),
   })).filter((pair) => pair.from || pair.to);
-  return {
+  const patch = {
     board: form.board.value.trim(),
     driven_plans: form.driven_plans.value,
     require_prompt: form.require_prompt.checked,
@@ -3877,6 +3933,41 @@ function configPatch() {
     notify: {answer_timeout: Math.round(
       Number(String(form.answer_timeout.value || "0").replace(",", ".").trim() || 0) * 60)},
   };
+  // Девять ключей поведения (S8): в патч уходит только изменённое относительно
+  // показанного, пустое поле не уходит никогда — «не задано» и «стереть» разные вещи,
+  // а стереть ключ из формы можно только у флажка сторожа (`watchdog.enabled: null`).
+  // Разбор и отказ — на сервере: одна правда о формате, браузер мусор не прячет.
+  ["max_fix_rounds", "max_fix_rounds_high", "max_stale_rebuilds", "max_actions"]
+    .forEach((name) => {
+      const text = (form[name].value || "").trim();
+      if (text && text !== (configLoaded[name] || "")) patch[name] = text;
+    });
+  ["risk_gate", "prompt_review"].forEach((name) => {
+    const text = form[name].value || "";
+    if (text && text !== (configLoaded[name] || "")) patch[name] = text;
+  });
+  if (form.git_push.checked !== configLoaded.git_push) {
+    // Без ключа движок пушит (`git.push` по умолчанию true), поэтому флажок «не пушить»
+    // обязан уйти настоящим `false`, а не отсутствием ключа.
+    patch.git = {push: form.git_push.checked};
+  }
+  if (form.watchdog_enabled.checked !== configLoaded.watchdog_enabled) {
+    // Поставлен — проект выведен из-под сторожа (`false`); снят — ключ снимается (`null`),
+    // потому что явный `true` движок не знает и печатает о нём WARNING.
+    patch.watchdog = {enabled: form.watchdog_enabled.checked ? false : null};
+  }
+  const budgets = {};
+  ["step", "review", "prompt"].forEach((role) => {
+    const limits = {};
+    [["calls", "max_calls"], ["tokens", "max_output_tokens"]].forEach(([suffix, field]) => {
+      const name = `budget_${role}_${suffix}`;
+      const text = (form[name].value || "").trim();
+      if (text && text !== (configLoaded[name] || "")) limits[field] = Number(text);
+    });
+    if (Object.keys(limits).length) budgets[role] = limits;
+  });
+  if (Object.keys(budgets).length) patch.budgets = budgets;
+  return patch;
 }
 
 function configAction(action, payload) {
@@ -3938,6 +4029,50 @@ async function loadConfigForm() {
   form.path_reviews.value = paths.reviews || "";
   form.path_prompts.value = paths.prompts || "";
   form.path_state.value = paths.state || "";
+  // Девять ключей поведения (S8): поля — из файла, отсутствующий ключ оставляет поле
+  // пустым (у выбора — «как в движке»). Флажки показывают ДЕЙСТВУЮЩЕЕ значение движка:
+  // снятый флажок читался бы как «выключено» там, где движок работает.
+  const watchdogCfg = cfg.watchdog || {};
+  const gitCfg = cfg.git || {};
+  const budgetsCfg = cfg.budgets || {};
+  const numberText = (raw) => (raw === undefined || raw === null ? "" : String(raw));
+  const budgetOf = (role, field) => {
+    const limits = budgetsCfg[role];
+    return limits && typeof limits === "object" ? limits[field] : undefined;
+  };
+  form.max_fix_rounds.value = numberText(cfg.max_fix_rounds);
+  form.max_fix_rounds_high.value = numberText(cfg.max_fix_rounds_high);
+  form.max_stale_rebuilds.value = numberText(cfg.max_stale_rebuilds);
+  form.max_actions.value = numberText(cfg.max_actions);
+  form.risk_gate.value = cfg.risk_gate || "";
+  form.prompt_review.value = cfg.prompt_review || "";
+  // Без ключа `git.push` движок пушит — флажок стоит; сравниваем с `false`, а не с
+  // истинностью: `Boolean(undefined)` дал бы «не пушить» при работающем push.
+  form.git_push.checked = gitCfg.push !== false;
+  // Сторож по умолчанию проект ведёт; снятый флажок значит «ведёт».
+  form.watchdog_enabled.checked = watchdogCfg.enabled === false;
+  ["step", "review", "prompt"].forEach((role) => {
+    form[`budget_${role}_calls`].value = numberText(budgetOf(role, "max_calls"));
+    form[`budget_${role}_tokens`].value = numberText(budgetOf(role, "max_output_tokens"));
+  });
+  // Снимок показанного: «было/стало» считается от того, что владелец видит, а не от
+  // сырого файла. Сбрасывается вместе с версией формы — здесь же.
+  configLoaded = {
+    max_fix_rounds: form.max_fix_rounds.value,
+    max_fix_rounds_high: form.max_fix_rounds_high.value,
+    max_stale_rebuilds: form.max_stale_rebuilds.value,
+    max_actions: form.max_actions.value,
+    risk_gate: form.risk_gate.value,
+    prompt_review: form.prompt_review.value,
+    git_push: form.git_push.checked,
+    watchdog_enabled: form.watchdog_enabled.checked,
+    budget_step_calls: form.budget_step_calls.value,
+    budget_step_tokens: form.budget_step_tokens.value,
+    budget_review_calls: form.budget_review_calls.value,
+    budget_review_tokens: form.budget_review_tokens.value,
+    budget_prompt_calls: form.budget_prompt_calls.value,
+    budget_prompt_tokens: form.budget_prompt_tokens.value,
+  };
   configVersion += 1;   // форма перерисована: ответы прежних проверок уже не про неё
   configBaseSha = String(data.sha256 || "");   // версия файла, которую видит форма
   clearConfigDiff();

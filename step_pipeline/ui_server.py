@@ -158,12 +158,30 @@ def busy_version(host: str, port: int, timeout: float = 0.5) -> str | None:
         return None
     return str(data.get("version") or "?")
 
-# Ключи конфигурации, которыми форма настроек управляет на верхнем уровне (6.6).
-CONFIG_KEYS = ("project", "board", "driven_plans", "require_prompt", "quiet_hours")
+# Ключи конфигурации, которыми форма настроек управляет на верхнем уровне (6.6, S8).
+CONFIG_KEYS = ("project", "board", "driven_plans", "require_prompt", "quiet_hours",
+               "max_fix_rounds", "max_fix_rounds_high", "max_stale_rebuilds", "max_actions",
+               "risk_gate", "prompt_review", "git", "watchdog", "budgets")
 # Значения таймаутов движка: только `45m`/`3h` (D2). Единица обязательна, дробных
 # и нулевых нет: `0m` — тот же вечный ожидатель, что и `-5m` (только под видом времени).
 RUNTIME_RE = re.compile(r"^\d+[mh]$")
 RUNTIME_KEYS = ("step", "review", "prompt")
+# Режимы допуска шага и ревью постановок: значения и порядок те же, что у движка
+# (`engine/config.py::RISK_GATE_MODES`, `::PROMPT_REVIEW_MODES`). Движок не
+# импортируется (инвариант `project.py`), поэтому кортежи продублированы и стерегутся
+# тестом паритета — как шаблон окон паузы выше.
+RISK_GATE_MODES = ("spec", "hold")
+PROMPT_REVIEW_MODES = ("auto", "always", "never")
+# Белые списки потолков попытки (`engine/config.py::BUDGET_ROLES`, `::BUDGET_FIELDS`):
+# роли и поля те же и в том же порядке, расхождение ловит тот же тест.
+BUDGET_ROLES = ("step", "review", "prompt")
+BUDGET_FIELDS = ("max_calls", "max_output_tokens")
+# Числовые ключи поведения: имя → минимальное законное значение. Границы те же, что у
+# движка (`::_fix_rounds` и `::_fix_rounds_high` — ≥ 1, `::_stale_rebuilds` — ≥ 0), а у
+# `max_actions` ноль — законное «починки смотрителя выключены»
+# (`engine/keeper_heal.py::MAX_ACTIONS_KEY`). Принимается целое и строка из цифр.
+NUMBER_KEYS = {"max_fix_rounds": 1, "max_fix_rounds_high": 1,
+               "max_stale_rebuilds": 0, "max_actions": 0}
 # Окна паузы по расписанию: правила те же, что у движка (`engine/config.py`). Плагин
 # движок не импортирует (инвариант `project.py`), поэтому шаблон и предел продублированы
 # и стерегутся тестом: разойтись с движком панель не имеет права — она пишет файл.
@@ -724,6 +742,44 @@ def _path_error(root: Path, raw: object) -> str:
     return ""
 
 
+def _int_value(raw: object, minimum: int) -> int | None:
+    """Целое из значения поля: int или строка из цифр; None — не число или меньше предела.
+
+    `bool` отвергается: для Python `True` — это `1`, а для владельца это не число.
+    Движок принимает те же формы (`engine/config.py::_fix_rounds`), и панель обязана
+    судить так же — она пишет файл, который движок потом читает.
+    """
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        number = raw
+    elif isinstance(raw, str) and raw.strip().isdigit():
+        number = int(raw.strip())
+    else:
+        return None
+    return number if number >= minimum else None
+
+
+def _mode_value(raw: object, allowed: tuple[str, ...]) -> str | None:
+    """Режим из значения поля: `strip` + нижний регистр; None — вне белого списка.
+
+    Так же нормализует движок (`engine/config.py::Config`), поэтому `" HOLD "` даёт
+    `hold` и в файле, а не «почти похожее» значение.
+    """
+    text = str(raw if raw is not None else "").strip().lower()
+    return text if text in allowed else None
+
+
+def _merged_block(cfg: dict, key: str) -> dict:
+    """Копия блока-объекта из кандидата под точечную правку; не-объект — пустой блок.
+
+    Слияние, а не замена: правка одного подключа не стирает соседние (D1), а копия
+    не даёт менять вложенные словари исходного конфига.
+    """
+    old = cfg.get(key)
+    return dict(old) if isinstance(old, dict) else {}
+
+
 def _validate_patch(cfg: dict, patch: dict, root: Path) -> tuple[dict, list[str], list[str]]:
     """Кандидат конфигурации под патч формы: (словарь, ошибки, заметки) (D1, §6.1).
 
@@ -892,9 +948,143 @@ def _validate_patch(cfg: dict, patch: dict, root: Path) -> tuple[dict, list[str]
                     notes.append(f"каталог {text} не существует — файлов в нём не найдётся")
             if not bad:
                 candidate["paths"] = merged
+        elif key in NUMBER_KEYS:
+            # Числа поведения (C1): правило — как у движка, иначе владелец думает, что
+            # ступень действует, а страж работает по умолчанию.
+            minimum = NUMBER_KEYS[key]
+            number = _int_value(value, minimum)
+            if number is None:
+                errors.append(f"{key}: целое число ≥ {minimum}, получено: {value!r}")
+                continue
+            candidate[key] = number
+            if key == "max_actions" and number == 0:
+                notes.append("max_actions: 0 — починки смотрителя выключены")
+            if key == "max_stale_rebuilds" and number == 0:
+                notes.append("max_stale_rebuilds: 0 — автоматических пересборок постановки нет")
+        elif key in ("risk_gate", "prompt_review"):
+            # Режимы (C2): белый список движка, нормализация регистра и пробелов.
+            allowed = RISK_GATE_MODES if key == "risk_gate" else PROMPT_REVIEW_MODES
+            mode = _mode_value(value, allowed)
+            if mode is None:
+                errors.append(f"{key}: одно из {', '.join(allowed)} (получено: {value!r})")
+                continue
+            candidate[key] = mode
+            if key == "prompt_review" and mode == "never":
+                notes.append("prompt_review: never — ревью постановки не выполняется")
+        elif key == "git":
+            # `git.push` (C3): только настоящий JSON-bool — строка `"false"` включила бы
+            # push, потому что движок читает `bool(...get("push", True))`. Правка
+            # подключа сливается с блоком: `commit` и незнакомые подключи целы.
+            if not isinstance(value, dict):
+                errors.append('git: нужен объект вида {"push": false}')
+                continue
+            merged = _merged_block(candidate, "git")
+            bad = False
+            for name, raw in value.items():
+                if name != "push":
+                    merged[name] = raw
+                    continue
+                if not isinstance(raw, bool):
+                    errors.append(f"git.push: true или false (JSON), получено: {raw!r}")
+                    bad = True
+                    continue
+                merged[name] = raw
+                if raw is False:
+                    notes.append("git.push: false — коммиты шага не пушатся")
+            if not bad:
+                candidate["git"] = merged
+        elif key == "watchdog":
+            # `watchdog.enabled` (C4): три состояния, ровно как у сторожа. `false` —
+            # проект выведен из-под сторожа (`watchdog.py::projects` проверяет
+            # `is False`); `null` — ключ снимается (это и есть «сторож работает»);
+            # явный `true` не пишется — движок ключа не знает и печатает WARNING.
+            if not isinstance(value, dict):
+                errors.append('watchdog: нужен объект вида {"enabled": false}')
+                continue
+            merged = _merged_block(candidate, "watchdog")
+            bad = False
+            for name, raw in value.items():
+                if name != "enabled":
+                    merged[name] = raw
+                    continue
+                if raw is None:
+                    merged.pop("enabled", None)
+                    continue
+                if raw is False:
+                    merged["enabled"] = False
+                    notes.append("watchdog: enabled false — сторож пропускает проект")
+                    continue
+                errors.append(f"watchdog.enabled: false (или null — снять ключ), "
+                              f"получено: {raw!r}")
+                bad = True
+            if not bad:
+                if merged:
+                    candidate["watchdog"] = merged
+                else:
+                    # Пустой блок не оставляем: «сторож работает» — это отсутствие ключа.
+                    candidate.pop("watchdog", None)
+        elif key == "budgets":
+            # Потолки попытки (C5): форма `{роль: {поле: целое ≥ 1}}`, роли и поля — из
+            # белых списков движка (`::_budgets`), строки и `bool` там отвергаются.
+            # Слияние обязательно: правка `step` не стирает `review` и не тронутые поля.
+            if not isinstance(value, dict):
+                errors.append('budgets: нужен объект вида {"step": {"max_calls": 40}}')
+                continue
+            merged = {}
+            for role, limits in _merged_block(candidate, "budgets").items():
+                merged[role] = dict(limits) if isinstance(limits, dict) else limits
+            bad = False
+            for role, limits in value.items():
+                name = str(role).strip()
+                if name not in BUDGET_ROLES:
+                    errors.append(f"budgets.{name}: неизвестная роль, допустимы "
+                                  f"{list(BUDGET_ROLES)}")
+                    bad = True
+                    continue
+                if limits is None:
+                    merged.pop(name, None)
+                    continue
+                if not isinstance(limits, dict):
+                    errors.append(f"budgets.{name}: нужен объект вида "
+                                  '{"max_calls": 40}')
+                    bad = True
+                    continue
+                if not limits:
+                    # В патче у роли не осталось ни одного поля — роль убирается:
+                    # движок пустую роль отбрасывает (`::_budgets`).
+                    merged.pop(name, None)
+                    continue
+                block = dict(merged[name]) if isinstance(merged.get(name), dict) else {}
+                for field, raw in limits.items():
+                    if field not in BUDGET_FIELDS:
+                        errors.append(f"budgets.{name}.{field}: неизвестное поле, "
+                                      f"допустимы {list(BUDGET_FIELDS)}")
+                        bad = True
+                        continue
+                    if isinstance(raw, bool) or not isinstance(raw, int):
+                        errors.append(f"budgets.{name}.{field}: целое число ≥ 1, "
+                                      f"получено: {raw!r}")
+                        bad = True
+                        continue
+                    if raw < 1:
+                        errors.append(f"budgets.{name}.{field}: целое число ≥ 1, "
+                                      f"получено: {raw!r}")
+                        bad = True
+                        continue
+                    block[field] = raw
+                if block:
+                    merged[name] = block
+                else:
+                    # Роль без единого поля движок отбрасывает (`::_budgets`).
+                    merged.pop(name, None)
+            if not bad:
+                if merged:
+                    candidate["budgets"] = merged
+                else:
+                    candidate.pop("budgets", None)
         else:
-            # CONFIG_KEYS перечисляет только валидируемые верхние ключи: остальное
-            # (profiles, skills, git, notify, ...) панель не судит и не теряет (D1).
+            # Судятся только перечисленные выше ключи: остальное (profiles, skills,
+            # tools, runtime_guard, one_step_per_repo, ...) панель не судит и не теряет (D1).
             candidate[key] = value
     if "project" not in patch and not str(cfg.get("project") or "").strip():
         notes.append("project не задан ни в файле, ни в патче")
