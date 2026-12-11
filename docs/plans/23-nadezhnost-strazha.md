@@ -150,21 +150,25 @@
   22: нет постановки шага S4: заказана роли prompter (карточка t_87db4245)»; стоп-файл
   `plan_22_stop.json` переписывался каждый тик, решение каждый раз «стоп-причина снята».
 - Файлы: `step_pipeline/engine/gate.py` (решение при живой карточке постановки, счётчик
-  «не сдвинуло»), `.pipeline/state/plan_N_state.json` (поле ожидания), `docs/CONTEXT.md` (§6 —
-  грабля с числами), `tests/engine/test_waiting_decision.py` (новый), `CHANGELOG.md`,
+  «не сдвинуло»), `.pipeline/state/plan_N_state.json` (поле ожидания),
+  `docs/CONTEXT.md` (§6 — грабля с числами), `tests/engine/test_waiting_decision.py` (новый), `CHANGELOG.md`,
   `step_pipeline/plugin.yaml`.
 - Что сделать:
   - если карточка постановки существует и её статус `ready`/`running` — решение `waiting`
-    с причиной «постановка в очереди: карточка <id>, ждёт N мин»; стоп-файл не пишется, счётчик
-    повторов не растёт;
+    с причиной «постановка в очереди: карточка <id>, ждёт N мин», где N — возраст `ready`-карточки
+    тем же счётом и с тем же порогом `ready_stranded_minutes` (план 22 S1); стоп-файл не
+    пишется, счётчик повторов не растёт;
+  - состояние плана хранит только признак ожидания и id карточки: ни своего `since`, ни порога;
   - `create_step` повторяется только когда карточки нет либо она `blocked`/`crashed`/`done` без
     файла постановки;
-  - при ожидании дольше 60 минут в причину добавляется ссылка на симптом смотрителя
-    (S5/план 22 S1), чтобы простой был виден, а не спрятан.
-- Тесты/гейты: `python -m pytest tests/engine/test_waiting_decision.py -q` → 0 failed (пять
+  - при возрасте выше порога `ready_stranded_minutes` к причине добавляется ссылка на симптом
+    смотрителя (S5/план 22 S1), чтобы простой был виден, а не спрятан.
+- Тесты/гейты: `python -m pytest tests/engine/test_waiting_decision.py -q` → 0 failed (шесть
   случаев: восемь тиков по живой `ready`-карточке → в состоянии 0 повторов и решение `waiting`;
   карточка `crashed` → `create_step`; файл постановки появился → создаётся карточка шага;
-  ожидание 61 мин → в причине минуты и пометка простоя; карточки нет → прежнее поведение);
+  61 мин при пороге `ready_stranded_minutes` 30 → минуты и пометка простоя;
+  та же карточка → то же число минут в причине и в `--status`;
+  карточки нет → прежнее поведение);
   `python -m pytest tests/engine/test_gate_decide.py -q` → 0 failed; `ruff check step_pipeline`
   → clean.
 - Прогон: `python .pipeline/gate.py --plan 22 --status` на живом плане → exit 0, вывод содержит
@@ -189,14 +193,15 @@
   (§8), `tests/engine/test_queue_visibility.py` (новый), `CHANGELOG.md`, `step_pipeline/plugin.yaml`.
 - Что сделать:
   - в `--status` и в состояние тика — строка «карточка <id> ждёт слота N мин» для `ready`-строк
-    доски (источник — борда; порог и смысл возраста тот же, что у `stranded_in_ready`, вторых
-    часов не заводим);
+    доски: N — тот же возраст `ready`-карточки тем же счётом и порогом `ready_stranded_minutes`
+    (S3, план 22 S1); вторых часов не заводим;
   - карточка-симптом создаётся с приоритетом выше шаговых (`hermes kanban create --priority`),
     но не выше карточек владельца; приоритет задаётся один раз при создании;
   - если канал карточки недоступен, симптом уходит тем же `notify.py` в Telegram, чтобы
     диагностика не молчала.
-- Тесты/гейты: `python -m pytest tests/engine/test_queue_visibility.py -q` → 0 failed (четыре
-  случая: `ready` 40 минут → строка ожидания в `--status`; `ready` 5 минут → строки нет;
+- Тесты/гейты: `python -m pytest tests/engine/test_queue_visibility.py -q` → 0 failed (пять
+  случаев: `ready` 40 минут → строка ожидания в `--status`; та же карточка → то же число минут
+  в причине и в `--status`; `ready` 5 минут → строки нет;
   симптом создаётся с приоритетом выше шагового; канал карточки недоступен → вызов notify);
   `python -m pytest tests/engine/test_keeper_scan.py -q` → 0 failed; `ruff check step_pipeline`
   → clean.
