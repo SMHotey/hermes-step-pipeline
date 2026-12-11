@@ -497,6 +497,12 @@
       <h2>Автономия</h2>
       <div class="ov-grid" id="au-grid"><span class="muted">данных нет</span></div>
     </section>
+    <!-- Нагрузка (19-S11): время тика, вызовы движка и cron в сутки. Числа и подписи
+         считает сервер (`snapshot._load_block`), страница их только рисует (Д6). -->
+    <section id="load" style="margin-top:16px">
+      <h2>Нагрузка</h2>
+      <div class="ov-grid" id="load-grid"><span class="muted">данных нет</span></div>
+    </section>
     <section style="margin-top:16px">
       <h2>Поток текущего шага</h2>
       <!-- Сводка прогресса (0.24.0): процент плана, шаг и остаток времени — из снимка. -->
@@ -2369,6 +2375,22 @@ function renderAutonomy(data) {
       : "");
 }
 
+function renderLoad(data) {
+  // Блок «Нагрузка» (19-S11): три числа (время тика, вызовы движка, cron в сутки) считает
+  // сервер (`snapshot._load_block`), страница их только рисует (Д6). Снимок без конвейера
+  // и старый сервер ключа `load` не несут — без проверки здесь страница падала бы.
+  const tiles = (data && data.load && data.load.tiles) || [];
+  const grid = $("load-grid");
+  if (!grid) return;
+  if (!tiles.length) {
+    grid.innerHTML = `<span class="muted">данных нет</span>`;
+    return;
+  }
+  grid.innerHTML = tiles.map((tile) => `
+    <div class="ov-item"><span>${esc(tile.label)}</span>
+      <b class="mono" title="${esc(tile.hint || "")}">${esc(tile.value)}</b></div>`).join("");
+}
+
 function renderRollout(data) {
   // Статус раскатки движка (S8B): строку статуса и строки проектов считает сервер
   // (`rollout.status` в снимке), страница ничего не досчитывает (D6). Кнопка блокируется,
@@ -3449,6 +3471,7 @@ function render(data) {
   renderOverview(data);
   renderCycle(data);
   renderAutonomy(data);
+  renderLoad(data);
   renderRollout(data);
   renderEvents(data);
   collectNotify(data.notify);

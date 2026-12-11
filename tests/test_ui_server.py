@@ -4430,3 +4430,123 @@ def test_preview_notes_explain_switches(server, patch, needle):
     status, data = post(server["url"], {"action": "preview_config", "config": patch})
     assert status == 200 and data["ok"], data
     assert any(needle in note for note in data["notes"]), (patch, data["notes"])
+
+
+# ── нагрузка конвейера: тик, вызовы движка, процессы cron (план 19 S11) ──
+
+def _load_tick_line(ts: int, at: str, duration: float, action: str = "create_step") -> str:
+    """Строка `history.jsonl` в формате стража: объект JSON с числовым `ts` и `duration_s`."""
+    return json.dumps({"ts": ts, "at": at, "plan": "1", "step": "S1", "action": action,
+                       "duration_s": duration}, ensure_ascii=False)
+
+
+def _load_jobs(root: Path, jobs: list) -> Path:
+    """`cron/jobs.json` профиля: панель читает его только чтением."""
+    path = root / "profiles" / "demo" / "cron" / "jobs.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"jobs": jobs}, ensure_ascii=False, indent=2), encoding="utf-8")
+    return path
+
+
+def _load_job(root: Path, **extra) -> dict:
+    """Джоба профиля в форме живого `jobs.json`; `extra` перекрывает поля."""
+    base = {"id": "job", "name": "джоба", "script": "gate.py", "no_agent": True,
+            "schedule": {"kind": "cron"}, "enabled": True, "workdir": str(root)}
+    base.update(extra)
+    return base
+
+
+def test_snapshot_load_block_has_three_numbers(server):
+    """`GET /api/snapshot` несёт `load` с тремя числами нагрузки и тремя плитками (5.1)."""
+    status, data = get(server["url"] + "/api/snapshot?plan=1")
+    assert status == 200 and data["ok"]
+    load = data["load"]
+    assert isinstance(load, dict)
+    for key in ("tick_ms", "engine_calls", "cron_per_day"):
+        assert isinstance(load[key], int) and load[key] >= 0, (key, load[key])
+    assert len(load["tiles"]) == 3
+    for tile in load["tiles"]:
+        assert tile["label"] and str(tile["value"]), tile
+
+
+def test_snapshot_load_engine_calls_equal_build_calls(server):
+    """Абсолютное чтение `project.calls()` после сборки равно числу вызовов в снимке (5.2)."""
+    snapshot.clear_cache()
+    panel_pause.clear_cache()
+    data = snapshot.snapshot(server["root"], plan="1", max_age=0)
+    absolute = project.calls()
+    assert data["load"]["engine_calls"] == absolute
+    assert absolute >= 2, absolute
+
+
+def test_snapshot_load_empty_history_is_zero(server):
+    """Пустая история тиков даёт нули и объяснение в `note`, а не падение снимка (5.4)."""
+    history = server["root"] / ".pipeline" / "state" / "history.jsonl"
+    history.unlink(missing_ok=True)
+    snapshot.clear_cache()
+    load = snapshot.snapshot(server["root"], plan="1", max_age=0)["load"]
+    assert load["tick_ms"] == 0 and load["tick_at"] == ""
+    assert load["note"]
+    assert load["tiles"][0]["value"] == "нет истории"
+
+
+def test_snapshot_load_reads_last_tick(server):
+    """Время тика — `duration_s` последней валидной строки `history.jsonl` (5.4)."""
+    history = server["root"] / ".pipeline" / "state" / "history.jsonl"
+    history.parent.mkdir(parents=True, exist_ok=True)
+    history.write_text(_load_tick_line(1765400000, "11.12.2026 20:00:00", 6.373) + "\n"
+                       + _load_tick_line(1765400100, "11.12.2026 20:01:40", 1.5,
+                                         "create_review") + "\n", encoding="utf-8")
+    snapshot.clear_cache()
+    load = snapshot.snapshot(server["root"], plan="1", max_age=0)["load"]
+    assert load["tick_ms"] == 1500
+    assert load["tick_at"] == "11.12.2026 20:01:40"
+
+
+def test_snapshot_load_cron_per_day_from_profile(server, tmp_path, monkeypatch):
+    """Свои включённые джобы дают 145 в сутки; чужая и выключенная не в счёте (5.3)."""
+    profiles = tmp_path / "profiles"
+    monkeypatch.setattr(project, "profile_dir", lambda name: profiles / name)
+    root = server["root"]
+    _load_jobs(tmp_path, [
+        _load_job(root, id="j1", name="страж", schedule_display="*/10 * * * *"),
+        _load_job(root, id="j2", name="аудит", schedule_display="0 5 * * *"),
+        _load_job(tmp_path / "elsewhere", id="j3", name="чужая",
+                  schedule_display="* * * * *"),
+        _load_job(root, id="j4", name="снятая", schedule_display="*/15 * * * *",
+                  enabled=False),
+    ])
+    snapshot.clear_cache()
+    load = snapshot.snapshot(root, plan="1", max_age=0)["load"]
+    assert load["cron_per_day"] == 145
+    assert load["cron_jobs"] == 2
+
+
+def test_snapshot_load_long_poll_counts_window(server, tmp_path, monkeypatch):
+    """Джоба команд считается окном S9: 600 с → 144 в сутки, умолчание 1500 → 58 (5.3, Д2)."""
+    profiles = tmp_path / "profiles"
+    monkeypatch.setattr(project, "profile_dir", lambda name: profiles / name)
+    root = server["root"]
+    _load_jobs(tmp_path, [
+        _load_job(root, id="cmd", name="бот команды", script="pipeline_commands.py",
+                  schedule_display="* * * * *")])
+    env = profiles / "demo" / ".env"
+    env.write_text("PIPELINE_COMMANDS_WINDOW=600\n", encoding="utf-8")
+    snapshot.clear_cache()
+    first = snapshot.snapshot(root, plan="1", max_age=0)["load"]
+    assert first["cron_per_day"] == 144
+    assert first["cron_jobs"] == 1
+    env.write_text("# окно не задано: умолчание 1500\n", encoding="utf-8")
+    snapshot.clear_cache()
+    second = snapshot.snapshot(root, plan="1", max_age=0)["load"]
+    assert second["cron_per_day"] == 58
+    assert second["cron_jobs"] == 1
+
+
+def test_load_page_has_section_and_render():
+    """«Обзор» содержит секцию «Нагрузка» и её отрисовку из снимка (5.5)."""
+    html = (PLUGIN / "step_pipeline" / "ui" / "index.html").read_text(encoding="utf-8")
+    assert 'id="load-grid"' in html
+    assert "function renderLoad" in html
+    body = html[html.index("function render(data)"):]
+    assert "renderLoad(data)" in body

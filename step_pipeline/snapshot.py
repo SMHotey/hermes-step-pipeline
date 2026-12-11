@@ -25,6 +25,7 @@
 from __future__ import annotations
 
 import dataclasses
+import datetime
 import json
 import os
 import re
@@ -1965,8 +1966,255 @@ def _rollout_status() -> dict:
     return rollout_mod.status()
 
 
+COMMANDS_SCRIPT = "pipeline_commands.py"   # джоба с длинным окном (S9), а не минутным расписанием
+COMMANDS_WINDOW_ENV = "PIPELINE_COMMANDS_WINDOW"
+COMMANDS_WINDOW_DEFAULT = 1500             # секунд окна: 86400 / 1500 → 58 процессов в сутки
+
+
+def _norm_path(value: object) -> str:
+    """Путь к виду для сравнения с корнем проекта: разрешённый и без регистра."""
+    if not value:
+        return ""
+    try:
+        return os.path.normcase(str(Path(str(value)).resolve()))
+    except (OSError, ValueError, RuntimeError):
+        return ""
+
+
+def _driver_profile(cfg: dict) -> str:
+    """Профиль драйвера проекта (`profiles.driver`); нет ключа — пустая строка."""
+    profiles = cfg.get("profiles")
+    if not isinstance(profiles, dict):
+        return ""
+    return str(profiles.get("driver") or "").strip()
+
+
+def _metric_float(value: object) -> float:
+    """Дробное из поля метрики; мусор и `None` — ноль, а не исключение."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _cron_numbers(spec: str, low: int, high: int) -> tuple[set[int], bool]:
+    """Значения поля cron: множество чисел и признак «поле без ограничений».
+
+    Разбор понимает `*`, `*/n`, `a-b`, `a-b/n`, одиночное число и списки через запятую;
+    непонятная запись — `ValueError`, а не «ноль совпадений молча» (правило 5.3 п.6).
+    """
+    text = str(spec or "").strip()
+    if not text:
+        raise ValueError("пустое поле расписания")
+    values: set[int] = set()
+    star = text == "*"
+    for part in text.split(","):
+        part = part.strip()
+        if not part:
+            raise ValueError(f"битое поле расписания: {text!r}")
+        step = 1
+        if "/" in part:
+            part, _, raw_step = part.partition("/")
+            step = int(raw_step)
+            if step <= 0:
+                raise ValueError(f"шаг расписания не положителен: {text!r}")
+        if part == "*":
+            start, end = low, high
+        elif "-" in part:
+            raw_start, _, raw_end = part.partition("-")
+            start, end = int(raw_start), int(raw_end)
+        else:
+            start = int(part)
+            end = high if step > 1 else start
+        if start < low or end > high or start > end:
+            raise ValueError(f"поле расписания вне диапазона: {text!r}")
+        values.update(range(start, end + 1, step))
+    if not values:
+        raise ValueError(f"поле расписания пусто: {text!r}")
+    return values, star
+
+
+def _cron_per_day(display: str, now: float | None = None) -> int:
+    """Запусков в сутки по расписанию cron: совпадения за неделю, делённые на семь.
+
+    Перебор идёт по семи дням от текущего момента и учитывает все пять полей — день
+    месяца и день недели тоже, а не отбрасываются: `*` разворачивается в полный диапазон.
+    Если ограничены и день месяца, и день недели, cron складывает их по «или»; `*` в любом
+    из двух делает решающим второй. День недели в cron — 0 (или 7) = воскресенье.
+    """
+    fields = str(display or "").split()
+    if len(fields) != 5:
+        raise ValueError(f"расписание не из пяти полей: {display!r}")
+    minutes, _ = _cron_numbers(fields[0], 0, 59)
+    hours, _ = _cron_numbers(fields[1], 0, 23)
+    doms, dom_star = _cron_numbers(fields[2], 1, 31)
+    months, _ = _cron_numbers(fields[3], 1, 12)
+    dows, dow_star = _cron_numbers(fields[4], 0, 7)
+    dows = {0 if value == 7 else value for value in dows}
+    start = datetime.datetime.fromtimestamp(now if now is not None else time.time())
+    start = start.replace(second=0, microsecond=0)
+    per_minute = len(minutes) * len(hours)
+    matches = 0
+    for offset in range(7):
+        day = (start + datetime.timedelta(days=offset)).date()
+        if day.month not in months:
+            continue
+        dom_ok = day.day in doms
+        dow_ok = (day.weekday() + 1) % 7 in dows
+        day_ok = (dom_ok and dow_ok) if (dom_star or dow_star) else (dom_ok or dow_ok)
+        if day_ok:
+            matches += per_minute
+    return int(round(matches / 7))
+
+
+def _commands_window(profile: str) -> int:
+    """Окно джобы команд (S9) из `.env` профиля, секунды; нет переменной — 1500."""
+    raw = proj.read_env_file(proj.profile_dir(profile) / ".env").get(COMMANDS_WINDOW_ENV)
+    try:
+        value = int(float(raw))
+    except (TypeError, ValueError):
+        return COMMANDS_WINDOW_DEFAULT
+    return value if value > 0 else COMMANDS_WINDOW_DEFAULT
+
+
+def _job_per_day(job: dict, window: int) -> int:
+    """Сколько процессов в сутки даёт одна джоба: окно (S9) или расписание cron."""
+    if Path(str(job.get("script") or "")).name == COMMANDS_SCRIPT:
+        return -(-86400 // max(1, window))
+    schedule = job.get("schedule")
+    kind = str((schedule or {}).get("kind") or "") if isinstance(schedule, dict) else ""
+    if kind and kind != "cron":
+        raise ValueError(f"вид расписания {kind!r}")
+    return _cron_per_day(str(job.get("schedule_display") or ""))
+
+
+def _cron_estimate(root: Path, cfg: dict) -> tuple[int, int, str]:
+    """Оценка запусков cron своего проекта в сутки: (в сутки, джоб в счёте, объяснение).
+
+    Читается `cron/jobs.json` профиля драйвера только чтением, `hermes` не зовётся (Д3).
+    Свои джобы — по `workdir` (сравнение `resolve` + `normcase`), выключенные не считаются.
+    Джоба с длинным окном (`pipeline_commands.py`, S9) считается окном, а не расписанием
+    (Д2): буквальный счёт минутной джобы дал бы 1440 в сутки — нагрузку, которую S9 убрал.
+    """
+    profile = _driver_profile(cfg)
+    if not profile:
+        return 0, 0, "профиль драйвера не назван — cron не оценить"
+    unreadable = "cron/jobs.json нет или не читается — процессов cron не оценить"
+    try:
+        data = json.loads((proj.profile_dir(profile) / "cron" / "jobs.json")
+                          .read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return 0, 0, unreadable
+    jobs = data.get("jobs") if isinstance(data, dict) else None
+    if not isinstance(jobs, list):
+        return 0, 0, unreadable
+    root_norm = _norm_path(root)
+    window = _commands_window(profile)
+    total = counted = disabled = 0
+    broken: list[str] = []
+    for raw in jobs:
+        if not isinstance(raw, dict):
+            continue
+        workdir = _norm_path(raw.get("workdir"))
+        if not workdir or not root_norm or not (workdir == root_norm
+                                                or workdir.startswith(root_norm + os.sep)):
+            continue
+        if not raw.get("enabled", True):
+            disabled += 1
+            continue
+        try:
+            per_day = _job_per_day(raw, window)
+        except ValueError:
+            broken.append(str(raw.get("name") or raw.get("id") or "?"))
+            continue
+        total += per_day
+        counted += 1
+    notes: list[str] = []
+    if not counted:
+        if disabled:
+            notes.append("выключены все свои джобы профиля — процессов cron нет")
+        elif not broken:
+            notes.append("в профиле нет джоб своего проекта — чужие не считаются")
+    if broken:
+        notes.append("расписание не разобрано: " + ", ".join(broken))
+    return total, counted, "; ".join(notes)
+
+
+def _last_tick(root: Path, cfg: dict) -> tuple[int, str]:
+    """Длительность (мс) и метка последнего тика из `history.jsonl`.
+
+    Правила валидности строки те же, что у `events` и `gate.history_lines`: объект JSON,
+    числовой `ts`, непустой `action`. Длительность берётся у последней валидной строки;
+    мусор в поле — ноль, а не пропуск ключа (Д1).
+    """
+    try:
+        text = _history_file(root, cfg).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return 0, ""
+    last: dict | None = None
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(record, dict) or _ts(record.get("ts")) is None \
+                or not str(record.get("action") or ""):
+            continue
+        last = record
+    if last is None:
+        return 0, ""
+    tick_ms = int(round(max(0.0, _metric_float(last.get("duration_s"))) * 1000))
+    return tick_ms, str(last.get("at") or _fmt_ts(last.get("ts"), with_seconds=True))
+
+
+def _load_block(root: Path, cfg: dict, build_ms: int, engine_calls: int) -> dict:
+    """Нагрузка конвейера для панели (19-S11): тик, эта сборка, вызовы движка, cron.
+
+    Четыре измерения плана: `tick_ms` (последний тик из `history.jsonl`), `build_ms` (эта
+    сборка снимка, монотонные часы), `engine_calls` (сколько процессов движка запустила
+    сборка — счётчик `project.calls`), `cron_per_day` (оценка по расписаниям профиля).
+    Плитки — готовыми строками, как у `stats.cycle_tiles`: страница их только рисует (Д6).
+    Ничего не запускает: движок вендорится и из плагина не импортируется, а `doctor`
+    импортирует снимок — обратный импорт дал бы цикл (Д3, Д5).
+    """
+    notes: list[str] = []
+    tick_ms, tick_at = _last_tick(root, cfg)
+    if not tick_at:
+        notes.append("истории тиков нет — время тика появится после первого действия стража")
+    cron_per_day, cron_jobs, cron_note = _cron_estimate(root, cfg)
+    if cron_note:
+        notes.append(cron_note)
+    profile = _driver_profile(cfg)
+    tick_hint = f"сборка снимка — {_fmt_ms(build_ms)}"
+    if tick_at:
+        tick_hint = f"последний тик {tick_at}; " + tick_hint
+    return {
+        "tick_ms": tick_ms,
+        "tick_at": tick_at,
+        "build_ms": build_ms,
+        "engine_calls": engine_calls,
+        "cron_per_day": cron_per_day,
+        "cron_jobs": cron_jobs,
+        "tiles": [
+            {"label": "Тик (последний)", "value": _fmt_ms(tick_ms) if tick_at else "нет истории",
+             "hint": tick_hint},
+            {"label": "Вызовы движка", "value": str(engine_calls),
+             "hint": "за эту сборку снимка, процессов python движка"},
+            {"label": "Cron в сутки", "value": str(cron_per_day),
+             "hint": f"оценка по расписаниям профиля {profile or '—'}, джоб: {cron_jobs}"},
+        ],
+        "note": "; ".join(notes),
+    }
+
+
 def _build_snapshot(root: Path, plan: str | None, preview: bool, board: str | None) -> dict:
     """Собрать снимок с нуля: три запуска движка, борда и хвост журнала."""
+    started = time.monotonic()
+    # Счётчик запусков движка обнуляется началом сборки: на выходе в нём ровно число
+    # процессов этой сборки, остаток прошлых сборок в этом потоке не влияет (19-S11).
+    proj.calls_start()
     cfg = proj.read_config(root)
     engine_dir = proj.ENGINE_SRC if preview else None
     extra_env = {"PIPELINE_ASSUME_DEFAULTS": "1"} if preview else {}
@@ -2111,6 +2359,12 @@ def _build_snapshot(root: Path, plan: str | None, preview: bool, board: str | No
     out["rollout"] = _rollout_status()
     # Лента действий — отдельным чтением history.jsonl: движок ради неё не запускается (D2).
     out["events"] = events(root, cfg)
+    # Нагрузка (19-S11): время последнего тика, длительность этой сборки, число запусков
+    # движка за неё и оценка cron профиля в сутки. Счётчик читается последним — после него
+    # движок в этой сборке уже не зовётся.
+    out["load"] = _load_block(root, cfg,
+                              build_ms=int(round((time.monotonic() - started) * 1000)),
+                              engine_calls=proj.calls())
     return out
 
 

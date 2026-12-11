@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -701,6 +702,23 @@ def engine_env(project: Path, extra_env: dict[str, str] | None = None) -> dict[s
     return env
 
 
+#: Счётчик запусков движка в ТЕКУЩЕМ потоке (19-S11). У панели несколько потоков —
+#: запросы, поток событий, сторож паузы, — и общий на процесс счётчик склеил бы сборки
+#: разных проектов: число «вызовов движка за сборку» стало бы чужим. Сборка снимка
+#: сбрасывает счётчик на входе (`calls_start`) и читает на выходе (`calls`).
+_CALLS = threading.local()
+
+
+def calls_start() -> None:
+    """Обнулить счётчик запусков движка этого потока (начало сборки снимка)."""
+    _CALLS.count = 0
+
+
+def calls() -> int:
+    """Сколько процессов движка запустил этот поток с последнего `calls_start`."""
+    return int(getattr(_CALLS, "count", 0))
+
+
 def run_engine(project: Path, name: str, *args: str, timeout: int = 180,
                engine_dir: Path | None = None,
                extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
@@ -708,7 +726,11 @@ def run_engine(project: Path, name: str, *args: str, timeout: int = 180,
 
     Окружение — `engine_env`: окружение процесса без чужих переменных канала уведомлений →
     `.env` профиля драйвера проекта → `PIPELINE_REPO` → `extra_env` (0.20.1).
+
+    Это единственная точка запуска движка из плагина (`engine_json` зовёт её же), поэтому
+    здесь же живёт счётчик `calls`: любая вторая точка счёта разъехалась бы с этой.
     """
+    _CALLS.count = calls() + 1
     cmd = [python_exe(project), str(engine(project, name, engine_dir)), *args]
     return run(cmd, cwd=project, timeout=timeout, env=engine_env(project, extra_env))
 
