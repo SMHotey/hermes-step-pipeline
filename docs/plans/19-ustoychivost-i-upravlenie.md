@@ -299,7 +299,7 @@
   тика, число вызовов движка на снимок, процессов cron в сутки.
 - Замер основания: разбор 29.11.2026 (§4): 10,5–13 с на снимок, 5 джоб, 1440 процессов в
   сутки на проект — ничего из этого панель не показывает.
-- Файл: `step_pipeline/snapshot.py`, `step_pipeline/ui_server.py`, `step_pipeline/ui/index.html`, `tests/test_ui_server.py`
+- Файл: `step_pipeline/snapshot.py`, `step_pipeline/project.py`, `step_pipeline/ui/index.html`, `tests/test_ui_server.py`
 - Что сделать: снимок получает ключ `load`: длительность последнего тика (из
   `history.jsonl`), длительность собственной сборки, число вызовов движка за сборку
   (счётчик в процессе), оценка процессов cron в сутки по расписаниям профиля. Панель — блок
