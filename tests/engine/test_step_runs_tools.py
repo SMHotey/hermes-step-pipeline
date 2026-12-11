@@ -349,10 +349,9 @@ def test_t10_chain_second_tool_missing_is_red(project: Path,
 
     assert (row["outcome"], row["code"]) == ("red", None)
     tail = row["tail"]
-    assert "first_ok_s10" in tail, "первая команда цепочки не исполнилась"
     assert "не найден ни в venv проекта, ни в PATH" in tail
     assert "FileNotFoundError" not in tail
     assert row["reason"] == "прогон не запустился"
     marker = tail.index("инструмент tool_s10_gone")
     assert tail[:marker] == "first_ok_s10\n", \
-        "текст сбоя склеен с выводом первой команды"
+        "первая команда цепочки не исполнилась или текст сбоя склеен с её выводом"
