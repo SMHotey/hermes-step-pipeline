@@ -69,12 +69,28 @@ FINDING_CODE_RE = re.compile(r"(?<![0-9A-Za-z])F[0-9][0-9A-Za-z](?![0-9A-Za-z])"
 # Ведущий код строки реестра: только он делает строку находкой с кодом (D2, D3).
 _LEADING_CODE_RE = re.compile(r"\s*(?P<code>" + "|".join(FINDING_CODES) + r")(?![0-9A-Za-z])",
                               re.IGNORECASE)
+# ID строки реестра как второй источник кода (план 23, S1, Д4): `F3`, `F-3`, `F03`.
+_ROW_ID_RE = re.compile(r"F-?(\d+)")
 
 
-def finding_code(text) -> str:
-    """Ведущий код находки из словаря; кода нет или код вне словаря — пустая строка."""
+def finding_code(text, row_id="") -> str:
+    """Ведущий код находки из словаря; кода в тексте нет — код по ID строки.
+
+    Второй источник (план 23, S1, Д4): ревьюер закрывает строку `| F3 | … | закрыто |`,
+    не повторяя код в тексте, и без него код F03 не снимал бы находку с держания шага.
+    ID — порядковый номер строки, а не авторский код, поэтому печать карточки
+    (`gate._step_registry_line`) и статус новой строки (`gate.step_finding_rows`) зовут
+    функцию с одним аргументом, как раньше. Пары нет (`F10` — за словарём, `F0X` — не ID,
+    пустой ID) — прежнее пустое значение.
+    """
     match = _LEADING_CODE_RE.match(str(text or ""))
-    return match.group("code").upper() if match else ""
+    if match:
+        return match.group("code").upper()
+    row = _ROW_ID_RE.fullmatch(str(row_id or "").strip())
+    if not row:
+        return ""
+    code = f"F{int(row.group(1)):02d}"
+    return code if code in FINDING_CODES else ""
 
 
 def finding_text(text) -> str:

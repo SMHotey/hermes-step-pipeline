@@ -17,8 +17,6 @@ from __future__ import annotations
 
 import sys
 
-import pytest
-
 from engine_kit import ENGINE
 
 sys.path.insert(0, str(ENGINE))
@@ -96,31 +94,47 @@ def test_escaped_pipe_stays_literal() -> None:
     assert "\\|" not in cells[2]
 
 
-def test_unpaired_backtick_keeps_previous_split() -> None:
-    """Непарная кавычка — прежний разбор всей строки, и реестр с ней не читается."""
+def test_unpaired_backtick_keeps_previous_split(capsys) -> None:
+    """Непарная кавычка — прежний разбор, а лишняя ячейка склеивается (план 23, S1).
+
+    Сверка числа ячеек с наивным разбором остаётся: непарная кавычка по-прежнему не
+    защищает `|`. Ожидание отказа снято: с шага 23-S1 лишние ячейки склеиваются в «Что
+    сделать», поэтому оба текста (`и ещё`, `правка`) остаются в разобранной строке.
+    """
     cells = gate._finding_cells(UNPAIRED_ROW)
 
     assert len(cells) == 6
     assert len(cells) == count_naive(UNPAIRED_ROW)
 
-    with pytest.raises(gate.GateError, match="ячеек 6"):
-        gate.parse_findings(prompt_registry(UNPAIRED_ROW), "prompt-20-S4-findings.md",
-                            gate.PROMPT_FINDINGS_HEADER, gate.PROMPT_FINDINGS_KEYS,
-                            id_re=gate.FINDING_ID_RE)
+    parsed = gate.parse_findings(prompt_registry(UNPAIRED_ROW), "prompt-20-S4-findings.md",
+                                 gate.PROMPT_FINDINGS_HEADER, gate.PROMPT_FINDINGS_KEYS,
+                                 id_re=gate.FINDING_ID_RE)
+    assert parsed[0]["status"] == "не блокирует"
+    assert "и ещё" in parsed[0]["action"] and "правка" in parsed[0]["action"]
+    assert "ячеек 6, шапка 5 — лишние склеены" in capsys.readouterr().err
 
 
-def test_extra_cell_is_still_gate_error(tmp_path) -> None:
-    """Настоящая лишняя ячейка (вне кавычек) остаётся ошибкой разбора."""
-    with pytest.raises(gate.GateError, match="ячеек 6, нужно 5"):
-        gate.parse_findings(prompt_registry(EXTRA_CELL_ROW), "prompt-20-S4-findings.md",
-                            gate.PROMPT_FINDINGS_HEADER, gate.PROMPT_FINDINGS_KEYS,
-                            id_re=gate.FINDING_ID_RE)
+def test_extra_cell_is_glued_not_dropped(tmp_path, capsys) -> None:
+    """Лишняя ячейка (вне кавычек) склеивается, а не отбрасывается (план 23, S1).
+
+    До 23-S1 здесь ждали `GateError` «ячеек 6, нужно 5»: шаги 17-S8 и 17-S10 стояли на
+    таких строках, хотя данные были целы. Проверка не ослаблена, а переадресована новому
+    поведению: строка читается (разбором и через файл), статус берётся из ячейки-статуса,
+    текст лишней ячейки остаётся в «Что сделать».
+    """
+    parsed = gate.parse_findings(prompt_registry(EXTRA_CELL_ROW), "prompt-20-S4-findings.md",
+                                 gate.PROMPT_FINDINGS_HEADER, gate.PROMPT_FINDINGS_KEYS,
+                                 id_re=gate.FINDING_ID_RE)
+    assert parsed[0]["id"] == "F4"
+    assert parsed[0]["status"] == "не блокирует"
+    assert "правка" in parsed[0]["action"] and "лишняя" in parsed[0]["action"]
 
     path = tmp_path / "prompt-20-S4-findings.md"
     path.write_text(prompt_registry(EXTRA_CELL_ROW), encoding="utf-8")
-    with pytest.raises(gate.GateError, match="ячеек 6, нужно 5"):
-        gate.load_findings(path, gate.PROMPT_FINDINGS_HEADER, gate.PROMPT_FINDINGS_KEYS,
-                           id_re=gate.FINDING_ID_RE)
+    loaded = gate.load_findings(path, gate.PROMPT_FINDINGS_HEADER,
+                                gate.PROMPT_FINDINGS_KEYS, id_re=gate.FINDING_ID_RE)
+    assert loaded[0]["action"] == "правка — лишняя"
+    assert "— лишние склеены" in capsys.readouterr().err
 
 
 def test_headers_read_as_before(tmp_path) -> None:

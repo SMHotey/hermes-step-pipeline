@@ -2605,6 +2605,35 @@ def _status_of(raw, statuses: tuple) -> str | None:
     return None
 
 
+def _merge_extra_cells(cells: list[str], header: tuple, statuses: tuple) -> list[str]:
+    """Склеить лишние ячейки строки реестра в «Что сделать» и вернуть ячейки по шапке.
+
+    Замер 09–10.12.2026: шаги 17-S8 и 17-S10 стояли на строках с дописанной шестой
+    колонкой `Закрыто: …факт…` — данные были целы, не читался формат (план 23, S1).
+
+    Правило Д2 постановки: колонки левее «Что сделать» берутся как есть; статус — ячейка
+    хвоста, точно равная слову словаря статусов (несколько таких — последняя), иначе первая
+    ячейка, которую читает `_status_of` (форма с пояснением, `закрыто (круг 1)`), иначе
+    последняя ячейка — тогда прежняя проверка словаря назовёт значение, и новых сообщений
+    об ошибке не появляется. Прочие ячейки хвоста в исходном порядке склеиваются в «Что
+    сделать» через ` — `, поэтому ни один текст не теряется при обоих видах лишней ячейки:
+    перед статусом (живой случай 17-S10) и после него (случай F-5 реестра плана).
+    """
+    keep = len(header) - 2                       # колонки левее «Что сделать»
+    tail = cells[keep:]
+    words = {" ".join(str(status).split()).casefold() for status in statuses}
+    status_index = None
+    for index, cell in enumerate(tail):
+        if " ".join(cell.split()).casefold() in words:
+            status_index = index                 # точных совпадений несколько — последнее
+    if status_index is None:
+        status_index = next((index for index, cell in enumerate(tail)
+                             if _status_of(cell, statuses)), len(tail) - 1)
+    action = " — ".join(cell for index, cell in enumerate(tail)
+                        if index != status_index and cell.strip())
+    return [*cells[:keep], action, tail[status_index]]
+
+
 def parse_findings(text: str, path, header: tuple = FINDINGS_HEADER,
                    keys: tuple = FINDINGS_KEYS, *,
                    id_re: re.Pattern = FINDING_ID_RE, id_prefix: str = "F", id_sep: str = "",
@@ -2644,9 +2673,19 @@ def parse_findings(text: str, path, header: tuple = FINDINGS_HEADER,
         cells = _finding_cells(line)
         if all(cell and set(cell) <= set("-: ") for cell in cells):
             continue                                   # строка-разделитель
-        if len(cells) != len(header):
+        if len(cells) < len(header):
             raise GateError(f"{what}, строка {number}: ячеек {len(cells)}, "
-                            f"нужно {len(header)}: {path}")
+                            f"нужно {len(header)}: {path}; строка: {line.strip()}")
+        if len(cells) > len(header):
+            # Терпимость к лишним ячейкам — только у таблиц, где последняя колонка статус
+            # (Д3, план 23 S1): у файла вопросов последняя колонка «Ответ», и склейка
+            # уехала бы в статус. При нехватке ячеек отказ остаётся: там текст теряется.
+            if not keys or keys[-1] != "status":
+                raise GateError(f"{what}, строка {number}: ячеек {len(cells)}, "
+                                f"нужно {len(header)}: {path}; строка: {line.strip()}")
+            print(f"[registry] строка {number}: ячеек {len(cells)}, шапка {len(header)} "
+                  f"— лишние склеены", file=sys.stderr)
+            cells = _merge_extra_cells(cells, header, statuses)
         item = dict(zip(keys, cells))
         if "id" in keys:
             id_match = id_re.fullmatch(item["id"])
@@ -4747,7 +4786,7 @@ def closed_step_finding_codes(ctx: dict) -> set[str]:
             continue
         if str(item.get("status") or "") != "закрыто":
             continue
-        code = registry.finding_code(str(item.get("text") or ""))
+        code = registry.finding_code(str(item.get("text") or ""), str(item.get("id") or ""))
         if code:
             closed.add(code)
     return closed

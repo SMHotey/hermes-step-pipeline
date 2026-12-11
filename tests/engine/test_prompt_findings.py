@@ -220,7 +220,7 @@ def test_registry_path_and_title(project):
 
 
 def test_registry_header_and_parse_errors(project):
-    """Шапка не та, ячеек не пять, дубль ID, чужой статус или класс — `GateError`."""
+    """Шапка не та, дубль ID, чужой статус или класс — `GateError`; лишняя ячейка склеена."""
     p = paths(project)
     path = gate.prompt_findings_path(p, "S1")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -234,9 +234,9 @@ def test_registry_header_and_parse_errors(project):
     assert str(path) in str(exc.value), "в ошибке должен быть путь файла"
 
     write_findings(project, [("F1", "замысел", "т", "д", "открыто", "лишнее")])
-    with pytest.raises(gate.GateError) as exc:
-        gate.load_findings(path, gate.PROMPT_FINDINGS_HEADER, gate.PROMPT_FINDINGS_KEYS)
-    assert "ячеек 6" in str(exc.value), str(exc.value)
+    merged = gate.load_findings(path, gate.PROMPT_FINDINGS_HEADER, gate.PROMPT_FINDINGS_KEYS)
+    assert merged[0]["status"] == "открыто"
+    assert merged[0]["action"] == "д — лишнее"
 
     write_findings(project, [open_row(1), open_row(1)])
     with pytest.raises(gate.GateError) as exc:
