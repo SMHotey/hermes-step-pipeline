@@ -20,7 +20,6 @@ from types import SimpleNamespace
 
 import pytest
 
-import helpers
 from helpers import KANBAN_SCHEMA, install_project, stub_cards
 from step_pipeline import project as project_mod
 from step_pipeline import setup_flow
