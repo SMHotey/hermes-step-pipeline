@@ -92,9 +92,9 @@
   `python -m pytest tests/engine/test_close_policy.py tests/engine/test_finding_cells.py
   tests/engine/test_finding_codes.py -q` → 0 failed;
   `ruff check step_pipeline` → clean; `hermes plugins validate step_pipeline` → passed.
-- Прогон: `python .pipeline/plan_accept.py --list-findings 17-S10` на текущем реестре →
-  exit 0, вывод содержит "17-S10" и девять строк реестра; на синтетическом реестре с шестой
-  ячейкой в тесте — шаг закрывается.
+- Прогон: `hermes pipeline plan --list-findings 17-S10` на текущем реестре → exit 0, вывод
+  содержит "17-S10" и девять строк реестра; на синтетическом реестре с шестой ячейкой в тесте —
+  шаг закрывается.
 - Готово = шаг с реестром, где исполнитель дописал шестую ячейку, закрывается без ручной правки
   файла; тест сверяет, что все непустые ячейки остались в разобранной строке; PLAN-FORMAT
   запрещает шестую колонку явно.
