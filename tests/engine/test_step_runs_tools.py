@@ -7,9 +7,10 @@
 `step_runs.path: off` возвращает прежнее поведение: только `PATH`.
 
 Тесты T1–T9 постановки `docs/prompts/2026-12-10_17-S10_prompt.md` §4.1 плюс T10 —
-круг правок по ревью (находки F1–F3: цепочка `a && b`, отдельная строка сбоя, полный
-`ruff check .`). Стенд — фикстуры `project`/`hermes_stub` и `gate.Paths`, как в
-`test_runs_exec.py::stand`.
+круг правок по ревью (находки F1–F3 круга 1: цепочка `a && b`, отдельная строка сбоя,
+полный `ruff check .`; F9 круга 2: обёртка первой команды печатает без перевода строки,
+иначе проверка разделителя тавтологична). Стенд — фикстуры `project`/`hermes_stub` и
+`gate.Paths`, как в `test_runs_exec.py::stand`.
 """
 from __future__ import annotations
 
@@ -107,15 +108,23 @@ def ruff_config_text() -> str:
             'select = ["E4", "E7", "E9", "F"]\n')
 
 
-def make_tool(folder: Path, name: str, text: str) -> Path:
-    """Запускаемая обёртка инструмента по образцу `conftest.py::hermes_stub`."""
+def make_tool(folder: Path, name: str, text: str, *, newline: bool = True) -> Path:
+    """Запускаемая обёртка инструмента по образцу `conftest.py::hermes_stub`.
+
+    `newline=False` — печать без перевода строки (`<nul set /p` в cmd, `printf` в sh):
+    только на таком выводе видно, поставил ли движок разделитель перед текстом сбоя.
+    Обёртка с `echo` сама заканчивает строку, и проверка разделителя становится
+    тавтологией (находка F9).
+    """
     folder.mkdir(parents=True, exist_ok=True)
     if os.name == "nt":
         path = folder / f"{name}.cmd"
-        path.write_text(f"@echo {text}\r\n@exit /b 0\r\n", encoding="utf-8")
+        body = f"@echo {text}" if newline else f"@echo off\r\n<nul set /p ={text}"
+        path.write_text(f"{body}\r\n@exit /b 0\r\n", encoding="utf-8")
     else:
         path = folder / name
-        path.write_text(f"#!/bin/sh\necho {text}\nexit 0\n")
+        line = f"echo {text}" if newline else f"printf %s {text}"
+        path.write_text(f"#!/bin/sh\n{line}\nexit 0\n", encoding="utf-8")
         path.chmod(0o755)
     return path
 
@@ -320,14 +329,19 @@ def test_t9_real_ruff_with_clean_path(project: Path, monkeypatch: pytest.MonkeyP
 
 def test_t10_chain_second_tool_missing_is_red(project: Path,
                                               monkeypatch: pytest.MonkeyPatch):
-    """T10 (F2): `a && b`, вторая команда не найдена — красный с её именем, первая отработала.
+    """T10 (F2, F9): `a && b`, вторая команда не найдена — красный с её именем, первая отработала.
 
     Ветвь «инструмент не найден» стоит внутри цикла по сегментам, и покрытие одной
     командой её не держало: склейка `argv` и признака ломается именно на цепочке.
     Проверяется факт выполнения первой команды (её отметка в хвосте), имя второго
     инструмента, `code: null` и то, что текст сбоя начат отдельной строкой (F3).
+
+    Обёртка первой команды печатает БЕЗ перевода строки (`newline=False`): её собственный
+    `echo` заканчивал строку, и assert на разделитель проходил бы даже без ведущего `\\n`
+    в движке — тавтология (находка F9). Побайтовое равенство префикса делает проверку
+    несущей: без `\\n` в `gate.py::run_step_runs` префикс был бы `first_ok_s10`.
     """
-    make_tool(venv_dir(project), "tool_s10_ok", "first_ok_s10")
+    make_tool(venv_dir(project), "tool_s10_ok", "first_ok_s10", newline=False)
     p = stand(project, ["- Прогон: `tool_s10_ok && tool_s10_gone` → exit 0"])
     restrict_path(monkeypatch)
 
@@ -340,4 +354,5 @@ def test_t10_chain_second_tool_missing_is_red(project: Path,
     assert "FileNotFoundError" not in tail
     assert row["reason"] == "прогон не запустился"
     marker = tail.index("инструмент tool_s10_gone")
-    assert tail[:marker].endswith("\n"), "текст сбоя склеен с выводом первой команды"
+    assert tail[:marker] == "first_ok_s10\n", \
+        "текст сбоя склеен с выводом первой команды"
