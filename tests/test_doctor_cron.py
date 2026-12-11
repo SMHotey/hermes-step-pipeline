@@ -260,3 +260,51 @@ def test_tick_job_bound_to_foreign_project_is_a_problem(cron_project: Path, monk
     assert "150df5265fcb" in line
     assert "чужому каталогу" in line and r"C:\Projects\other" in line
     assert "cron edit" in line and f'--workdir "{cron_project}"' in line
+
+
+def test_foreign_tick_job_of_other_project_is_a_problem(cron_project: Path, monkeypatch):
+    """Т10: список разобран, нашей джобы нет, есть джоба стража соседнего проекта.
+
+    Проба ревьюера A (F1/F6): маркер нашего проекта + джоба «План: страж шага (alpha)» с
+    workdir `alpha`. До правки это уходило в заметку «вывод не разобрать», и состояние было
+    неотличимо от действительно неразобранного вывода (проба C). Теперь — проблема с id,
+    workdir и командой, а заметки «не разобрать» нет.
+    """
+    _write_marker(cron_project, setup_flow.cron_job_name(cron_project))
+    listing = _cron_listing("aaaabbbbcccc", "План: страж шага (alpha)", "alpha")
+    monkeypatch.setattr(proj, "run_hermes", lambda *a, **k: SimpleNamespace(
+        returncode=0, stdout=listing, stderr=""))
+
+    report = doctor.collect(cron_project, with_lint=False)
+
+    problems = [item for item in report.problems if "cron-джоба стража" in item]
+    assert len(problems) == 1, report.problems
+    line = problems[0]
+    assert "aaaabbbbcccc" in line
+    assert "План: страж шага (alpha)" in line
+    assert "чужому каталогу alpha" in line
+    assert "cron edit" in line and f'--workdir "{cron_project}"' in line
+    assert not [item for item in report.notes if "не разобрать" in item], report.notes
+
+
+def test_orphan_tick_job_is_reported_as_not_bound(cron_project: Path, monkeypatch):
+    """Т11: чужая джоба с пустым workdir — проблема «не привязана к проекту», не заметка.
+
+    Тот же корень F1/F6 с другого края: джоба с другим именем и пустым workdir уходила в
+    заметку «вывод не разобрать», поэтому исход «джоба не привязана к проекту» был
+    недостижим.
+    """
+    _write_marker(cron_project, setup_flow.cron_job_name(cron_project))
+    listing = _cron_listing("ddddeeeeffff", "План: страж шага (beta)", "")
+    monkeypatch.setattr(proj, "run_hermes", lambda *a, **k: SimpleNamespace(
+        returncode=0, stdout=listing, stderr=""))
+
+    report = doctor.collect(cron_project, with_lint=False)
+
+    problems = [item for item in report.problems if "cron-джоба стража" in item]
+    assert len(problems) == 1, report.problems
+    line = problems[0]
+    assert "ddddeeeeffff" in line
+    assert "не привязана к проекту" in line
+    assert not [item for item in report.notes if "не разобрать" in item], report.notes
+

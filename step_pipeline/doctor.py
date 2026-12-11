@@ -476,20 +476,31 @@ def collect(project: Path, plan: str = "", *, with_lint: bool = True,
         # Признак тика — не имя, а пара «префикс имени + workdir проекта» (S10 плана 19):
         # джоба с нашим именем, но чужим workdir — это тик чужого проекта, и в заметку
         # «есть» она попасть не должна.
-        candidates = [item for item in setup_flow.parse_cron_jobs(text)
+        jobs = setup_flow.parse_cron_jobs(text)
+        candidates = [item for item in jobs
                       if str(item.get("name") or "").startswith(setup_flow.CRON_NAME_PREFIX)]
         ours = [item for item in candidates
                 if setup_flow._same_dir(str(item.get("workdir") or ""), str(project))]
         desired = setup_flow.cron_job_name(project)
-        collisions = [item for item in candidates if str(item.get("name") or "") == desired]
         if ours:
             found = str(ours[0].get("name") or "")
             notes.append(f"cron-джоба стража: есть ({found}, профиль {driver})")
             if job_name and job_name != found:
                 notes.append(f"cron-джоба стража: имя в метке «{job_name}» разошлось со "
                              f"списком — переименует мастер")
-        elif collisions:
-            for item in collisions:
+        elif not jobs and setup_flow.CRON_NAME_PREFIX in text:
+            # Список не разобрался вовсе, но строка имени в нём есть: это заметка, а не
+            # проблема — так же, как в мастере (вторую джобу он не заводит). Признак —
+            # ПУСТОЙ разбор, а не сам префикс в тексте: разобранный список без нашей
+            # джобы — это джобы стража соседних проектов, и их видно ниже проблемой.
+            notes.append(f"cron-джоба стража: строка «{setup_flow.CRON_NAME_PREFIX}» в списке "
+                         f"профиля {driver} есть, но вывод не разобрать — проверь вручную: "
+                         f"hermes -p {driver} cron list")
+        elif candidates:
+            # Список разобран, но ни одна его джоба стража не привязана к нашему проекту
+            # (Д4 §5 п.6): пустой workdir — мертвец, его привяжет мастер; непустой чужой —
+            # тик соседнего проекта. Оба состояния — проблема, а не тихая заметка.
+            for item in candidates:
                 workdir = str(item.get("workdir") or "")
                 if workdir:
                     problem = (f"cron-джоба стража «{item.get('name')}» ({item.get('id')}) "
@@ -502,12 +513,6 @@ def collect(project: Path, plan: str = "", *, with_lint: bool = True,
                 problems.append(
                     f"{problem}; вручную: hermes -p {driver} cron edit {item.get('id')} "
                     f"--name \"{desired}\" --workdir \"{project}\"")
-        elif setup_flow.CRON_NAME_PREFIX in text:
-            # Вывод не разобрался, но джоба в списке, возможно, есть: это заметка, а не
-            # проблема — так же, как в мастере (вторую джобу он не заводит).
-            notes.append(f"cron-джоба стража: строка «{setup_flow.CRON_NAME_PREFIX}» в списке "
-                         f"профиля {driver} есть, но вывод не разобрать — проверь вручную: "
-                         f"hermes -p {driver} cron list")
         else:
             problems.append(f"cron-джоба «{job_name or desired}» "
                             f"не найдена у профиля {driver} — конвейер не будет двигаться сам")
