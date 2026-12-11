@@ -23,7 +23,8 @@ import pytest
 
 from helpers import install_project, stub_cards  # noqa: F401 - фикстура `project`
 from step_pipeline import setup_flow as setup_flow_mod
-from step_pipeline.setup_flow import KEEPER_CRON, KEEPER_JOB, KEEPER_SCRIPT
+from step_pipeline.setup_flow import (COMMANDS_JOB, COMMANDS_SCRIPT, KEEPER_CRON, KEEPER_JOB,
+                                      KEEPER_SCRIPT)
 
 ROOT = Path(__file__).resolve().parents[1]
 ENGINE = ROOT / "step_pipeline" / "engine"
@@ -128,11 +129,16 @@ def _install_script(tmp_path: Path, driver: str = "demo") -> Path:
     return target
 
 
-def _run_script(script: Path, cwd: Path, **extra: str) -> subprocess.CompletedProcess:
-    """Запуск установленного скрипта отдельным процессом, как это делает cron."""
+def _run_script(script: Path, cwd: Path, *, timeout: int = 300,
+                **extra: str) -> subprocess.CompletedProcess:
+    """Запуск установленного скрипта отдельным процессом, как это делает cron.
+
+    `timeout` — именованный параметр, а не переменная окружения (`**extra` уходит в env):
+    случаи длинного окна ждут снятия процесса за 5 с, остальные — прежние 300.
+    """
     return subprocess.run([sys.executable, str(script)], cwd=str(cwd), env=_cron_env(**extra),
                           capture_output=True, text=True, encoding="utf-8", errors="replace",
-                          timeout=300)
+                          timeout=timeout)
 
 
 def make_symptom(project: str, kind: str, address: str = "addr",
@@ -471,3 +477,169 @@ def test_hourly_skips_on_second_keeper(project: Path):
     assert passed["status"] == "carded"
     assert seen and seen[0]["pid"] == os.getpid()
     assert not lock_path.exists(), "свой замок обязан сниматься в finally"
+
+
+# ─────────────────── приём команд бота: длинный опрос (план 19, S9) ───────────────────
+
+#: Поддельный движок: пишет аргументы витка в журнал и выходит `SystemExit`, как настоящий.
+FAKE_GATE = '''import sys
+import time
+from pathlib import Path
+
+Path(__file__).with_name("calls.log").open("a", encoding="utf-8").write(
+    " ".join(sys.argv[1:]) + "\\n")
+time.sleep(0.2)
+raise SystemExit(0)
+'''
+
+
+def _commands_stand(tmp_path: Path) -> tuple[Path, Path]:
+    """Каталог стенда с поддельным `.pipeline/gate.py` и журналом витков."""
+    stand = tmp_path / "stand"
+    pipeline = stand / ".pipeline"
+    pipeline.mkdir(parents=True)
+    (pipeline / "gate.py").write_text(FAKE_GATE, encoding="utf-8")
+    return stand, pipeline / "calls.log"
+
+
+def _installed_commands(tmp_path: Path, monkeypatch) -> Path:
+    """Скрипт команд, поставленный мастером в профиль `demo` (текст = `COMMANDS_SCRIPT`)."""
+    home, _calls = _stub_setup(monkeypatch, tmp_path)
+    project = tmp_path / "shop"
+    project.mkdir()
+    setup_flow_mod.ensure_commands_cron("demo", project, setup_flow_mod.Log(),
+                                        skip=False, enabled=True)
+    return home / "profiles" / "demo" / "scripts" / "pipeline_commands.py"
+
+
+def _gate_calls(log: Path) -> list[str]:
+    """Забрать журнал витков поддельного гейта и очистить его к следующему случаю."""
+    if not log.is_file():
+        return []
+    lines = [line for line in log.read_text(encoding="utf-8").splitlines() if line]
+    log.unlink()
+    return lines
+
+
+def test_commands_cron_writes_script_and_creates_job(tmp_path: Path, monkeypatch):
+    """T1: чистый профиль — скрипт в профиле и ровно одна минутная джоба команд."""
+    home, calls = _stub_setup(monkeypatch, tmp_path)
+    project = tmp_path / "shop"
+    project.mkdir()
+
+    setup_flow_mod.ensure_commands_cron("demo", project, setup_flow_mod.Log(),
+                                        skip=False, enabled=True)
+
+    script = home / "profiles" / "demo" / "scripts" / "pipeline_commands.py"
+    assert script.is_file()
+    assert script.read_text(encoding="utf-8") == COMMANDS_SCRIPT
+
+    created = [call for call in calls if "create" in call]
+    assert len(created) == 1, created
+    cron = created[0]
+    assert "* * * * *" in cron
+    assert cron[cron.index("--name") + 1] == COMMANDS_JOB
+    assert "pipeline_commands.py" in cron and "--no-agent" in cron
+    assert cron[cron.index("--deliver") + 1] == "local"
+    assert cron[cron.index("--workdir") + 1] == str(project)
+
+
+def test_commands_cron_rewrites_script_without_second_job(tmp_path: Path, monkeypatch):
+    """T2: джоба уже есть — испорченный скрипт перезаписан, `create` не вызывается."""
+    home, calls = _stub_setup(monkeypatch, tmp_path,
+                              listing=f"{COMMANDS_JOB}   * * * * *   local")
+    project = tmp_path / "shop"
+    project.mkdir()
+    scripts = home / "profiles" / "demo" / "scripts"
+    scripts.mkdir(parents=True)
+    installed = scripts / "pipeline_commands.py"
+    installed.write_text("# старая рукописная копия\n", encoding="utf-8")
+
+    setup_flow_mod.ensure_commands_cron("demo", project, setup_flow_mod.Log(),
+                                        skip=False, enabled=True)
+
+    assert installed.read_text(encoding="utf-8") == COMMANDS_SCRIPT
+    assert not [call for call in calls if "create" in call], calls
+
+
+def test_commands_script_polls_long_with_window_from_env():
+    """T3: умолчания и цикл — по шаблону кода, а не по имени переменной в докстринге."""
+    wait_lines = [line for line in COMMANDS_SCRIPT.splitlines()
+                  if 'os.environ.get("PIPELINE_COMMANDS_WAIT"' in line]
+    assert len(wait_lines) == 1, wait_lines
+    assert '"25"' in wait_lines[0]
+    window_lines = [line for line in COMMANDS_SCRIPT.splitlines()
+                    if 'os.environ.get("PIPELINE_COMMANDS_WINDOW"' in line]
+    assert len(window_lines) == 1, window_lines
+    assert '"1500"' in window_lines[0]
+    assert "while " in COMMANDS_SCRIPT
+    assert "--commands-wait" in COMMANDS_SCRIPT
+
+
+def test_commands_script_long_poll_behaviour(tmp_path: Path, monkeypatch):
+    """T4: установленный скрипт — умолчание 25, многовиточное окно, потолок и мусор."""
+    script = _installed_commands(tmp_path, monkeypatch)
+    stand, log = _commands_stand(tmp_path)
+    monkeypatch.delenv("PIPELINE_COMMANDS_WAIT", raising=False)
+    monkeypatch.delenv("PIPELINE_COMMANDS_WINDOW", raising=False)
+
+    # (а) окно меньше опроса: ровно один виток с умолчанием 25, stderr пуст.
+    done = _run_script(script, stand, PIPELINE_COMMANDS_WINDOW="1")
+    assert done.returncode == 0, done.stderr
+    assert done.stderr == ""
+    assert _gate_calls(log) == ["--commands --commands-wait 25"]
+
+    # (б) короткое окно и опрос 1 с: витков больше одного, процесс выходит сам.
+    started = time.monotonic()
+    done = _run_script(script, stand, PIPELINE_COMMANDS_WINDOW="3",
+                       PIPELINE_COMMANDS_WAIT="1")
+    spent = time.monotonic() - started
+    calls = _gate_calls(log)
+    assert done.returncode == 0, done.stderr
+    assert done.stderr == ""
+    assert len(calls) >= 2, calls
+    assert spent < 30, spent
+    assert all(call == "--commands --commands-wait 1" for call in calls), calls
+
+    # (в) окно выше потолка: работаем 1500 с, строку о подстановке видно в stderr.
+    with pytest.raises(subprocess.TimeoutExpired) as exc:
+        _run_script(script, stand, timeout=5, PIPELINE_COMMANDS_WINDOW="999999")
+    assert "1500" in (exc.value.stderr or "")
+    assert "Traceback" not in (exc.value.stderr or "")
+    _gate_calls(log)
+
+    # (г) мусор в опросе: умолчание 25 и строка, называющая переменную.
+    done = _run_script(script, stand, PIPELINE_COMMANDS_WINDOW="1",
+                       PIPELINE_COMMANDS_WAIT="abc")
+    assert done.returncode == 0, done.stderr
+    assert "PIPELINE_COMMANDS_WAIT" in done.stderr
+    assert _gate_calls(log) == ["--commands --commands-wait 25"]
+
+    # (д) мусор в окне: умолчание 1500, процесс жив, строка называет переменную.
+    with pytest.raises(subprocess.TimeoutExpired) as exc:
+        _run_script(script, stand, timeout=5, PIPELINE_COMMANDS_WINDOW="abc")
+    assert "PIPELINE_COMMANDS_WINDOW" in (exc.value.stderr or "")
+    assert "Traceback" not in (exc.value.stderr or "")
+
+
+def test_commands_cron_command_keeps_job_text(tmp_path: Path):
+    """T5: ручной рецепт — прежние расписание и имя (имя с проектом меняет S10, не S9)."""
+    project = tmp_path / "shop"
+    command = setup_flow_mod.commands_cron_command("demo", project)
+    assert COMMANDS_JOB == "План: бот команды (конвейер)"
+    assert "* * * * *" in command
+    assert COMMANDS_JOB in command
+
+
+def test_commands_cron_respects_disabled_bot_and_no_cron(tmp_path: Path, monkeypatch):
+    """T6: бот выключен или `--no-cron` — ни вызовов CLI, ни файла в профиле."""
+    home, calls = _stub_setup(monkeypatch, tmp_path)
+    project = tmp_path / "shop"
+    project.mkdir()
+    log = setup_flow_mod.Log()
+
+    setup_flow_mod.ensure_commands_cron("demo", project, log, skip=False, enabled=False)
+    setup_flow_mod.ensure_commands_cron("demo", project, log, skip=True, enabled=True)
+
+    assert calls == []
+    assert not (home / "profiles" / "demo" / "scripts" / "pipeline_commands.py").exists()

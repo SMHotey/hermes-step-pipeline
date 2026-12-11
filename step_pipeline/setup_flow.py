@@ -114,14 +114,19 @@ def install_tick_script(driver: str) -> Path:
     return target
 
 COMMANDS_SCRIPT = '''# -*- coding: utf-8 -*-
-"""Приём команд конвейера из Telegram: один getUpdates, ответ в тот же чат.
+"""Приём команд конвейера из Telegram: длинный опрос внутри окна cron-джобы.
 
 Заводится отдельной cron-джобой раз в минуту: страж идёт раз в 10 минут, а команде
-владельца ждать десять минут незачем. Секунды длинного опроса — PIPELINE_COMMANDS_WAIT.
+владельца ждать десять минут незачем. Процесс не выходит после первого `getUpdates`:
+опрос ждёт сообщение `PIPELINE_COMMANDS_WAIT` секунд (умолчание 25), а цикл повторяет
+его, пока не кончится окно `PIPELINE_COMMANDS_WINDOW` (умолчание 1500). За сутки это
+~58 запусков python вместо 1440, а время реакции прежнее: сообщение поднимает
+`getUpdates` сразу.
 """
 import os
 import runpy
 import sys
+import time
 from pathlib import Path
 
 #: Префикс переменных канала уведомлений конвейера (как `NOTIFY_ENV_PREFIX` в `project.py`).
@@ -193,16 +198,43 @@ def find_gate():
     return None
 
 
+def _int_env(name, raw, default):
+    """Целое из переменной окружения в диапазоне 1…1500; иначе умолчание и строка в stderr.
+
+    Мельче секунды опрашивать незачем, а прогон длиннее 1500 с Hermes снимает как
+    зависшую cron-джобу. Строка в stderr печатается с `flush=True`: буфер процесса,
+    снятого по таймауту, иначе не дойдёт до теста и до лога.
+    """
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        value = None
+    if value is None or not 1 <= value <= 1500:
+        print(f"{name}: {raw!r} вне диапазона 1…1500 — берём {default}",
+              file=sys.stderr, flush=True)
+        return default
+    return value
+
+
 def main():
     _setup_stdio()
     load_profile_env()
     gate = find_gate()
     if gate is None:
         return 0
-    wait = os.environ.get("PIPELINE_COMMANDS_WAIT", "0")
-    sys.argv = [str(gate), "--commands", "--commands-wait", wait]
-    runpy.run_path(str(gate), run_name="__main__")
-    return 0
+    wait_raw = os.environ.get("PIPELINE_COMMANDS_WAIT", "25")
+    wait = _int_env("PIPELINE_COMMANDS_WAIT", wait_raw, 25)
+    window_raw = os.environ.get("PIPELINE_COMMANDS_WINDOW", "1500")
+    window = _int_env("PIPELINE_COMMANDS_WINDOW", window_raw, 1500)
+    deadline = time.monotonic() + window
+    while True:
+        sys.argv = [str(gate), "--commands", "--commands-wait", str(wait)]
+        try:
+            runpy.run_path(str(gate), run_name="__main__")
+        except SystemExit:
+            pass
+        if deadline - time.monotonic() <= wait:
+            return 0
 
 
 if __name__ == "__main__":
@@ -1714,15 +1746,28 @@ def audit_cron_command(driver: str, project: Path) -> str:
 COMMANDS_JOB = "План: бот команды (конвейер)"
 
 
+def install_commands_script(driver: str) -> Path:
+    """Положить скрипт приёма команд в `profiles/<профиль>/scripts/` (cron берёт только оттуда)."""
+    scripts = proj.profile_dir(driver) / "scripts"
+    scripts.mkdir(parents=True, exist_ok=True)
+    target = scripts / "pipeline_commands.py"
+    target.write_text(COMMANDS_SCRIPT, encoding="utf-8")
+    return target
+
+
 def ensure_commands_cron(driver: str, project: Path, log: Log, *, skip: bool,
                          enabled: bool, skipped: bool = False) -> None:
     """Cron-джоба приёма команд бота: no-agent, раз в минуту.
 
     Отдельно от стража: страж идёт раз в 10 минут, а `/status` и `/stop` столько ждать
-    нельзя. Модель не нужна — это один `getUpdates`.
+    нельзя. Модель не нужна — это длинный `getUpdates` внутри окна джобы.
 
     `skipped` — владелец осознанно выбрал «без бота» (D1, D3): это допустимый исход, а не
     предупреждение. `warn` остаётся только для «бот запрошен, но не сконфигурирован».
+
+    Скрипт переписывается на каждом прогоне мастера, как у тика, автообновления и
+    смотрителя: старый файл профиля иначе живёт месяцами (16.11 → 10.12) и держит
+    поведение «один опрос и выход», починенное в этом шаге.
     """
     if skip:
         return
@@ -1732,12 +1777,10 @@ def ensure_commands_cron(driver: str, project: Path, log: Log, *, skip: bool,
         else:
             log.warn("приём команд не заводил: уведомления выключены (--no-telegram)")
         return
+    install_commands_script(driver)
     if COMMANDS_JOB in (proj.run_hermes("-p", driver, "cron", "list").stdout or ""):
-        log.ok("cron-джоба команд бота уже есть")
+        log.ok("cron-джоба команд бота уже есть (скрипт обновлён)")
         return
-    scripts = proj.profile_dir(driver) / "scripts"
-    scripts.mkdir(parents=True, exist_ok=True)
-    (scripts / "pipeline_commands.py").write_text(COMMANDS_SCRIPT, encoding="utf-8")
     res = proj.run_hermes("-p", driver, "cron", "create", "* * * * *",
                           "--name", COMMANDS_JOB, "--no-agent",
                           "--script", "pipeline_commands.py",
