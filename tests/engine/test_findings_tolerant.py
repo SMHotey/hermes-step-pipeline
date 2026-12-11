@@ -19,6 +19,7 @@ from engine_kit import ENGINE
 sys.path.insert(0, str(ENGINE))
 
 import gate  # noqa: E402 - разбор реестра принадлежит движку
+import keeper_heal  # noqa: E402 - соседний читатель реестра плана (смотритель)
 
 STEP_HEADER_LINE = "| " + " | ".join(gate.STEP_FINDINGS_HEADER) + " |"
 PLAN_HEADER_LINE = "| " + " | ".join(gate.FINDINGS_HEADER) + " |"
@@ -169,6 +170,59 @@ def test_extra_cell_after_status_keeps_its_text(capsys) -> None:
     assert "ячеек 6, шапка 5 — лишние склеены" in capsys.readouterr().err
     d = gate.decide(ctx(step("low"), step_findings=rows))
     assert d["action"] == "close_step", d
+
+
+def test_plan_registry_row_with_extra_cell_keeps_text(capsys) -> None:
+    """С8 (F4 реестра шага): норма общая для трёх таблиц — склейка работает и на шапке плана.
+
+    У реестра плана шесть объявленных колонок, лишняя седьмая не должна ни терять текст,
+    ни уезжать в статус: статус берётся из ячейки-статуса, прочее склеивается в «Что сделать».
+    """
+    row = "| F1 | S1 | стиль | текст находки | правка | закрыто | Закрыто: факт |"
+    text = "\n".join([PLAN_HEADER_LINE, PLAN_SEP, row]) + "\n"
+
+    rows = gate.parse_findings(text, "docs/reviews/plan-23-findings.md",
+                               gate.FINDINGS_HEADER, gate.FINDINGS_KEYS)
+
+    assert len(rows) == 1
+    assert rows[0]["id"] == "F1" and rows[0]["step"] == "S1"
+    assert rows[0]["kind"] == "стиль"
+    assert rows[0]["status"] == "закрыто"
+    assert "правка" in rows[0]["action"]
+    assert "Закрыто: факт" in rows[0]["action"]
+    assert "текст находки" in rows[0]["text"]
+    assert "[registry] строка 3: ячеек 7, шапка 6 — лишние склеены" in capsys.readouterr().err
+
+
+def test_keeper_reads_plan_registry_row_with_extra_cell() -> None:
+    """С9 (класс F1): соседний читатель — смотритель — видит лишнюю ячейку так же, как страж.
+
+    Иначе реестр плана с дописанной колонкой `Закрыто: …` валил бы починку смотрителя,
+    хотя страж такую строку уже читает.
+    """
+    row = "| F1 | S1 | значимая | текст находки | правка | закрыто | Закрыто: факт |"
+    text = "\n".join([PLAN_HEADER_LINE, PLAN_SEP, row]) + "\n"
+
+    rows = keeper_heal.parse_registry(text)
+
+    assert [item["id"] for item in rows] == ["F1"]
+    cells = rows[0]["cells"]
+    assert len(cells) == len(keeper_heal.FINDING_HEADER)
+    assert cells[0] == "F1" and cells[1] == "S1" and cells[2] == "значимая"
+    assert cells[3] == "текст находки"
+    assert "правка" in cells[4] and "Закрыто: факт" in cells[4]
+    assert cells[5] == "закрыто"
+
+
+def test_keeper_still_refuses_row_with_missing_cells() -> None:
+    """С9, граница: нехватка ячеек у смотрителя остаётся отказом — там текст теряется."""
+    row = "| F1 | S1 | значимая | текст | правка |"
+    text = "\n".join([PLAN_HEADER_LINE, PLAN_SEP, row]) + "\n"
+
+    with pytest.raises(keeper_heal.FindingsError) as exc:
+        keeper_heal.parse_registry(text)
+
+    assert "ячейками вместо" in str(exc.value)
 
 
 def test_questions_file_stays_strict_on_extra_cell() -> None:

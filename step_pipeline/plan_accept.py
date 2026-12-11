@@ -1003,10 +1003,21 @@ def close_step_finding(project, address: str, finding_id, fact) -> int:
     ending = raw[len(body):]                     # окончание строки берём из неё же (Д12)
     cells = _findings_cells(body, engine_gate)
     keys = tuple(engine_gate.STEP_FINDINGS_KEYS)
-    if len(cells) != len(keys):
-        print(f"ошибка: разбор строки не сошёлся: ячеек {len(cells)}, нужно {len(keys)}: {shown}",
-              file=sys.stderr)
+    if len(cells) < len(keys):
+        print(f"ошибка: разбор строки не сошёлся: ячеек {len(cells)}, нужно {len(keys)}: "
+              f"{shown}; строка: {body}", file=sys.stderr)
         return 2
+    if len(cells) > len(keys):
+        # Терпимость та же, что у стража (план 23 S1, Д2/Д3): строка с дописанной шестой
+        # ячейкой `Закрыто: …` читается, лишние ячейки склеиваются в «Что сделать», статус
+        # берётся из ячейки-статуса. Иначе команда отказывала бы на живом реестре 17-S10,
+        # который страж уже читает, и строку правили бы руками (находка F1 ревью 23-S1).
+        if keys[-1] != "status":
+            print(f"ошибка: разбор строки не сошёлся: ячеек {len(cells)}, нужно {len(keys)}: "
+                  f"{shown}; строка: {body}", file=sys.stderr)
+            return 2
+        cells = engine_gate._merge_extra_cells(cells, engine_gate.STEP_FINDINGS_HEADER,
+                                               engine_gate.FINDING_STATUSES)
     action, status = keys.index("action"), keys.index("status")
     fact_cell = text.replace("|", "\\|")         # `|` в факте развалил бы таблицу
     cells[action] = (f"{cells[action]} — закрыто: {fact_cell}" if cells[action]

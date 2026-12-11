@@ -932,6 +932,19 @@ def _finding_cells(line: str) -> list[str]:
     return [cell.replace("\\|", "|").strip() for cell in _CELL_SPLIT_RE.split(body)]
 
 
+def _merge_extra_cells(cells: list[str]) -> list[str]:
+    """Склейка лишних ячеек строго по правилу движка (план 23 S1, решение Д2).
+
+    Читатель смотрителя обязан видеть реестр теми же глазами, что страж: иначе строка с
+    дописанной шестой колонкой `Закрыто: …` валила бы починку, хотя страж её уже читает
+    (находка F1 ревью 23-S1). Само правило не дублируется — берётся `gate._merge_extra_cells`;
+    импорт внутри функции: `observer` тянет этот модуль, а `gate` — самый тяжёлый файл движка.
+    """
+    import gate as gate_mod                                  # noqa: PLC0415 - ленивый импорт
+
+    return gate_mod._merge_extra_cells(list(cells), FINDING_HEADER, gate_mod.FINDING_STATUSES)
+
+
 def parse_registry(text: str) -> list[dict]:
     """Строки реестра по порядку: `{"id", "number", "cells", "line"}`.
 
@@ -957,8 +970,13 @@ def parse_registry(text: str) -> list[dict]:
         cells = _finding_cells(line)
         if all(cell and set(cell) <= set("-: ") for cell in cells):
             continue                                  # строка-разделитель
-        if len(cells) != len(FINDING_HEADER):
+        if len(cells) < len(FINDING_HEADER):
             raise FindingsError(f"строка с {len(cells)} ячейками вместо {len(FINDING_HEADER)}")
+        if len(cells) > len(FINDING_HEADER):
+            # Тот же класс, что чинил шаг 23-S1 у читателя движка: лишняя колонка
+            # `Закрыто: …` не повод отказывать — страж такую строку уже читает, и
+            # смотритель обязан видеть реестр его глазами, иначе починка встанет.
+            cells = _merge_extra_cells(cells)
         match = FINDING_ID_RE.fullmatch(cells[0])
         if match is None:
             raise FindingsError(f"идентификатор {cells[0]!r} не вида F<число>")

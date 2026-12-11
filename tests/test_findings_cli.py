@@ -56,6 +56,18 @@ REGISTRY = (
 
 FACT = "решение владельца 06.12: объём принят"
 
+# Живой вид реестра 17-S10 (F1 ревью 23-S1): шестая ячейка `Закрыто: …` дописана ПЕРЕД статусом.
+# Страж такую строку читает с шага 23-S1; ручная ветка закрытия обязана видеть её так же.
+SIX_CELLS_REGISTRY = (
+    "# Реестр находок шага 1-S1\n"
+    "\n"
+    "| ID | Класс | Находка | Что сделать | Статус |\n"
+    "|---|---|---|---|---|\n"
+    "| F1 | стилистическая | лишняя пустая строка в отчёте | убрать строку | закрыто |\n"
+    "| F2 | блокирующая | F03 «гейт красный» — `t.py` | починить гейт"
+    " | Закрыто: круг 1 | открыто |\n"
+)
+
 
 def _cmd(project: Path, *, listing: bool = False, check: str = "", accept: str = "",
          list_findings: str = "", finding: list[str] | None = None, fact: str = "",
@@ -209,6 +221,48 @@ def test_list_findings_does_not_change_file(project: Path, monkeypatch, capsys):
     assert {row["id"] for row in payload["rows"]} == {"F1", "F2", "F3"}
     assert set(payload["rows"][0]) == {"id", "kind", "status", "text"}
     assert path.read_bytes() == before
+
+
+def test_close_row_with_extra_cell_keeps_fact(project: Path, monkeypatch, capsys):
+    """Т7 (F1 ревью 23-S1): строка с шестой ячейкой закрывается командой без ручной правки.
+
+    Реестр живого вида 17-S10: `Закрыто: круг 1` дописан отдельной колонкой перед статусом.
+    До правки ручная ветка отказывала «ячеек 6, нужно 5», и строку правили руками; теперь
+    склейка та же, что у стража, — лишняя ячейка уходит в «Что сделать», факт дописывается.
+    """
+    monkeypatch.delenv("PIPELINE_CONFIG", raising=False)
+    monkeypatch.delenv("PIPELINE_REPO", raising=False)
+    path = _registry(project, SIX_CELLS_REGISTRY)
+    before = path.read_text(encoding="utf-8").splitlines()
+
+    assert _cmd(project, finding=["1-S1", "F2"], fact=FACT) == 0
+
+    after = path.read_text(encoding="utf-8").splitlines()
+    assert len(after) == len(before)
+    rows = {row["id"]: row for row in _rows(path)}
+    assert rows["F2"]["status"] == "закрыто"
+    assert "починить гейт" in rows["F2"]["action"]
+    assert "Закрыто: круг 1" in rows["F2"]["action"]
+    assert FACT in rows["F2"]["action"]
+    assert rows["F1"]["status"] == "закрыто"          # соседняя строка не тронута
+    line = [item for item in after if item.startswith("| F2 ")]
+    assert len(line) == 1
+    assert line[0].count("|") == len(gate.STEP_FINDINGS_KEYS) + 1, line[0]
+
+
+def test_close_row_with_missing_cells_still_refused(project: Path, monkeypatch, capsys):
+    """Т7, граница: строки с нехваткой ячеек команда по-прежнему не правит."""
+    monkeypatch.delenv("PIPELINE_CONFIG", raising=False)
+    monkeypatch.delenv("PIPELINE_REPO", raising=False)
+    path = _registry(project, SIX_CELLS_REGISTRY.replace(
+        "| починить гейт | Закрыто: круг 1 | открыто |", "| починить гейт |"))
+    before = path.read_bytes()
+
+    assert _cmd(project, finding=["1-S1", "F2"], fact=FACT) == 2
+
+    assert path.read_bytes() == before
+    err = capsys.readouterr().err
+    assert "ячеек 4" in err and "нужно 5" in err
 
 
 def test_second_close_refused(project: Path, monkeypatch, capsys):
