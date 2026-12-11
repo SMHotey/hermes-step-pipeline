@@ -186,8 +186,9 @@
   версии пакета, и что `hermes pipeline doctor` в каждом проекте не даёт замечаний.
 - Тесты/гейты: `python -m pytest tests -m "not slow" -q` → 0 failed;
   `ruff check step_pipeline` → clean; `hermes plugins validate step_pipeline` → passed.
-- Прогон: `hermes pipeline setup --upgrade --project <проект> --yes` для каждого из трёх
-  проектов → exit 0 и версия в `.pipeline/VERSION` равна пакетной.
+- Прогон: `hermes pipeline setup --upgrade --project C:/Users/malik/gapaudit --yes` → exit 0
+- Прогон: `hermes pipeline setup --upgrade --project C:/Users/malik/PycharmProjects/DoorSystem --yes` → exit 0
+- Прогон: `hermes pipeline setup --upgrade --project C:/Users/malik/PycharmProjects/self-analyzer --yes` → exit 0
 - Готово = три проекта на новой версии, `doctor` чистый, документация называет оба новых
   действия и команду владельца.
 - Риск: normal
