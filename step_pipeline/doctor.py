@@ -461,22 +461,56 @@ def collect(project: Path, plan: str = "", *, with_lint: bool = True,
     notes.extend(channel_notes)
     problems.extend(channel_problems)
     marker = project / ".pipeline" / "cron.json"
-    job_name = "План: страж шага (конвейер)"
+    job_name = ""
     if marker.is_file():
         try:
             info = json.loads(marker.read_text(encoding="utf-8"))
-            job_name = info.get("name") or job_name
+            job_name = str(info.get("name") or "")
             driver = info.get("driver") or driver
         except (OSError, json.JSONDecodeError):
             pass
         # Список джоб спрашиваем только когда маркер есть: у проекта без конвейера
         # cron-джобы быть не может, а вызов тянет `hermes` целиком (секунды в панели).
         cron = proj.run_hermes("-p", driver, "cron", "list")
-        if job_name in (cron.stdout or ""):
-            notes.append(f"cron-джоба стража: есть ({job_name}, профиль {driver})")
+        text = cron.stdout or ""
+        # Признак тика — не имя, а пара «префикс имени + workdir проекта» (S10 плана 19):
+        # джоба с нашим именем, но чужим workdir — это тик чужого проекта, и в заметку
+        # «есть» она попасть не должна.
+        candidates = [item for item in setup_flow.parse_cron_jobs(text)
+                      if str(item.get("name") or "").startswith(setup_flow.CRON_NAME_PREFIX)]
+        ours = [item for item in candidates
+                if setup_flow._same_dir(str(item.get("workdir") or ""), str(project))]
+        desired = setup_flow.cron_job_name(project)
+        collisions = [item for item in candidates if str(item.get("name") or "") == desired]
+        if ours:
+            found = str(ours[0].get("name") or "")
+            notes.append(f"cron-джоба стража: есть ({found}, профиль {driver})")
+            if job_name and job_name != found:
+                notes.append(f"cron-джоба стража: имя в метке «{job_name}» разошлось со "
+                             f"списком — переименует мастер")
+        elif collisions:
+            for item in collisions:
+                workdir = str(item.get("workdir") or "")
+                if workdir:
+                    problem = (f"cron-джоба стража «{item.get('name')}» ({item.get('id')}) "
+                               f"привязана к чужому каталогу {workdir} — тик идёт в чужом "
+                               f"проекте")
+                else:
+                    problem = (f"cron-джоба стража «{item.get('name')}» ({item.get('id')}) "
+                               f"не привязана к проекту (workdir пуст) — мастер привяжет её "
+                               f"при прогоне")
+                problems.append(
+                    f"{problem}; вручную: hermes -p {driver} cron edit {item.get('id')} "
+                    f"--name \"{desired}\" --workdir \"{project}\"")
+        elif setup_flow.CRON_NAME_PREFIX in text:
+            # Вывод не разобрался, но джоба в списке, возможно, есть: это заметка, а не
+            # проблема — так же, как в мастере (вторую джобу он не заводит).
+            notes.append(f"cron-джоба стража: строка «{setup_flow.CRON_NAME_PREFIX}» в списке "
+                         f"профиля {driver} есть, но вывод не разобрать — проверь вручную: "
+                         f"hermes -p {driver} cron list")
         else:
-            problems.append(f"cron-джоба «{job_name}» не найдена у профиля {driver} — "
-                            f"конвейер не будет двигаться сам")
+            problems.append(f"cron-джоба «{job_name or desired}» "
+                            f"не найдена у профиля {driver} — конвейер не будет двигаться сам")
     else:
         # Отсутствие cron — не поломка: `setup --no-cron` его и не заводит, конвейер
         # тогда идёт по кнопке «Тик». В проблемы это писать нельзя, иначе владелец,

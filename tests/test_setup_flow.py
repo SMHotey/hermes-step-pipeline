@@ -457,13 +457,17 @@ def test_stale_tick_job_is_repointed(monkeypatch, tmp_path: Path):
 
 
 def test_current_tick_job_is_left_alone(monkeypatch, tmp_path: Path):
-    """Джоба уже запускает `pipeline_tick.py` в корне проекта — ни `edit`, ни `create`."""
+    """Джоба уже запускает `pipeline_tick.py` в корне проекта — ни `edit`, ни `create`.
+
+    Имя джобы несёт проект (план 19, S10): джоба с прежним именем «(конвейер)» теперь
+    переименовывается, поэтому локальный список печатает имя новой формы.
+    """
     home = tmp_path / "home"
     monkeypatch.setattr(setup_flow.proj, "profile_dir", lambda p: home / "profiles" / p)
     project = tmp_path / "shop"
     project.mkdir()
     listing = ("  093d620b921c [active]\n"
-               "    Name:      План: страж шага (конвейер)\n"
+               f"    Name:      {setup_flow.cron_job_name(project)}\n"
                "    Script:    pipeline_tick.py\n"
                f"    Workdir:   {project}\n")
     calls: list[tuple] = []

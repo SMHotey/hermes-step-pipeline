@@ -1188,7 +1188,7 @@ def ensure_cron_all(driver: str, project: Path, log: Log, *, skip: bool,
     без исполнения карточек — страж заказывает карточку, а брать её некому.
     """
     if skip:
-        _write_cron_marker(project, driver, "План: страж шага (конвейер)", skipped=True)
+        _write_cron_marker(project, driver, cron_job_name(project), skipped=True)
         log.warn("cron не заводил (--no-cron)")
         return
     ensure_cron(driver, project, log, skip=False)
@@ -1250,6 +1250,21 @@ def _same_dir(left: str, right: str) -> bool:
     return (os.path.normcase(os.path.normpath(left)) == os.path.normcase(os.path.normpath(right)))
 
 
+#: Префикс имени джобы стража. По нему мастер и `doctor` узнают кандидатов: в одном профиле
+#: законно живут джобы разных проектов, и имя каждой несёт свой проект.
+CRON_NAME_PREFIX = "План: страж шага"
+
+
+def cron_job_name(project: Path) -> str:
+    """Имя джобы стража — в одном месте: его берут мастер, ручная команда и метка.
+
+    Имя каталога, а не `slug`: `slug` вычищает не-ASCII, и каталог с кириллицей дал бы
+    «----» вместо имени проекта. Цена: переименование каталога оставит джобу со старым
+    именем до следующего прогона мастера.
+    """
+    return f"{CRON_NAME_PREFIX} ({Path(project).name})"
+
+
 def tick_job_state(job: dict[str, str], project: Path) -> str:
     """Пусто — джоба запускает наш тик в корне проекта; иначе что именно не так.
 
@@ -1270,36 +1285,60 @@ def ensure_cron(driver: str, project: Path, log: Log, *, skip: bool) -> None:
     Тик-скрипт профиля пишется при каждом запуске мастера, в том числе когда джоба уже
     есть: иначе джоба, заведённая со старой копией, остаётся с ней навсегда (1-S17).
     Джоба с нужным именем ещё не значит нужная: скрипт и рабочий каталог сверяются, и
-    устаревшая джоба перевешивается на `pipeline_tick.py` (0.44.2).
+    устаревшая джоба перевешивается на `pipeline_tick.py` (0.44.2). Имя несёт проект
+    (`cron_job_name`): второй проект того же профиля заводит свою джобу, а не забирает
+    тик у первого; джоба с префиксом и чужим workdir не трогается вовсе.
     """
     if skip:
         log.warn("cron не заводил (--no-cron)")
         return
     install_tick_script(driver)
-    name = "План: страж шага (конвейер)"
+    name = cron_job_name(project)
     listing = cron_listing(driver)
-    job = next((item for item in parse_cron_jobs(listing) if item.get("name") == name), None)
-    if job is not None:
-        mismatch = tick_job_state(job, project)
-        if not mismatch:
-            log.ok("cron-джоба стража уже есть (тик-скрипт обновлён)")
-            _write_cron_marker(project, driver, name)
-            return
-        res = proj.run_hermes("-p", driver, "cron", "edit", str(job.get("id")),
-                              "--script", TICK_SCRIPT_NAME, "--no-agent",
-                              "--workdir", str(project))
-        if res.returncode == 0:
-            log.ok(f"cron-джоба стража перевешена на {TICK_SCRIPT_NAME} ({mismatch})")
-        else:
-            log.warn(f"cron: джоба стража не перевешена ({mismatch}): "
-                     f"{(res.stderr or res.stdout or '').strip()[:300]}")
-            log.warn("перевесить вручную: " + cron_command(driver, project))
-        _write_cron_marker(project, driver, name)
-        return
-    if name in listing:
+    jobs = parse_cron_jobs(listing)
+    if not jobs and CRON_NAME_PREFIX in listing:
         # Формат `cron list` не разобрался, но джоба в списке есть: вторую не заводим.
         log.warn("cron: джоба стража в списке есть, но её поля не разобрать — вторую не завожу")
         log.warn(f"проверь вручную: hermes -p {driver} cron list")
+        _write_cron_marker(project, driver, name)
+        return
+    # Кандидаты — джобы с префиксом стража. Своя узнаётся парой «имя + workdir»: джоба
+    # соседнего проекта (другое имя каталога) — не наша и не помеха, её тик не трогается.
+    candidates = [item for item in jobs
+                  if str(item.get("name") or "").startswith(CRON_NAME_PREFIX)]
+    ours = [item for item in candidates
+            if _same_dir(str(item.get("workdir") or ""), str(project))]
+    if ours:
+        job = ours[0]
+        mismatch = tick_job_state(job, project)
+        if not mismatch and job.get("name") == name:
+            log.ok("cron-джоба стража уже есть (тик-скрипт обновлён)")
+            _write_cron_marker(project, driver, name)
+            return
+        _edit_cron_job(driver, job, name, project, log, mismatch)
+        return
+    # Имя занято чужой джобой (тот же каталог, другой проект): чужой тик дороже
+    # отсутствия своего — отказ, а не перевешивание.
+    collisions = [item for item in candidates if str(item.get("name") or "") == name
+                  and (item.get("workdir") or "")]
+    if collisions:
+        found = ", ".join(f"{item.get('id')} ({item.get('workdir')})" for item in collisions)
+        log.warn(f"cron: имя джобы стража «{name}» занято джобой другого проекта: {found}")
+        log.warn("чужой тик не перевешиваю — заведи проекту свой профиль или профиль-клон "
+                 f"и поставь конвейер под ним: hermes pipeline setup --project {project}")
+        _write_cron_marker(project, driver, name)
+        return
+    # Джоба без workdir — мертвец: тик берёт каталог из процесса, а у cron процесса нет.
+    # Одинокая такая джоба усыновляется — переименование ни у кого тик не отнимает.
+    orphans = [item for item in candidates if not (item.get("workdir") or "")]
+    if len(orphans) == 1:
+        _edit_cron_job(driver, orphans[0], name, project, log,
+                       tick_job_state(orphans[0], project))
+        return
+    if len(orphans) > 1:
+        found = ", ".join(str(item.get("id")) for item in orphans)
+        log.warn(f"cron: джоб стража без workdir несколько ({found}) — не угадываю, "
+                 f"проверь вручную: hermes -p {driver} cron list")
         _write_cron_marker(project, driver, name)
         return
     res = proj.run_hermes("-p", driver, "cron", "create", "*/10 * * * *",
@@ -1315,8 +1354,32 @@ def ensure_cron(driver: str, project: Path, log: Log, *, skip: bool) -> None:
         log.warn("завести вручную: " + cron_command(driver, project))
 
 
+def _edit_cron_job(driver: str, job: dict[str, str], name: str, project: Path,
+                   log: Log, mismatch: str) -> None:
+    """Довести джобу стража до нужного вида одним `cron edit` по id из списка.
+
+    Id, а не имя: после шага в профиле живут джобы с именами разных проектов, и имя
+    перестаёт быть уникальным (`resolve_job_ref` на неоднозначном имени падает).
+    """
+    old = str(job.get("name") or "")
+    res = proj.run_hermes("-p", driver, "cron", "edit", str(job.get("id")),
+                          "--name", name, "--script", TICK_SCRIPT_NAME, "--no-agent",
+                          "--workdir", str(project))
+    reason = mismatch or f"имя «{old}» не несёт проект"
+    if res.returncode == 0:
+        if mismatch:
+            log.ok(f"cron-джоба стража перевешена на {TICK_SCRIPT_NAME} ({reason})")
+        else:
+            log.ok(f"cron-джоба стража переименована: «{old}» → «{name}»")
+    else:
+        log.warn(f"cron: джоба стража не перевешена ({reason}): "
+                 f"{(res.stderr or res.stdout or '').strip()[:300]}")
+        log.warn("перевесить вручную: " + cron_command(driver, project))
+    _write_cron_marker(project, driver, name)
+
+
 def cron_command(driver: str, project: Path) -> str:
-    return (f'hermes -p {driver} cron create "*/10 * * * *" --name "План: страж шага (конвейер)" '
+    return (f'hermes -p {driver} cron create "*/10 * * * *" --name "{cron_job_name(project)}" '
             f'--no-agent --script {TICK_SCRIPT_NAME} --deliver local --workdir "{project}"')
 
 

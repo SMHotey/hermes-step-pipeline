@@ -643,3 +643,197 @@ def test_commands_cron_respects_disabled_bot_and_no_cron(tmp_path: Path, monkeyp
 
     assert calls == []
     assert not (home / "profiles" / "demo" / "scripts" / "pipeline_commands.py").exists()
+
+
+# ─────────────── джоба стража: имя несёт проект (план 19, S10) ───────────────
+
+class FakeCronProfile:
+    """Поддельный профиль, который ДЕРЖИТ список cron-джоб между вызовами мастера.
+
+    Фиксированный `list` доказывает вызов, а не поведение: «второй прогон видит первую
+    джобу» проверяется только списком, который живёт между `create`/`edit` и `list`.
+    Формат строк — как у настоящего `cron list` (Name, Schedule, Script, Workdir).
+    """
+
+    def __init__(self) -> None:
+        self.jobs: list[dict[str, str]] = []
+        self.calls: list[tuple] = []
+
+    def __call__(self, *argv, timeout=180):
+        items = [str(item) for item in argv]
+        self.calls.append(tuple(argv))
+        verb = items[3] if len(items) > 3 and items[2] == "cron" else ""
+        if verb == "list":
+            return Result(self.render())
+        options: dict[str, str] = {}
+        index = 0
+        while index < len(items):
+            if items[index].startswith("--"):
+                following = items[index + 1] if index + 1 < len(items) else ""
+                # Флаги без значения (`--no-agent`) не съедают следующий ключ.
+                options[items[index]] = "" if following.startswith("--") else following
+                index += 2 if not following.startswith("--") else 1
+            else:
+                index += 1
+        if verb == "create":
+            job = {"id": f"{0xc0ffee00 + len(self.jobs):012x}", "status": "active",
+                   "name": options.get("--name", ""),
+                   "script": Path(options.get("--script", "")).name,
+                   "workdir": options.get("--workdir", "")}
+            self.jobs.append(job)
+            return Result(job["id"])
+        if verb == "edit":
+            job = self.by_id(items[4])
+            for option, field in (("--name", "name"), ("--script", "script"),
+                                  ("--workdir", "workdir")):
+                if option in options:
+                    job[field] = (Path(options[option]).name if field == "script"
+                                  else options[option])
+            return Result()
+        return Result()
+
+    def by_id(self, job_id: str) -> dict[str, str]:
+        return next(item for item in self.jobs if item["id"] == job_id)
+
+    def render(self) -> str:
+        blocks = []
+        for job in self.jobs:
+            lines = [f"  {job['id']} [{job['status']}]", f"    Name:      {job['name']}",
+                     "    Schedule:  */10 * * * *"]
+            if job["script"]:
+                lines.append(f"    Script:    {job['script']}")
+            if job["workdir"]:
+                lines.append(f"    Workdir:   {job['workdir']}")
+            blocks.append("\n".join(lines))
+        return "\n".join(blocks) + ("\n" if blocks else "")
+
+    def tick_calls(self) -> list[tuple]:
+        """Вызовы, которые трогают джобы стража (`create`/`edit`)."""
+        return [call for call in self.calls if "create" in call or "edit" in call]
+
+
+def _stub_cron_profile(monkeypatch, tmp_path: Path) -> FakeCronProfile:
+    """Профили и CLI подменены: мастер пишет скрипты в tmp, `cron list` — из состояния."""
+    home = tmp_path / "home"
+    monkeypatch.setattr(setup_flow_mod.proj, "profile_dir", lambda p: home / "profiles" / p)
+    profile = FakeCronProfile()
+    monkeypatch.setattr(setup_flow_mod.proj, "run_hermes", profile)
+    return profile
+
+
+def test_tick_job_name_carries_project(tmp_path: Path, monkeypatch):
+    """Т1: имя джобы стража несёт каталог проекта — и в вызове, и в метке для doctor."""
+    profile = _stub_cron_profile(monkeypatch, tmp_path)
+    project = tmp_path / "shop"
+    project.mkdir()
+
+    setup_flow_mod.ensure_cron("demo", project, setup_flow_mod.Log(), skip=False)
+
+    assert len(profile.jobs) == 1, profile.calls
+    assert profile.jobs[0]["name"] == "План: страж шага (shop)"
+    assert profile.jobs[0]["workdir"] == str(project)
+    marker = json.loads((project / ".pipeline" / "cron.json").read_text(encoding="utf-8"))
+    assert marker["name"] == "План: страж шага (shop)"
+    assert marker["skipped"] is False
+
+
+def test_two_projects_of_one_profile_get_two_jobs(tmp_path: Path, monkeypatch):
+    """Т2: второй проект того же профиля заводит свою джобу, а не уводит тик у первого."""
+    profile = _stub_cron_profile(monkeypatch, tmp_path)
+    first, second = tmp_path / "alpha", tmp_path / "beta"
+    first.mkdir()
+    second.mkdir()
+
+    setup_flow_mod.ensure_cron("demo", first, setup_flow_mod.Log(), skip=False)
+    setup_flow_mod.ensure_cron("demo", second, setup_flow_mod.Log(), skip=False)
+
+    tick = [job for job in profile.jobs if job["name"].startswith("План: страж шага")]
+    assert len(tick) == 2, profile.jobs
+    assert {job["workdir"] for job in tick} == {str(first), str(second)}
+    assert {job["name"] for job in tick} == {"План: страж шага (alpha)",
+                                             "План: страж шага (beta)"}
+
+
+def test_reinstall_first_project_does_not_touch_second(tmp_path: Path, monkeypatch):
+    """Т3: повторная установка первого не перевешивает джобу второго — по id и по полям."""
+    profile = _stub_cron_profile(monkeypatch, tmp_path)
+    first, second = tmp_path / "alpha", tmp_path / "beta"
+    first.mkdir()
+    second.mkdir()
+    setup_flow_mod.ensure_cron("demo", first, setup_flow_mod.Log(), skip=False)
+    setup_flow_mod.ensure_cron("demo", second, setup_flow_mod.Log(), skip=False)
+    before = [dict(job) for job in profile.jobs]
+    calls_before = len(profile.calls)
+
+    setup_flow_mod.ensure_cron("demo", first, setup_flow_mod.Log(), skip=False)
+
+    new_calls = profile.calls[calls_before:]
+    assert not [call for call in new_calls if "create" in call or "edit" in call], new_calls
+    assert profile.jobs == before
+
+
+def test_old_name_job_is_renamed_in_place(tmp_path: Path, monkeypatch):
+    """Т4: джоба с прежним именем и пустым workdir усыновляется одним edit по id."""
+    profile = _stub_cron_profile(monkeypatch, tmp_path)
+    profile.jobs.append({"id": "0a1b2c3d4e5f", "status": "active",
+                         "name": "План: страж шага (конвейер)",
+                         "script": "plan_gate_tick.py", "workdir": ""})
+    project = tmp_path / "shop"
+    project.mkdir()
+
+    setup_flow_mod.ensure_cron("demo", project, setup_flow_mod.Log(), skip=False)
+
+    edits = [call for call in profile.calls if "edit" in call]
+    assert len(edits) == 1 and "0a1b2c3d4e5f" in edits[0], profile.calls
+    assert profile.jobs[0]["id"] == "0a1b2c3d4e5f"
+    assert profile.jobs[0]["name"] == "План: страж шага (shop)"
+    assert profile.jobs[0]["script"] == setup_flow_mod.TICK_SCRIPT_NAME
+    assert profile.jobs[0]["workdir"] == str(project)
+    assert not [call for call in profile.calls if "create" in call], profile.calls
+
+
+def test_old_name_with_our_workdir_is_renamed(tmp_path: Path, monkeypatch):
+    """Т4б: джоба уже в каталоге проекта, но с прежним именем — тот же один edit, `create` нет.
+
+    Это живой случай шага: id джобы сохраняется, а имя приводится к форме «с проектом».
+    """
+    profile = _stub_cron_profile(monkeypatch, tmp_path)
+    project = tmp_path / "shop"
+    project.mkdir()
+    profile.jobs.append({"id": "150df5265fcb", "status": "active",
+                         "name": "План: страж шага (конвейер)",
+                         "script": setup_flow_mod.TICK_SCRIPT_NAME,
+                         "workdir": str(project)})
+
+    setup_flow_mod.ensure_cron("demo", project, setup_flow_mod.Log(), skip=False)
+
+    edits = [call for call in profile.calls if "edit" in call]
+    assert len(edits) == 1 and "150df5265fcb" in edits[0], profile.calls
+    assert "План: страж шага (shop)" in edits[0]
+    assert profile.jobs[0]["id"] == "150df5265fcb"
+    assert profile.jobs[0]["name"] == "План: страж шага (shop)"
+    assert not [call for call in profile.calls if "create" in call], profile.calls
+
+
+def test_foreign_prefix_job_is_not_repointed(tmp_path: Path, monkeypatch):
+    """Т5: имя джобы занято джобой другого проекта — отказ с двумя выходами, ни edit, ни create.
+
+    Ось отличия от Т4 — workdir: пусто (усыновление) против непустого чужого (отказ).
+    """
+    profile = _stub_cron_profile(monkeypatch, tmp_path)
+    project = tmp_path / "shop"
+    project.mkdir()
+    name = setup_flow_mod.cron_job_name(project)
+    profile.jobs.append({"id": "0badc0de1111", "status": "active", "name": name,
+                         "script": setup_flow_mod.TICK_SCRIPT_NAME, "workdir": "/tmp/other"})
+    log = setup_flow_mod.Log()
+
+    setup_flow_mod.ensure_cron("demo", project, log, skip=False)
+
+    assert not [call for call in profile.calls if "create" in call or "edit" in call], \
+        profile.calls
+    text = "\n".join(log.lines)
+    assert "свой профиль" in text and "профиль-клон" in text, log.lines
+    assert "0badc0de1111" in text and "/tmp/other" in text, log.lines
+    assert profile.jobs[0]["name"] == name
+    assert profile.jobs[0]["workdir"] == "/tmp/other"

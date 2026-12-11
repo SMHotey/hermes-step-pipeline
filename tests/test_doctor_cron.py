@@ -209,3 +209,54 @@ def test_ready_criterion_line(cron_project: Path):
     write_jobs(PROFILE, healthy)
     text = doctor.format_report(doctor.collect(cron_project, with_lint=False))
     assert "ИТОГ: OK" in text
+
+
+# ─────────── джоба стража: пара «имя + workdir» (план 19, S10) ───────────
+
+def _cron_listing(job_id: str, name: str, workdir: str) -> str:
+    """Джоба в настоящем формате `cron list`: Name, Schedule, Script, Workdir."""
+    lines = [f"  {job_id} [active]", f"    Name:      {name}", "    Schedule:  */10 * * * *",
+             "    Script:    pipeline_tick.py"]
+    if workdir:
+        lines.append(f"    Workdir:   {workdir}")
+    return "\n".join(lines) + "\n"
+
+
+def _write_marker(project: Path, name: str) -> None:
+    """Метка мастера: какую джобу он завёл (без неё проверка джобы стража не идёт)."""
+    path = project / ".pipeline" / "cron.json"
+    path.write_text(json.dumps({"driver": PROFILE, "name": name, "workdir": str(project),
+                                "skipped": False}, ensure_ascii=False), encoding="utf-8")
+
+
+def test_tick_job_found_by_name_and_workdir(cron_project: Path, monkeypatch):
+    """Т8: джоба с именем проекта и его workdir — заметка «есть», проблем про неё нет."""
+    name = setup_flow.cron_job_name(cron_project)
+    _write_marker(cron_project, name)
+    listing = _cron_listing("150df5265fcb", name, str(cron_project))
+    monkeypatch.setattr(proj, "run_hermes", lambda *a, **k: SimpleNamespace(
+        returncode=0, stdout=listing, stderr=""))
+
+    report = doctor.collect(cron_project, with_lint=False)
+
+    notes = [item for item in report.notes if item.startswith("cron-джоба стража")]
+    assert any(f"есть ({name}, профиль {PROFILE})" in item for item in notes), report.notes
+    assert not [item for item in report.problems if "cron-джоба стража" in item], report.problems
+
+
+def test_tick_job_bound_to_foreign_project_is_a_problem(cron_project: Path, monkeypatch):
+    """Т9: то же имя, чужой workdir — проблема с id и командой `cron edit --workdir`."""
+    name = setup_flow.cron_job_name(cron_project)
+    _write_marker(cron_project, name)
+    listing = _cron_listing("150df5265fcb", name, r"C:\Projects\other")
+    monkeypatch.setattr(proj, "run_hermes", lambda *a, **k: SimpleNamespace(
+        returncode=0, stdout=listing, stderr=""))
+
+    report = doctor.collect(cron_project, with_lint=False)
+
+    problems = [item for item in report.problems if "cron-джоба стража" in item]
+    assert len(problems) == 1, report.problems
+    line = problems[0]
+    assert "150df5265fcb" in line
+    assert "чужому каталогу" in line and r"C:\Projects\other" in line
+    assert "cron edit" in line and f'--workdir "{cron_project}"' in line
