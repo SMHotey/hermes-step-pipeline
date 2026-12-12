@@ -114,6 +114,10 @@ import step_metrics  # noqa: E402 - метрика попытки шага: вр
 # установки, и паритет стережёт `test_keeper_dispatcher.py`.
 import keeper_scan  # noqa: E402 - корень установки для чтения доверия профиля
 import health  # noqa: E402 - витрина состояния конвейера (план 24, S1); gate импортирует её, не наоборот
+# Умолчания реестра находок живут в `card_texts.py` вместе с `findings_table` (Д7):
+# ниже они стоят умолчаниями `load_findings`/`write_findings`, а умолчание
+# вычисляется при определении функции.
+from card_texts import FINDINGS_HEADER, FINDINGS_KEYS  # noqa: E402
 
 # ──────────────────── целостность движка ────────────────────
 # Проект работает на КОПИИ движка в `.pipeline/`. Если движок правили в плагине,
@@ -306,12 +310,7 @@ FINDING_KINDS = ("замысел", "двусмысленность", "форма
 # Статусы строки реестра — из `registry.py` (якорь ANCHOR:статусы_находок, план 23, S2):
 # словарь объявлен одним местом, иначе правило держания шага разошлось бы с ним молча.
 FINDING_STATUSES = registry.FINDING_STATUSES
-FINDINGS_HEADER = ("ID", "Шаг", "Класс", "Находка", "Что сделать", "Статус")
 FINDING_ID_RE = re.compile(r"F-?(\d+)")
-# Реестр находок постановки (план 12, S2): та же таблица без колонки «Шаг» — постановка
-# принадлежит одному шагу. Порядок ключей идёт за шапкой: разбор ячеек и запись строки
-# живут на одном списке ключей, иначе шапка и данные разошлись бы молча.
-FINDINGS_KEYS = ("id", "step", "kind", "text", "action", "status")
 PROMPT_FINDINGS_HEADER = ("ID", "Класс", "Находка", "Что сделать", "Статус")
 PROMPT_FINDINGS_KEYS = ("id", "kind", "text", "action", "status")
 # Блокирующая сила находки постановки (0.37.2) — из класса, а не из подписи ревьюера.
@@ -1373,30 +1372,6 @@ def artifact_path(p: Paths, step_id: str) -> str | None:
     return value
 
 
-def artifact_first_lines(p: Paths, step: dict) -> list[str]:
-    """Блок «ПЕРВЫЙ АРТЕФАКТ» для тела карточки шага (17-S6).
-
-    Печатается, только когда постановка объявила путь: у шага без объявления тело карточки
-    остаётся прежним дословно. Битое чтение карточку не отменяет: шаг важнее правила.
-    """
-    try:
-        path = artifact_path(p, str((step or {}).get("id") or ""))
-    except Exception as exc:  # noqa: BLE001 - тело карточки не имеет права падать
-        config_mod.debug_note("artifact_first_body", exc)
-        return []
-    if not path:
-        return []
-    share = int(round(ARTIFACT_FIRST_SHARE * 100))
-    return [
-        "ПЕРВЫЙ АРТЕФАКТ (правило стража)",
-        f"- `{path}` создаётся ПЕРВЫМ — до кода и длинных чтений: работа должна быть",
-        "  видна на диске, а не жить в контексте.",
-        f"- На {share} % лимита карточки страж проверит этот файл и напишет в карточку",
-        "  «артефакта нет», если его до сих пор нет; шаг при этом не останавливается.",
-        "",
-    ]
-
-
 # ───────────── отпечаток входа постановки: второй признак устаревания (план 12, S1) ─────────────
 
 #: Литерал вместо `sha256` для входа, которого нет на диске (или это не файл).
@@ -1744,28 +1719,6 @@ def finding_code_checks(p: Paths, step: dict, sha: str = "") -> list[str]:
         # Хвост списка — в той же строке: блок карточки не растёт больше шести строк (D6).
         lines[-1] += (f" (и ещё {len(red) - 2} красных из {int(proof.get('total') or 0)} —"
                       f" см. доказательство прогонов)")
-    return lines
-
-
-def machine_code_block(p: Paths, step: dict, report_rel: str, sha: str = "") -> list[str]:
-    """Блок «МАШИННЫЕ ПРОВЕРКИ КОДОВ (гейт)» для карточек правок и ревью (S4, D4, D6).
-
-    Строки F01–F03 плюс строка линтера, если в отчёте назван код вне словаря: такой код
-    кодом не считается и шаг не держит, но молча пропущенная опечатка оставила бы находку
-    без силы. `gate.mode` = `off` печатает одну строку — выключатель нужен владельцу, когда
-    проверка мешает, а не когда её нет. В одной строке блока нет слов «коммит» и «сверять»
-    вместе: у ревьюера один образец ссылки на коммит — строка карточки ревью.
-    """
-    gate_cfg = p.cfg.state.get("gate")
-    mode = str((gate_cfg or {}).get("mode") if isinstance(gate_cfg, dict) else "on")
-    if mode.strip().lower() == "off":
-        return ["МАШИННЫЕ ПРОВЕРКИ КОДОВ: отключены (`gate.mode` = off)."]
-    lines = [MACHINE_CHECKS_HEADER, *finding_code_checks(p, step, sha)]
-    if report_rel:
-        unknown = report_unknown_codes_at(Path(p.repo) / report_rel)
-        if unknown:
-            lines.append("код вне словаря F01–F09: " + ", ".join(unknown)
-                         + " — кодом не считается, строка шаг не держит")
     return lines
 
 
@@ -2235,7 +2188,6 @@ def run_step_runs(p: Paths, step: dict) -> dict | None:
     return proof
 
 
-
 def prompt_fresh(p: Paths, recon: str | None) -> bool:
     """Постановка снята с текущего кода: с `recon` до HEAD нет правок вне `docs/` (D4)."""
     if not recon:
@@ -2261,17 +2213,6 @@ def _risk_spec_required(p: Paths, step: dict) -> bool:
     if str((step or {}).get("risk") or "normal").strip().lower() != "high":
         return False
     return str(getattr(p.cfg, "risk_gate", "spec") or "spec").strip().lower() == "spec"
-
-
-def _prompt_gate_cmd(p: Paths, step: dict, prompt_path: str) -> str:
-    """Команда гейта формы постановки для карточки (8-S2B).
-
-    У шага с «Риск: high» и режимом `risk_gate: spec` — с флагом `--risk high`: без него
-    C7 смотрит только общую форму, и «PASS 8/8» достижим постановкой без блока «Спека».
-    У `normal`-шага и в режиме `hold` флага нет: там он дал бы ложный FAIL C7.
-    """
-    cmd = f"python .pipeline/check_task_prompt.py {prompt_path}"
-    return f"{cmd} --risk high" if _risk_spec_required(p, step) else cmd
 
 
 def prompt_spec_problems(p: Paths, step: dict) -> list[str]:
@@ -2519,24 +2460,6 @@ def _findings_title(path: Path, kind: str = "плана", prefix: str = "plan-")
     if stem.startswith(prefix) and stem.endswith(suffix):
         return f"# Реестр находок {kind} {stem[len(prefix):-len(suffix)]}"
     return f"# Реестр находок {kind} {stem}"
-
-
-def findings_table(findings: list[dict], header: tuple = FINDINGS_HEADER,
-                   keys: tuple = FINDINGS_KEYS) -> list[str]:
-    """Строки markdown-таблицы реестра: шапка, разделитель, находки в переданном порядке.
-
-    Один построитель для записи файла и для тела карточки: второй шаблон шапки разошёлся бы
-    с первым, и `load_findings` перестал бы находить таблицу. Шапка и ключи — параметры
-    (план 12, S2): у реестра постановки нет колонки «Шаг», и копия цикла разъехалась бы
-    с этим построителем.
-    """
-    rows = ["| " + " | ".join(header) + " |",
-            "|" + "|".join("---" for _ in header) + "|"]
-    for item in findings:
-        cells = [item.get(key) or "" for key in keys]
-        rows.append("| " + " | ".join(str(c).replace("|", "/").replace("\n", " ").strip()
-                                      for c in cells) + " |")
-    return rows
 
 
 def read_findings_text(path) -> str:
@@ -2913,743 +2836,10 @@ def ensure_step_findings(p: Paths, step: dict, report_rel: str) -> list[dict]:
 # ручной допуск владелец ставит жестом, а вопрос задаёт автор отчёта (постановка, ревью,
 # исполнение). Ответ закрывает вопрос, и повод исчезает; `hold_released` не пополняется.
 
-def plan_questions_path(p: Paths) -> Path:
-    """Файл вопросов шага: рядом с отчётом ревью плана, `plan-N-questions.md` (допущение 4)."""
-    report = plan_review_path(p)
-    return report.with_name(f"{report.stem}-questions.md")
-
-
-def plan_questions_rel(p: Paths) -> str:
-    """Путь файла вопросов для текстов карточек и уведомлений: относительный, не полный."""
-    return p.cfg.rel(plan_questions_path(p))
-
-
-def _question_rules() -> dict:
-    """Правила разбора файла вопросов: тот же разбор, что у реестра находок (S5, п.1).
-
-    Второго парсера таблицы нет: шапка, словарь статусов и вид идентификатора — параметры
-    `parse_findings`/`add_findings`. ID собирается из `id_prefix="Q"` и `id_sep="-"` —
-    теми же параметрами, что у находок («F» + «»); класса у вопроса нет, поэтому `kinds=None`.
-    """
-    return {"id_re": QUESTION_ID_RE, "id_prefix": "Q", "id_sep": "-",
-            "statuses": QUESTION_STATUSES,
-            "kinds": None, "what": "файл вопросов", "what_at": "файле вопросов"}
-
-
-def load_questions(path) -> list[dict]:
-    """Прочитать файл вопросов. Файла нет — `[]` (норма); битый — `GateError`."""
-    return load_findings(path, QUESTIONS_HEADER, QUESTIONS_KEYS, **_question_rules())
-
-
-def write_questions(path, rows: list[dict], plan_id: str = "") -> Path:
-    """Записать файл вопросов целиком: шапка нормативна, время вопроса — в состоянии плана."""
-    rules = _question_rules()
-    rules.pop("what_at", None)
-    number = str(plan_id or "").strip()
-    title = f"# Вопросы плана {number}" if number else "# Вопросы шага"
-    return write_findings(path, rows, QUESTIONS_HEADER, QUESTIONS_KEYS, title=title, **rules)
-
-
-def question_id_of(value) -> str:
-    """Идентификатор вопроса из записи автора или команды: «Q1», «q-2» → `Q-1`, `Q-2`."""
-    text = str(value or "").strip().upper().replace(" ", "")
-    match = QUESTION_ID_RE.fullmatch(text) or re.fullmatch(r"Q(\d+)", text)
-    return f"Q-{int(match.group(1))}" if match else ""
-
-
-def question_options(options) -> list[dict]:
-    """Варианты вопроса списком: `[{"letter": "A", "text": "…"}]` — для кнопок панели.
-
-    Оформление автора («A) … / B) …») разбирается здесь, а не в разметке: у панели и у
-    текста уведомления один источник вариантов. Вариантов может не быть вовсе — тогда и
-    кнопок нет, ответ приходит свободным текстом.
-    """
-    text = str(options or "").strip()
-    if not text:
-        return []
-    marks = list(QUESTION_OPTION_RE.finditer(text))
-    if not marks:
-        return [{"letter": "", "text": part.strip()}
-                for part in re.split(r"\s*/\s*", text) if part.strip()]
-    rows: list[dict] = []
-    for pos, mark in enumerate(marks):
-        end = marks[pos + 1].start() if pos + 1 < len(marks) else len(text)
-        chunk = text[mark.end():end].strip(" /;,").strip("—–-").strip()
-        rows.append({"letter": mark.group(1).upper(), "text": chunk})
-    return rows
-
-
-def parse_question_line(line: str) -> dict | None:
-    """Строка вопроса из отчёта карточки (S5, п.2); `None` — строка вопросом не является.
-
-    Форма: `Q<N>: <вопрос> — A) <вариант> (цена) / B) <вариант> (цена) — рекомендация <буква>`.
-    Разбор терпим к автору: вариантов может не быть (вопрос со свободным ответом), а
-    «рекомендации нет» даёт пустую рекомендацию — автовыбора по такому вопросу не будет.
-    """
-    match = QUESTION_LINE_RE.match(str(line or ""))
-    if not match:
-        return None
-    # Переносы склеиваются в один пробел: абзац автора — один вопрос, и его ширина по
-    # странице не должна попадать ни в текст, ни в варианты.
-    body = " ".join(match.group("body").replace("`", "").split())
-    head, recommend = body, ""
-    mark = re.search(r"рекомендаци\w*", body, re.IGNORECASE)
-    if mark:
-        tail = body[mark.start():]
-        head = body[:mark.start()].strip().strip("—–-").strip()
-        if not QUESTION_NO_RECOMMEND_RE.search(tail):
-            letter = QUESTION_RECOMMEND_RE.search(tail)
-            recommend = letter.group(1).upper() if letter else ""
-    # Варианты начинаются с метки `A)`/`А)` — текст вопроса это всё до неё. Деление по
-    # первому тире резало вопрос, внутри которого автор поставил тире («… — кто первый?»),
-    # и уносило половину вопроса в колонку вариантов.
-    option = QUESTION_OPTION_RE.search(head)
-    if option:
-        text = head[:option.start()].strip().strip("—–-/:;,.").strip()
-        options = head[option.start():].strip()
-    else:
-        parts = [part.strip() for part in QUESTION_DASH_RE.split(head) if part.strip()]
-        text = (parts[0] if parts else head).strip()
-        options = " — ".join(parts[1:]) if len(parts) > 1 else ""
-    if not text:
-        return None
-    return {"id": f"Q-{int(match.group(1))}", "text": text, "options": options,
-            "recommend": recommend}
-
-
-def question_blocks(text) -> list[list[str]]:
-    """Блоки строк отчёта, каждый начинается строкой `Q<N>:` (S5, п.2).
-
-    Автор переносит абзац по ширине страницы, поэтому вопрос — блок до пустой строки,
-    заголовка, строки таблицы или следующего `Q<N>:`. Обрыв на первом переносе терял хвост
-    абзаца вместе с вариантами и рекомендацией (живой случай: `13-S2-prompt.md`).
-    """
-    blocks: list[list[str]] = []
-    current: list[str] | None = None
-    for raw in str(text or "").splitlines():
-        line = raw.strip()
-        if not line:
-            current = None                    # пустая строка закрывает абзац
-            continue
-        if line.startswith("#") or line.startswith("|"):
-            current = None                    # заголовок и таблица вопрос не продолжают
-            continue
-        if QUESTION_LINE_START_RE.match(line):
-            current = [line]
-            blocks.append(current)
-            continue
-        if current is not None:
-            current.append(line)              # перенос строки внутри абзаца автора
-    return blocks
-
-
-def parse_question_lines(text) -> list[dict]:
-    """Все вопросы отчёта: по записи на блок `Q<N>:` (S5, п.2).
-
-    Вопрос — абзац, а не строка. Второго разбора нет: блок склеивается в одну строку и
-    уходит в тот же `parse_question_line`.
-    """
-    found: list[dict] = []
-    for block in question_blocks(text):
-        parsed = parse_question_line(" ".join(block))
-        if parsed:
-            found.append(parsed)
-    return found
-
-
-def parse_question_blocks(text) -> list[tuple[list[str], dict]]:
-    """Пары «сырой абзац вопроса — разобранная запись» (S2B плана 10).
-
-    Разбор тот же, что у `parse_question_lines` (второго парсера нет), но абзац остаётся
-    рядом с записью: команда замера ищется в сыром тексте, а `parse_question_line` кавычки
-    снимает — по разобранному тексту замер не найти.
-    """
-    found: list[tuple[list[str], dict]] = []
-    for block in question_blocks(text):
-        parsed = parse_question_line(" ".join(block))
-        if parsed:
-            found.append((block, parsed))
-    return found
-
-
-def question_measure_argv(block) -> list[str] | None:
-    """`argv` команды замера из абзаца вопроса; `None` — вопрос не измерим (S2B плана 10).
-
-    Правило постановки: команда — первый фрагмент в обратных кавычках абзаца, первый токен
-    которого в белом списке (`sha256sum`, `shasum`, `grep`, `git rev-parse`). Форму выбирает
-    белый список, а не текст находки: пайп, редирект, `sh -c` и `python -c` не исполняются —
-    такой вопрос заводится как обычный. «Версия из манифеста» отдельного способа не имеет:
-    это `grep` по `plugin.yaml`/`version.txt`.
-    """
-    text = " ".join(block or [])
-    for span in QUESTION_COMMAND_RE.findall(text):
-        try:
-            argv = shlex.split(span, posix=True)
-        except ValueError:            # незакрытая кавычка внутри фрагмента
-            continue
-        if not argv or argv[0] not in QUESTION_MEASURE_PROGRAMS:
-            continue
-        if any(char in token for token in argv for char in QUESTION_SHELL_CHARS):
-            return None                # оболочка не участвует: команда не измерима
-        if argv[0] == "git" and (len(argv) < 3
-                                or argv[1] != QUESTION_MEASURE_GIT_SUBCOMMAND):
-            return None
-        return argv
-    return None
-
-
-def measure_question(p: Paths, block) -> dict | None:
-    """Замер вопроса: `{"command", "ok", "detail"}`; `None` — команды замера нет (S2B).
-
-    Исполнение — `_run` (argv без shell, `shlex.split`, `cwd` проекта, таймаут 60 с), одна
-    точка подмены в тестах. Замер удался, если код возврата 0 и в объединённом выводе есть
-    непустой текст: чтение без ответа — не ответ. Строка истории нужна и при неудаче:
-    владелец видит, что команду страж пробовал и почему ответа нет.
-    """
-    argv = question_measure_argv(block)
-    if not argv:
-        return None
-    command = " ".join(argv)
-    try:
-        done = _run(argv, cwd=Path(p.cfg.repo), timeout=QUESTION_MEASURE_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        return {"command": command, "ok": False,
-                "detail": f"замер не удался: «{command}» — таймаут {QUESTION_MEASURE_TIMEOUT} с"}
-    except OSError:
-        return {"command": command, "ok": False,
-                "detail": f"замер не удался: «{command}» — не запустилась"}
-    output = " ".join(f"{_text_of(done.stdout)} {_text_of(done.stderr)}".split())
-    if int(done.returncode or 0) != 0:
-        return {"command": command, "ok": False,
-                "detail": f"замер не удался: «{command}» — код {done.returncode}"}
-    if not output:
-        return {"command": command, "ok": False,
-                "detail": f"замер не удался: «{command}» — пустой вывод"}
-    detail = f"замерил: «{command}» → «{output}»"
-    return {"command": command, "ok": True, "detail": detail[:QUESTION_MEASURE_DETAIL]}
-
-
-def questions_enforce(p: Paths) -> bool:
-    """`questions.enforce` из живого конфига проекта: умолчание `true` (S2B плана 10).
-
-    Ключ читается в движке (`p.cfg.state` — сырой конфиг, слитый с умолчаниями), а не в
-    `config.py`: `config` — файл закрытого шага S2. Значение не `bool` — умолчание `true`:
-    опечатка владельца не должна молча превращать правило в замер (это факт отчёта, а не
-    WARNING в stdout конвейера).
-    """
-    raw = getattr(p.cfg, "state", None) or {}
-    section = (raw.get("questions") or {}) if isinstance(raw, dict) else {}
-    value = section.get("enforce") if isinstance(section, dict) else None
-    return value if isinstance(value, bool) else True
-
-
-def question_measure_key(step_id: str, text: str) -> str:
-    """Ключ отметки замера: шаг и текст вопроса без лишних пробелов."""
-    return f"{str(step_id or '').strip().upper()}|{' '.join(str(text or '').split())}"
-
-
-def question_measure(p: Paths, step_id: str, text: str, block, state: dict) -> dict | None:
-    """Замер вопроса с отметкой в состоянии плана: один замер на пару (шаг, текст).
-
-    Отметка живёт в том же словаре `state`, который `register_questions` сохраняет
-    `save_state`: второй `load_state`/`save_state` затёр бы снимок тика. На пути
-    `questions.enforce: true` строки вопроса не заводится и общего сохранения не происходит,
-    поэтому отметку сохраняет сам замер — иначе следующий тик исполнил бы команду снова.
-    """
-    if not isinstance(state, dict):
-        return None
-    key = question_measure_key(step_id, text)
-    marks = state.get(QUESTION_MEASURE_STATE_KEY)
-    marks = dict(marks) if isinstance(marks, dict) else {}
-    if key in marks:
-        mark = marks[key]
-        return {"command": str(mark.get("command") or ""), "ok": bool(mark.get("ok")),
-                "detail": str(mark.get("detail") or "")}
-    measured = measure_question(p, block)
-    if measured is None:
-        return None
-    marks[key] = dict(measured, at=time.strftime("%d.%m.%Y %H:%M:%S"))
-    state[QUESTION_MEASURE_STATE_KEY] = marks
-    append_history(p.cfg, {"ts": time.time(), "at": marks[key]["at"], "plan": p.plan_id,
-                           "step": step_id, "action": "measure", "duration_s": 0.0,
-                           "detail": measured["detail"], "commit": "", "stale": False,
-                           "cause": ""})
-    save_state(p, state)
-    return measured
-
-
-def step_questions(path, step_id: str = "") -> list[dict]:
-    """Открытые вопросы шага (или все открытые, если шаг не задан). Порядок — как в файле."""
-    want = str(step_id or "").strip().upper()
-    return [item for item in load_questions(path)
-            if item.get("status") == QUESTION_OPEN
-            and (not want or str(item.get("step") or "").strip().upper() == want)]
-
-
-def question_view(item: dict, asked_at=None, timeout: float = 0) -> dict:
-    """Вопрос для панели: ID, шаг, текст, варианты с ценой, рекомендация, момент и дедлайн.
-
-    Дедлайн — момент автовыбора, поэтому он есть только там, где автовыбор возможен:
-    рекомендация названа автором и таймаут не выключен. Иначе `deadline_at` пуст, и панель
-    не обещает владельцу «осталось N мин» у вопроса, который будет ждать человека.
-    """
-    asked = asked_at if isinstance(asked_at, (int, float)) else None
-    recommend = str(item.get("recommend") or "").strip()
-    deadline = (float(asked) + timeout) if (asked is not None and timeout > 0 and recommend) else None
-    return {"id": item.get("id") or "", "step": item.get("step") or "",
-            "text": item.get("text") or "",
-            "options": question_options(item.get("options")),
-            "options_text": item.get("options") or "",
-            "recommend": recommend,
-            "status": item.get("status") or "",
-            "asked_at": _local_stamp(float(asked)) if asked is not None else "",
-            # Нет рекомендации или таймаут выключен — ключ `null`, как в §4.8: панель читает
-            # его как `row.deadline_at || ""`, и «пусто» должно быть одним значением, а не двумя.
-            "deadline_at": _local_stamp(deadline) if deadline else None}
-
-
-def questions_view(ctx: dict) -> list[dict]:
-    """Открытые вопросы плана для панели: все шаги, а не только текущий.
-
-    Вопрос другого шага владельцу нужен там же, где он смотрит шаг (вкладка «Шаг»), поэтому
-    отбор по шагу здесь не делается: номер шага — поле строки, фильтрует страница.
-    Момент и дедлайн берутся из состояния плана.
-    """
-    opened = ctx.get("plan_questions")
-    if opened is None:
-        opened = ctx.get("step_questions") or []
-    if not opened:
-        return []
-    state = ctx.get("state") if isinstance(ctx.get("state"), dict) else {}
-    stamps = state.get("questions") if isinstance(state.get("questions"), dict) else {}
-    timeout = float(ctx.get("answer_timeout") or 0)
-    rows: list[dict] = []
-    for item in opened:
-        asked = (stamps.get(item["id"]) or {}).get("asked_at")
-        rows.append(question_view(item, asked, timeout))
-    return rows
-
-
-def _question_minutes(seconds: float) -> int:
-    """Минуты для пометки «авто»: не меньше одной, иначе «0 мин» читалось бы как «сразу»."""
-    return max(1, int(round(float(seconds) / 60)))
-
-
-def question_notice_text(p: Paths, item: dict, timeout: float = 0) -> str:
-    """Уведомление о вопросе для человека: текст, варианты с ценой, рекомендация, ответ.
-
-    Однострочное «варианты: A) … / B) …» в телефоне не читается, поэтому варианты идут
-    списком, а строка ответа — последней: её и копируют в чат. Дедлайн называется только
-    там, где автовыбор возможен (рекомендация есть и таймаут не выключен).
-    """
-    lines = [f"❓ {item.get('id')} — нужно ваше решение",
-             f"план {p.plan_id}, шаг {item.get('step') or '—'}",
-             "",
-             " ".join(str(item.get("text") or "").split())]
-    options = question_options(item.get("options"))
-    if options:
-        lines.append("")
-        lines.extend(f"{opt['letter']}) {opt['text']}" for opt in options)
-    recommend = str(item.get("recommend") or "").strip()
-    lines.append("")
-    if recommend:
-        lines.append(f"Рекомендую {recommend}.")
-        if timeout and timeout > 0:
-            lines.append(f"Если не ответить за {_question_minutes(timeout)} мин, "
-                         f"приму {recommend} сам.")
-    else:
-        lines.append("Рекомендации нет — жду вашего ответа.")
-    lines.append(f"Ответить: /answer {item.get('id')} {recommend or '<вариант>'} "
-                 f"или кнопкой в панели.")
-    return "\n".join(lines)
-
-
-def question_hold_reason(step_id: str, item: dict, tail: str = "") -> str:
-    """Причина ожидания по вопросу: номер, текст, варианты, рекомендация, способ ответить."""
-    recommend = str(item.get("recommend") or "").strip()
-    parts = [f"шаг {step_id} ждёт ответа на вопрос {item.get('id')}: "
-             f"{' '.join(str(item.get('text') or '').split())}"]
-    if item.get("options"):
-        parts.append(f"варианты: {item['options']}")
-    parts.append(f"рекомендация {recommend}" if recommend else "рекомендации нет")
-    parts.append(f"ответ: /answer {item.get('id')} {recommend or '<вариант>'} "
-                 f"или окно в панели{tail}")
-    return "; ".join(parts)
-
-
-def step_report_texts(p: Paths, step: dict, cards=()) -> list[str]:
-    """Тексты отчётов шага, где автор мог выписать вопрос (S5, п.2).
-
-    Источники — постановка, отчёт ревью постановки, отчёт ревью шага и результат каждой
-    карточки шага. Чтение терпимое: нет файла или он не читается — вопроса из него просто
-    нет, а тик не встаёт из-за отсутствия необязательного файла.
-
-    Карточки фильтруются по шагу: ключ `planloop:<план>:<шаг>:<вид>` (S5, ревью шага).
-    Результат карточки чужого шага — чужой отчёт, и вопрос из него завёл бы ложное ожидание
-    текущему шагу. Карточка без ключа источником не считается: у неё нет адреса шага.
-    """
-    texts: list[str] = []
-    sid = step.get("id") or ""
-    rel = prompt_rel(p, sid)
-    paths = [Path(p.repo) / rel] if rel else []
-    paths += [prompt_review_path(p, sid), review_path(p, sid)]
-    for path in paths:
-        try:
-            texts.append(Path(path).read_text(encoding="utf-8", errors="replace"))
-        except OSError:
-            continue
-    prefix = f"planloop:{p.plan_id}:{sid}:"
-    for card in cards or ():
-        if not str(card.get("key") or "").startswith(prefix):
-            continue
-        texts.append(f"{card.get('result') or ''}\n{card.get('error') or ''}")
-    return texts
-
-
-def register_questions(p: Paths, ctx: dict, state: dict | None = None) -> list[dict]:
-    """Перенести строки вопросов из отчётов шага в файл вопросов (S5, п.2).
-
-    Идемпотентно: страж только заводит недостающие строки со статусом «открыт» и пишет
-    время вопроса в состояние плана. Дубликат — ровно пара «шаг + текст»: автор мог
-    повторить вопрос в двух отчётах или повторить тик. ID присваивает `add_findings`
-    (следующий свободный `Q-N` по файлу): нумерация в отчёте своя у каждого автора — каждая
-    постановка пишет `Q1`, — поэтому номер автора ID реестра не задаёт (ревью шага S5:
-    вопрос второго и следующих шагов молча терялся). Битый файл вопросов — причина в
-    `ctx["step_questions_error"]`, второй файл молча не заводится.
-
-    Уже записанный обрезанный вопрос приводится к полному тексту на месте (см.
-    `_question_truncated_prefix`): до правки разбора вопрос обрывался на первом переносе,
-    и в файле лежал кусок без вариантов и рекомендации. Второй строки при этом не заводится.
-
-    Вопрос с командой замера (S2B плана 10) страж исполняет сам: `questions.enforce: true`
-    (умолчание) — строка вопроса не заводится вовсе, владельцу остаётся строка истории
-    «замерил: …»; `false` — правило понижено до замера, вопрос остаётся владельцу. Неудачный
-    замер ничего не отменяет: вопрос заводится как обычный, а причина неудачи — в истории.
-    """
-    step = ctx.get("next")
-    if not step or ctx.get("step_questions_error"):
-        return []
-    sid = step.get("id") or ""
-    path = plan_questions_path(p)
-    current = load_questions(path)
-    pairs = {(_question_pair_key(item)) for item in current}
-    fresh: list[dict] = []
-    migrated: list[dict] = []
-    # Замер пишет отметку в снимок состояния тика: своего `load_state` у него нет.
-    enforce = questions_enforce(p)
-    if not isinstance(state, dict):
-        state = ctx.get("state") if isinstance(ctx.get("state"), dict) else None
-    for text in step_report_texts(p, step, ctx.get("cards") or []):
-        for block, parsed in parse_question_blocks(text):
-            item = dict(parsed, step=sid, status=QUESTION_OPEN, answer="")
-            pair = _question_pair_key(item)
-            if pair in pairs:
-                continue
-            target = next((row for row in current if _question_truncated_prefix(row, item)), None)
-            if target is not None:
-                target["text"] = item["text"]
-                target["options"] = item["options"]
-                target["recommend"] = item["recommend"]
-                pairs.add(_question_pair_key(target))
-                migrated.append(target)
-                continue
-            measured = question_measure(p, sid, item["text"], block, state)
-            pairs.add(pair)
-            if measured is not None and measured.get("ok") and enforce:
-                continue                  # измеримый вопрос не заводится: ответ в истории
-            fresh.append(item)
-    if migrated:
-        write_questions(path, current, p.plan_id)
-        ctx["step_questions"] = step_questions(path, sid)
-        ctx["plan_questions"] = step_questions(path)
-    if not fresh:
-        return []
-    rules = _question_rules()
-    number = str(p.plan_id or "").strip()
-    title = f"# Вопросы плана {number}" if number else "# Вопросы шага"
-    rows = add_findings(path, fresh, QUESTIONS_HEADER, QUESTIONS_KEYS, title=title, **rules)
-    added = rows[len(current):]
-    if not isinstance(state, dict):
-        state = ctx.get("state") if isinstance(ctx.get("state"), dict) else load_state(p)
-    stamps = state.get("questions")
-    stamps = dict(stamps) if isinstance(stamps, dict) else {}
-    now = _now()
-    for item in added:
-        stamps[item["id"]] = dict(stamps.get(item["id"]) or {}, asked_at=now)
-    state["questions"] = stamps
-    ctx["state"] = state
-    save_state(p, state)
-    # Решение этого же тика обязано видеть новый вопрос: файл перечитан, а не «запомнен».
-    ctx["step_questions"] = step_questions(path, sid)
-    ctx["plan_questions"] = step_questions(path)
-    ctx["step_questions_rel"] = plan_questions_rel(p)
-    return added
-
 
 #: Сколько первых символов обрезанного вопроса должны совпасть, чтобы строка считалась его
 #: началом: короче — уже случайное совпадение, а не миграция.
 QUESTION_MIGRATION_MIN = 12
-
-
-def _question_truncated_prefix(old: dict, new: dict) -> bool:
-    """`old` — обрезанное начало `new`: тот же шаг, вопрос открыт, текст — префикс нового."""
-    if str(old.get("status") or "") != QUESTION_OPEN:
-        return False
-    if str(old.get("step") or "").strip().upper() != str(new.get("step") or "").strip().upper():
-        return False
-    before = " ".join(str(old.get("text") or "").split()).lower()
-    after = " ".join(str(new.get("text") or "").split()).lower()
-    return len(before) >= QUESTION_MIGRATION_MIN and before != after and after.startswith(before)
-
-
-def _question_pair_key(item: dict) -> tuple[str, str]:
-    """Ключ дубликата вопроса: шаг и текст, без регистра и лишних пробелов."""
-    return (str(item.get("step") or "").strip().upper(),
-            " ".join(str(item.get("text") or "").split()).lower())
-
-
-def answer_timeout_seconds(cfg: config_mod.Config) -> int:
-    """Секунды до автовыбора рекомендации: `notify.answer_timeout`, 0 — выключено (S5, п.5).
-
-    Ноль берётся как есть (`_positive` здесь не годится: она съела бы ноль и вернула
-    умолчание), нечисловое значение — умолчание `ANSWER_TIMEOUT_DEFAULT`.
-    """
-    notify = cfg.notify if isinstance(getattr(cfg, "notify", None), dict) else {}
-    raw = notify.get("answer_timeout", ANSWER_TIMEOUT_DEFAULT)
-    if isinstance(raw, bool):
-        return ANSWER_TIMEOUT_DEFAULT
-    try:
-        value = int(float(raw))
-    except (TypeError, ValueError):
-        return ANSWER_TIMEOUT_DEFAULT
-    return value if value > 0 else 0
-
-
-def _open_questions_text(rows: list[dict]) -> str:
-    """Перечень открытых вопросов для отказа: `Q-1 · шаг S5: текст` (S5, п.4)."""
-    return "; ".join(f"{item.get('id')} · шаг {item.get('step') or '—'}: {item.get('text') or ''}"
-                     for item in rows)
-
-
-def find_question_plan(cfg: config_mod.Config, qid: str) -> dict:
-    """План, которому принадлежит открытый вопрос: ответ из чата адресуется сам (S5, п.4)."""
-    found: list = []
-    for spec in plans_of(cfg):
-        try:
-            p = resolve_paths(cfg, spec.id)
-            rows = step_questions(plan_questions_path(p))
-        except (GateError, OSError, ValueError, config_mod.ConfigError):
-            continue
-        if any(item["id"] == qid for item in rows):
-            found.append(p)
-    if len(found) == 1:
-        return {"plan": found[0], "plans": found, "error": ""}
-    if not found:
-        return {"plan": None, "plans": [], "error": f"нет открытого вопроса {qid}"}
-    numbers = ", ".join(str(item.plan_id) for item in found)
-    return {"plan": None, "plans": found,
-            "error": f"вопрос {qid} открыт в нескольких планах ({numbers}): укажи --plan"}
-
-
-def answer_question(cfg: config_mod.Config, plan_id, question_id, value, *,
-                    auto: bool = False) -> dict:
-    """Ответить на вопрос шага — единственный путь записи ответа (S5, п.4).
-
-    Панель, `/answer`, CLI и автовыбор по таймауту зовут эту функцию, поэтому файл вопросов
-    руками не правится: два пути к одному состоянию разошлись бы. Проверки — номер вопроса,
-    шаг вопроса (шага нет в плане — ответ не принимается) и статус «открыт». Отказ не
-    исключение: и чат, и панель показывают его владельцу строкой.
-    """
-    qid = question_id_of(question_id)
-    if not qid:
-        return {"ok": False, "message": f"номер вопроса не вида Q-N: {question_id!r}"}
-    # Ответ пишется дословно (§4.4): нормализация схлопывала бы авторский текст, а ячейку
-    # от `|` и перевода строки защищает `findings_table`. Пустой ответ по-прежнему не ответ.
-    value = str(value or "")
-    if not value.strip():
-        return {"ok": False, "message": f"нужен ответ: /answer {qid} <вариант>"}
-    try:
-        p = resolve_paths(cfg, str(plan_id) if plan_id else None)
-    except config_mod.ConfigError as exc:
-        return {"ok": False, "message": str(exc)}
-    path = plan_questions_path(p)
-    try:
-        rows = load_questions(path)
-    except (GateError, OSError, ValueError) as exc:
-        return {"ok": False, "message": str(exc)}
-    opened = _open_questions_text([item for item in rows
-                                   if item.get("status") == QUESTION_OPEN])
-    target = next((item for item in rows if item["id"] == qid), None)
-    if target is None:
-        return {"ok": False, "message": f"нет вопроса {qid} в плане {p.plan_id}: "
-                                        f"открытые — {opened or '—'}"}
-    if target.get("status") != QUESTION_OPEN:
-        # Повторное нажатие с тем же ответом — не ошибка: ответ уже записан (двойной клик в
-        # панели, повтор из чата). Другой ответ на закрытый вопрос — отказ с названием того,
-        # что уже принято.
-        if " ".join(value.split()) == " ".join(str(target.get("answer") or "").split()):
-            return {"ok": True, "qid": qid,
-                    "step": str(target.get("step") or "").strip().upper(),
-                    "question": dict(target), "answer": value,
-                    "message": f"вопрос {qid} уже закрыт тем же ответом: {value}"}
-        return {"ok": False, "message": f"вопрос {qid} уже закрыт: "
-                                        f"{target.get('answer') or '—'}; открытые — "
-                                        f"{opened or '—'}"}
-    step = str(target.get("step") or "").strip().upper()
-    declared = declared_steps(cfg, p)
-    if declared and step not in declared:
-        return {"ok": False,
-                "message": (f"вопрос {qid} относится к шагу {step or '—'}, которого нет в "
-                            f"плане {p.plan_id}: открытые — {opened or '—'}")}
-    answer = value if not auto else (f"{value} — {AUTO_ANSWER_NOTE} "
-                                     f"{_question_minutes(answer_timeout_seconds(cfg))} мин")
-    target["status"] = QUESTION_CLOSED
-    target["answer"] = answer
-    write_questions(path, rows, p.plan_id)
-    state = load_state(p)
-    stamps = state.get("questions") if isinstance(state.get("questions"), dict) else {}
-    if stamps.pop(qid, None) is not None:
-        # Ожидание снимается вместе с поводом: записи в hold_steps/hold_released нет.
-        if stamps:
-            state["questions"] = stamps
-        else:
-            state.pop("questions", None)
-        save_state(p, state)
-    return {"ok": True, "qid": qid, "step": step, "question": dict(target), "answer": answer,
-            "message": f"вопрос {qid} закрыт: {answer}"}
-
-
-def _question_alarm_due(entry: dict, now: float) -> bool:
-    """Пора ли снова тревожить по вопросу без рекомендации: одна тревога в `QUESTION_ALARM_GAP`."""
-    last = entry.get("alarm_at")
-    return not isinstance(last, (int, float)) or now - float(last) >= QUESTION_ALARM_GAP
-
-
-def question_idle_text(p: Paths, item: dict, timeout: int) -> str:
-    """Текст тревоги: вопрос без рекомендации стоит, автовыбор по таймауту не сработает."""
-    return attention_text(
-        p.plan_id,
-        f"вопрос {item['id']} без рекомендации — конвейер стоит, шаг {item.get('step') or '—'}",
-        evidence=[
-            f"Вопрос: {item.get('text') or '—'}",
-            f"Варианты: {item.get('options') or '—'}",
-            f"Рекомендация не названа, поэтому автовыбор по таймауту "
-            f"({_question_minutes(timeout)} мин) не срабатывает — вопрос закрывает владелец",
-        ],
-        todo=[f"ответить на вопрос {item['id']}: вариант или отклонение "
-              f"(`python .pipeline/gate.py --plan {p.plan_id} --answer {item['id']} <буква>`)"],
-        commands=[f"python .pipeline/gate.py --plan {p.plan_id} --status"],
-    )
-
-
-def sweep_questions(cfg: config_mod.Config, p: Paths, ctx: dict, state: dict | None = None,
-                    say=None) -> list[dict]:
-    """Принять рекомендацию по таймауту (S5, п.5); запись идёт той же `answer_question`.
-
-    Автовыбор — не молчаливое согласие: он работает только при названной рекомендации,
-    пишет пометку «авто» и уведомляет владельца строкой. Вопрос без рекомендации, без
-    известного времени вопроса и ключ `answer_timeout: 0` ждут человека — но вопрос без
-    рекомендации, у которого истёк срок, не молчит: он поднимает тревогу и пишет строку
-    в stderr, чтобы тик перестал быть «silent» (21.11.2026, план 34: вопрос с решением
-    «рекомендации нет» ждал ответа 3 ч, таймера у него не было).
-    """
-    timeout = answer_timeout_seconds(cfg)
-    if timeout <= 0:
-        return []
-    try:
-        rows = load_questions(plan_questions_path(p))
-    except (GateError, OSError, ValueError):
-        return []                      # причина уже в ctx: по ней решение даёт стоп
-    if not isinstance(state, dict):
-        state = ctx.get("state") if isinstance(ctx.get("state"), dict) else load_state(p)
-    stamps = state.get("questions") if isinstance(state.get("questions"), dict) else {}
-    stamps = dict(stamps)
-    now = _now()
-    done: list[dict] = []
-    alarmed = False
-    for item in rows:
-        if item.get("status") != QUESTION_OPEN:
-            continue
-        recommend = str(item.get("recommend") or "").strip()
-        entry = stamps.get(item["id"])
-        entry = dict(entry) if isinstance(entry, dict) else {}
-        asked = entry.get("asked_at")
-        if not recommend or not isinstance(asked, (int, float)):
-            # Вопрос без рекомендации автовыбором не закрывается никогда: решение срабатывает
-            # только по букве варианта. Раньше такой вопрос просто `continue` — и стоял молча
-            # до ответа владельца, а тик выходил «silent». Тревога не решает за человека: она
-            # называет вопрос, будит и повторяется не чаще QUESTION_ALARM_GAP.
-            if (isinstance(asked, (int, float)) and now - float(asked) >= timeout
-                    and _question_alarm_due(entry, now)):
-                entry["alarm_at"] = now
-                stamps[item["id"]] = entry
-                alarmed = True
-                sent = attention(cfg, question_idle_text(p, item, timeout),
-                                 f"question_idle:{p.plan_id}:{item['id']}", say=say)
-                print(f"[attention] план {p.plan_id}, вопрос {item['id']}: рекомендации нет, "
-                      f"ждёт владельца {_question_minutes(now - float(asked))} мин — "
-                      f"{'тревога отправлена' if sent else 'повтор подавлен'}",
-                      file=sys.stderr)
-            continue
-        if now - float(asked) < timeout:
-            continue
-        result = answer_question(cfg, p.plan_id, item["id"], recommend, auto=True)
-        if not result.get("ok"):
-            continue
-        stamps.pop(item["id"], None)
-        done.append(result)
-        (say or (lambda text: notify(cfg, text)))(
-            f"⏱ {item['id']} принят автоматически: {recommend} (рекомендация) — "
-            f"прошло {_question_minutes(timeout)} мин")
-    if done or alarmed:
-        closed = {item["qid"] for item in done}
-        if stamps:
-            state["questions"] = stamps
-        else:
-            state.pop("questions", None)
-        ctx["state"] = state
-        save_state(p, state)
-        ctx["step_questions"] = [item for item in (ctx.get("step_questions") or [])
-                                 if item["id"] not in closed]
-        if ctx.get("plan_questions") is not None:
-            ctx["plan_questions"] = [item for item in ctx.get("plan_questions") or []
-                                     if item["id"] not in closed]
-    return done
-
-
-def announce_questions(cfg: config_mod.Config, p: Paths, state: dict | None = None,
-                       say=None) -> list[dict]:
-    """Уведомить владельца об открытых вопросах: на вопрос — одно, повтор не чаще часа.
-
-    Открытые вопросы читаются из файла, а не из `ctx`: функция не зависит от того, успел ли
-    тик собрать контекст. `notified_at` живёт в состоянии плана, как у тревог.
-    """
-    opened = step_questions(plan_questions_path(p))
-    if not opened:
-        return []
-    if not isinstance(state, dict):
-        state = load_state(p)
-    stamps = state.get("questions") if isinstance(state.get("questions"), dict) else {}
-    stamps = dict(stamps)
-    now = _now()
-    sent: list[dict] = []
-    for item in opened:
-        entry = stamps.get(item["id"])
-        entry = dict(entry) if isinstance(entry, dict) else {}
-        last = entry.get("notified_at")
-        if isinstance(last, (int, float)) and now - float(last) < QUESTION_NOTICE_GAP:
-            continue
-        if not isinstance(entry.get("asked_at"), (int, float)):
-            entry["asked_at"] = now
-        entry["notified_at"] = now
-        stamps[item["id"]] = entry
-        sent.append(item)
-        (say or (lambda text: notify(cfg, text)))(
-            question_notice_text(p, item, answer_timeout_seconds(cfg)))
-    if sent:
-        state["questions"] = stamps
-        save_state(p, state)
-    return sent
 
 
 def prompt_verdict(p: Paths, step_id: str) -> dict | None:
@@ -3699,29 +2889,6 @@ def step_execution_findings(findings: list[dict], step_id: str) -> list[dict]:
             and want in _step_tokens(item.get("step"))]
 
 
-def execution_check_lines(p: Paths, step: dict) -> list[str]:
-    """Блок «проверить при исполнении» для карточки шага; пустой список — блока нет.
-
-    Реестр читает сам построитель тела, а не вызывающая сторона: у карточки шага два входа
-    (`run_gate` и ручной `step_card.py`), и второй не должен отставать от первого.
-    Битый реестр карточку не отменяет: ревью плана на таком реестре встаёт инцидентом раньше, а
-    шаг без карточки встал бы молча и надолго.
-    """
-    try:
-        rows = step_execution_findings(load_findings(plan_findings_path(p)), step.get("id", ""))
-    except (GateError, OSError, ValueError) as exc:
-        # `exc` от `load_findings` уже несёт путь и причину — второй раз их не дублируем.
-        return ["", f"проверить при исполнении: {exc} — находки класса `гейт-исполнение` "
-                    "сверь по файлу"]
-    if not rows:
-        return []
-    lines = ["", "проверить при исполнении (находки реестра класса `гейт-исполнение`, "
-                 "вердикт плана они не держат):"]
-    lines += [f"- {item.get('id')} (шаг {item.get('step')}, {item.get('status')}): "
-              f"{item.get('text')} → {item.get('action')}" for item in rows]
-    return lines
-
-
 def stall_line(row: dict) -> str:
     """Строка «инструмент залип» по строке журнала метрики; пусто, если залипания нет.
 
@@ -3741,42 +2908,6 @@ def stall_line(row: dict) -> str:
 #: Сколько отметок `stall_reported` держать в состоянии плана. Помним только хвост: отметка
 #: нужна, чтобы не повторять комментарий по тому же прогону (Д7), а не как отчёт.
 STALL_KEEP = 20
-
-
-def method_rule_lines(p: Paths, step: dict) -> list[str]:
-    """Блок «ПРАВИЛО МЕТОДА» для тела карточки, если прошлая попытка залипла (Д6, 17-S2).
-
-    Источник — последняя по времени строка метрики этого шага по карточке шага или правок:
-    залипание в карточке ревью или разведки ничего не говорит о следующей работе. Нет строк
-    или залипания нет — пустой список, тело карточки остаётся прежним дословно.
-    """
-    try:
-        cfg = getattr(p, "cfg", None)
-        plan_id, step_id = str(p.plan_id or ""), str(step.get("id") or "")
-        if cfg is None or not plan_id or not step_id:
-            return []
-        rows = [row for row in step_metrics.read_rows(step_metrics.metrics_path(cfg))
-                if str(row.get("plan") or "") == plan_id
-                and str(row.get("step") or "") == step_id
-                and str(row.get("card_kind") or "") in ("step", "fix")]
-        if not rows:
-            return []
-        line = stall_line(max(rows, key=lambda item: _as_float(item.get("ts"), 0.0)))
-        if not line:
-            return []
-        seconds, _repeats = step_metrics.stall_thresholds(cfg)
-        return [
-            "ПРАВИЛО МЕТОДА",
-            f"- прошлая попытка: {line}.",
-            "- собирать файл целой записью (`write_file`), а не десятками мелких правок:",
-            "  правка в залипшем инструменте стоит секунд, которых в шаге нет.",
-            f"- если инструмент снова идёт дольше {seconds} с — менять метод и писать об этом",
-            "  в карточке, а не ждать таймаута: ожидание стоит тех же секунд.",
-            "",
-        ]
-    except Exception as exc:  # noqa: BLE001 - тело карточки не имеет права падать
-        config_mod.debug_note("method_rule", exc)
-        return []
 
 
 # ───────────────── снимок убитой по лимиту попытки (план 17, S3) ─────────────────
@@ -4048,143 +3179,6 @@ def kill_snapshot_comment(entry: dict) -> str:
             f"\n\n{text}")
 
 
-def continuation_block_lines(p: Paths, step: dict) -> list[str]:
-    """Блок «Продолжай с этого» для тела карточки шага (17-S3).
-
-    Печатается, только если снимок есть и шаг ещё не закрыт в журнале: после закрытия
-    запись — история, а не инструкция. Битый снимок карточку не отменяет: шаг важнее.
-    """
-    try:
-        step_id = str(step.get("id") or "")
-        if not step_id or journal_closed(p, step_id):
-            return []
-        text = kill_snapshot_text(kill_snapshot_entry(p, step_id) or {})
-        return [*text.splitlines(), ""] if text else []
-    except Exception as exc:  # noqa: BLE001 - тело карточки не имеет права падать
-        config_mod.debug_note("kill_snapshot_body", exc)
-        return []
-
-
-def package_for_card(p: Paths, step: dict) -> dict:
-    """Сводка пакета шага для карточки: файл собирается, только если его ещё нет (Д5).
-
-    Существующий файл читается, а не пересобирается: вход исполнителя и ревьюера должен быть
-    одним и тем же, а дерево к моменту карточки ревью уже другое (коммит исполнителя), поэтому
-    числа берутся из шапки файла (`next_step.digest_file_summary`). Сбой чтения шаг не
-    останавливает: карточка несёт строку с причиной, чтобы исполнитель знал, что пакет не
-    приложен.
-    """
-    try:
-        step_id = str(step.get("id") or "")
-        path = next_step.digest_path(p.cfg, p.plan_id, step_id)
-        if path.is_file():
-            return next_step.digest_file_summary(p.cfg, p.plan_id, step_id)
-        return next_step.build_digest(p.cfg, step, p.plan_id)
-    except (OSError, ValueError, KeyError, AttributeError) as exc:
-        return {"error": str(exc)[:200]}
-
-
-def package_counts(package: dict) -> tuple[int, int]:
-    """Числа «файлов целиком / фрагментами»: из шапки файла, если сводка прочитана из него."""
-    whole = package.get("whole_count")
-    fragments = package.get("fragment_count")
-    if whole is None:
-        whole = len(package.get("whole") or [])
-    if fragments is None:
-        fragments = len(package.get("fragments") or [])
-    return int(whole), int(fragments)
-
-
-def package_mode(package: dict) -> str:
-    """Режим — из сводки, а не пересчитанный: шапка файла или сборка (F04).
-
-    Карточка называет файл пакета, поэтому слово режима обязано быть словом его шапки: иначе
-    на выросшем дереве карточка говорила бы «целиком» про файл, где часть объявленных файлов
-    не вошла вовсе. Сводка строителя несёт режим своей сборки (там учтены `omitted`).
-    """
-    mode = str(package.get("mode") or "").strip()
-    if mode:
-        return mode
-    return "фрагменты" if package.get("fragments") or package.get("omitted") else "целиком"
-
-
-def package_block_lines(package: dict | None, header: str = "ПАКЕТ ШАГА") -> list[str]:
-    """Блок пакета шага в карточке: путь, числа «целиком/фрагментами», бюджет и объём."""
-    if not package:
-        return []
-    if package.get("error"):
-        return [header, f"- пакет не собран: {package['error']}"]
-    whole, fragments = package_counts(package)
-    return [
-        header,
-        f"- Файл: `{package.get('path')}` — читать до кода, тихой обрезки нет.",
-        f"- Файлов целиком: {whole}, фрагментами: {fragments}; режим: {package_mode(package)}.",
-        f"- Бюджет пакета {package.get('budget')} символов (окно {package.get('window')}), "
-        f"объём {package.get('chars')} символов.",
-    ]
-
-
-def package_comment(package: dict | None) -> str:
-    """Один комментарий карточке шага: тот же путь и те же числа, что в теле карточки (Д5)."""
-    if not package or package.get("error"):
-        return ""
-    whole, fragments = package_counts(package)
-    return (f"ПАКЕТ ШАГА: файл `{package.get('path')}`; файлов целиком: {whole}, "
-            f"фрагментами: {fragments}; бюджет {package.get('budget')} символов, "
-            f"объём {package.get('chars')} символов")
-
-
-def step_card_body(p: Paths, step: dict, prompt: str | None = None,
-                   *, package: dict | None = None) -> str:
-    plan_id = p.plan_id
-    plan_rel = p.cfg.rel(Path(p.plan_file))
-    lines = [f"ШАГ ПЛАНА {plan_id} {step['id']} — {step['title']}", ""]
-    if prompt:
-        lines += [f"ПОСТАНОВКА (прочитать ПЕРВОЙ, до кода): `{prompt}`", ""]
-    if package:
-        # Пакет — сразу после постановки и до «первого артефакта»: исполнитель читает код,
-        # а не догадывается о нём по фрагментам (план 9, S5).
-        lines += [*package_block_lines(package), ""]
-    lines += artifact_first_lines(p, step)          # ← 17-S6: файл раньше кода
-    lines += continuation_block_lines(p, step)      # ← 17-S3: продолжение с места убийства
-    lines += [f"Цель: {step.get('goal', '')}", "", "Файлы (править/создавать):"]
-    lines += [f"- {f}" for f in step.get("files") or []]
-    lines += ["", "Гейты (запустить и показать фактический результат):"]
-    lines += [f"- {g}" for g in step.get("gates") or []]
-    lines += execution_check_lines(p, step)          # ← 7-S3: находки реестра к проверке в работе
-    lines += ["", f"Готово = {step.get('dod', '')}", "", "Что прочитать перед началом:"]
-    if prompt:
-        lines += [f"- {prompt} (постановка шага — границы, стоп-сигналы, формат отчёта)"]
-    lines += [f"- {r}" for r in step.get("read") or []]
-    if step.get("notes"):
-        lines += ["", f"Важно: {step['notes']}"]
-    # 17-S2: прошлая попытка залипла в инструменте — карточка говорит, чем метод менять.
-    lines += [""]
-    lines += method_rule_lines(p, step)
-    lines += [
-        "ЖЁСТКИЕ ПРАВИЛА",
-        "- Работать только по этому шагу, не расширять объём и не начинать следующий.",
-        "- Существующие тесты не удалять и не ослаблять; новые — happy path + границы + интеграция.",
-        "- Вывод команд ≤ 200 строк: `pytest --tb=line`, `git status --porcelain | head -30`,",
-        "  большой вывод — в файл и `grep` по нему (объём вывода = токены каждого хода).",
-        "- Не перечитывать уже прочитанный файл: адресно `grep`/`read_file offset`.",
-        "- Прогоны: сначала точечные (по затронутым файлам), полный прогон — один раз перед",
-        "  коммитом. `-q` не дублировать, если он уже в `pytest.ini`: второй скрывает итог.",
-        "- Медленные тесты помечены `slow`: точечный прогон — `pytest -m \"not slow\"`",
-        "  по затронутым файлам; полный — один раз перед коммитом (`python -m pytest`, без `-m`).",
-        "",
-        "ЗАВЕРШЕНИЕ (обязательно, иначе конвейер встанет)",
-        "1. Гейты зелёные — показать фактические цифры.",
-        "2. Коммит и пуш ТОЛЬКО файлов шага: `git add <файлы шага>` (НЕ `git add -A`: в дереве",
-        "   могут быть правки параллельной сессии), сообщение на русском, `git push`.",
-        "3. Закрыть карточку через kanban_complete: что сделано, прогоны с цифрами, sha коммита.",
-        "   Строку в журнал плана НЕ добавлять — её добавит страж после APPROVE ревьюера.",
-        "",
-        f"Контракт шага: `{plan_rel}` §{step['id']}.",
-    ]
-    return "\n".join(lines)
-
-
 class UnknownAssignee(Exception):
     """Токен «Исполнитель:» — ни профиль, ни маршрут: карточку ставить некуда (план 5, S7).
 
@@ -4379,932 +3373,9 @@ def trust_block_reason(p: Paths, state: dict) -> str:
     return str(marker.get("reason") or trust_untrusted_text(profile, info.get("project") or p.repo))
 
 
-def scout_card_body(p: Paths, steps: list[dict]) -> str:
-    """Тело карточки разведки: план, вопрос, состав шагов, границы и приёмка (C6).
-
-    Шаги приходят из `ctx["steps"]` — сборщик второй раз не вызывается; пустой список
-    печатает пустой блок, без исключения.
-    """
-    plan_rel = p.cfg.rel(Path(p.plan_file))
-    artifact = p.cfg.rel(scout_artifact(p))
-    lines = [
-        f"РАЗВЕДКА ПЛАНА {p.plan_id} — готовые решения и практики",
-        "",
-        f"План: `{plan_rel}`",
-        "",
-        "СОСТАВ ШАГОВ",
-    ]
-    for step in steps or []:
-        lines.append(f"- {step.get('id', '')}. {step.get('title', '')}".rstrip(". "))
-    lines += [
-        "",
-        "ВОПРОС РАЗВЕДКИ",
-        "Есть ли готовое решение (продукт, библиотека, практика) для целей этого плана?",
-        "Что берём, что форкаем, а что делаем своим?",
-        "",
-        "ЧТО СДЕЛАТЬ",
-        f"- Положить артефакт `{artifact}` по §5a формата (`docs/PLAN-FORMAT.md:191-229`).",
-        "- Кандидат — строкой таблицы: название, ссылка, звёзды, дата последнего коммита,",
-        "  лицензия, что даёт, чего стоит в днях, вердикт «берём / форкаем / своё».",
-        "- Исход разведки — `go`, `needs-clarification` или `kill`.",
-        "",
-        "ГРАНИЦЫ",
-        "- Таймбокс 30 минут на карточку: по истечении артефакт сдаётся как есть.",
-        "- Код чужих проектов не копируется; лицензия «своя»/NOASSERTION — только идеи.",
-        "- План не править (это отдельный шаг), код приложения не писать, ничего не коммитить.",
-        "- «Готового нет» — валидный исход, а не провал: артефакт с обоснованием всё равно",
-        "  кладётся, а первая строка результата — `Итог: Готового нет — …`.",
-        "",
-        "ПРИЁМКА КАРТОЧКИ",
-        "- Закрыть карточку результатом, первая строка — `Итог: …`",
-        "  (например, `Итог: берём X — 2 дня на интеграцию`).",
-    ]
-    return "\n".join(lines)
-
-
-def plan_review_freeze_lines(round_no: int) -> list[str]:
-    """Блок заморозки для карточки ревью круга ≥ 2 (S2 плана 7); круг 1 — пусто.
-
-    Смысл: после правки площадь проверки не растёт. Ревьюер смотрит изменённый текст и его
-    стыки, а не перечитывает план заново — иначе каждый круг рождает находки в неизменённых
-    местах, и цикл не сходится.
-    """
-    if int(round_no or 1) < 2:
-        return []
-    return [
-        f"ЗАМОРОЗКА НАХОДОК (круг {round_no})",
-        "- Новые находки — только по строкам, изменённым последней правкой плана, и по их",
-        "  стыкам с соседними шагами: находка вне изменённого текста возвращается автору",
-        "  без правки плана.",
-        "- Незакрытые ID прошлого круга остаются в реестре и закрываются фактом, а не новой",
-        "  строкой; закрытые повторно не открываются.",
-        "- Правка сломала соседний шаг — это новая находка с новым F-N и ссылкой на прежний ID.",
-        "",
-    ]
-
-
-def plan_review_card_body(p: Paths, plan_rel: str, report_rel: str, profile: str,
-                          round_no: int = 1) -> str:
-    """Тело карточки ревью плана: замысел до кода, чек-лист, формат вердикта (C1, C5).
-
-    Ключевые слова карточки проверяются тестом: «НЕ code review», «связность», «1.5»,
-    `plan-1.md`, `APPROVE`, «Конституция». Роль берёт их отсюда, а не из скилла: карточка
-    самодостаточна. С шага 5-S9 в карточке есть конституция проекта: вердикт без ссылки
-    на её пункт (`approval.CONSTITUTION_REF_RE`) страж считает непригодным (`unreferenced`).
-    С шага 7-S1 тело несёт реестр находок плана (`plan_findings_rel`) целиком — путь, правило
-    блокирования и таблицу: закрыть все открытые ID можно, только если они перед глазами.
-    С круга 2 (S2 плана 7) тело несёт заморозку находок: новые — только по строкам,
-    изменённым последней правкой.
-    """
-    findings_path = plan_findings_path(p)
-    if findings_path.is_file():
-        # Реестр есть — печатаем его таблицу даже без находок: файл с одной шапкой значит
-        # «находок пока нет», а не «реестра ещё нет».
-        registry_lines = findings_table(load_findings(findings_path))
-    else:
-        registry_lines = ["- реестра ещё нет: первая находка создаёт файл с шапкой выше."]
-    return "\n".join([
-        f"# Ревью плана {p.plan_id}: замысел до кода",
-        "",
-        "Ты — роль pipeline-plan-reviewer. Это НЕ code review: код шагов ещё не написан.",
-        f"План: `{plan_rel}`. Отчёт: `{report_rel}` — ровно одна строка вердикта:",
-        "`## ВЕРДИКТ: APPROVE` либо `## ВЕРДИКТ: REQUEST_CHANGES`.",
-        "",
-        "Первая строка отчёта — метка версии: `plan_sha256:` и 64 hex-символа sha256",
-        f"ВЕРСИИ плана: `python .pipeline/gate.py --plan-version-sha {plan_rel}` — журнал",
-        "выполнения в версию не входит (строка журнала вердикт не сбрасывает, правка шага",
-        "сбрасывает). Без метки вердикт считается",
-        "непривязанным к версии плана, и страж закажет повторное ревью.",
-        "",
-        "Вторая обязательная строка отчёта — ссылка на пункты конституции проекта:",
-        "`Конституция: п.N — …` (номера пунктов `docs/CONSTITUTION.md`, которым план",
-        "соответствует, или номер нарушенного). Без неё вердикт не принимается: страж",
-        "считает отчёт непригодным и закажет повторное ревью.",
-        "",
-        "ЧЕК-ЛИСТ (замысел, а не текст)",
-        "- соответствие конституции: назвать номера пунктов и нарушенный пункт, если он есть;",
-        "- связность шагов: каждый опирается на результат предыдущего, шагов-сирот нет;",
-        "- размер шага не больше 1.5 дней и один проверяемый результат;",
-        "- пересечение файлов между шагами: общий файл требует причины;",
-        "- риски названы, а не подразумеваются; у каждого шага есть стоп-сигнал;",
-        "- разведка учтена: раздел «## Разведка», вердикты кандидатов, шаг интеграции;",
-        "- гейт назван командой; число — ориентир и сверяется при исполнении шага, не здесь.",
-        "",
-        "НЕ НАХОДКИ (не блокируют и не идут в вердикт)",
-        "- номера строк и точность адресов в коде (`файл:строка`): они разъезжаются от любой",
-        "  правки движка, а цена такой находки — целый круг правок плана;",
-        "- арифметика числа тестов и суммы гейтов по шагам;",
-        "- имена внутренних функций и полей, если шаг называет источник данных;",
-        "- формулировки, стиль, пунктуация, полнота перечня пунктов.",
-        "",
-        "НЕ БЛОКИРУЕТ: ИСПОЛНИМОСТЬ ГЕЙТОВ (класс `гейт-исполнение`)",
-        "- выполнится ли команда как записана: каталог вывода создан, бинарь есть на PATH, `grep`",
-        "  считает то, что названо; ожидаемые числа, пути вывода и способ подсчёта вывода —",
-        "  проверяются при исполнении шага, а не кругом правок плана;",
-        "- такие находки ведутся классом `гейт-исполнение` и статусом `не блокирует`: вердикт они",
-        "  не держат, а уходят в карточку шага блоком «проверить при исполнении»;",
-        "- блокирует только отсутствие команды у гейта: у такой находки статус `открыто`, и только",
-        "  она держит вердикт плана до правки.",
-        "",
-        "РЕЕСТР НАХОДОК (обязательно)",
-        f"- Файл: `{plan_findings_rel(p)}`; шапка таблицы — `{findings_table([])[0]}`.",
-        "- Открытые ID (`открыто`) закрыть фактом или подтвердить, новые находки добавлять",
-        "  строками с новым F-N; закрытые повторно не поднимаются. Блокирует вердикт только",
-        "  `открыто` вместе с держащим классом: `замысел`, `двусмысленность` и `гейт-исполнение`",
-        "  держат; `стиль` и `формат-стража` не держат даже при `открыто` — они остаются строками",
-        "  реестра и маршрутом правки не становятся (мелкое — строка, а не круг правок;",
-        "  «подробность» — имя, порядок слов — пометка внутри строки `стиль`, а не отдельный класс).",
-        "",
-        *plan_review_freeze_lines(round_no),
-        "РЕЕСТР СЕЙЧАС",
-        *registry_lines,
-        "",
-        "ГРАНИЦЫ",
-        "- План не правишь, шаг не закрываешь, код шагов не пишешь.",
-        "- Блокирует только то, из-за чего шаг нельзя выполнить или появятся два источника",
-        "  правды: шаг без входа, общий файл без причины, нет риска или стопа при внешней",
-        "  зависимости, разведка не учтена, два шага противоречат друг другу, нарушен",
-        "  пункт конституции.",
-        "- Находка — номер шага и путь файла (без номеров строк), что не так и что сделать.",
-        "- Находки, закрытые в прошлом круге, повторно не поднимаются: новый круг смотрит",
-        "  изменённый текст плана и его стыки.",
-        "- Вердикт — только по плану на текущем HEAD.",
-        "- `REQUEST_CHANGES` даёт круг правок плана, пока не исчерпан лимит "
-        "`max_fix_rounds`; после лимита решение принимает владелец.",
-        "",
-        f"Профиль карточки — `{profile}`; карточка поставлена стражем конвейера.",
-    ])
-
-
-def plan_fix_notice(plan_id: str, cid: str, profile: str, round_no: int,
-                    rows: list[dict] | None) -> str:
-    """Сообщение о круге правок плана: прежняя первая строка + открытые находки.
-
-    Зачем. До 0.34.0 владелец получал только «правим план кругом 1, карточка t_…»: он видел
-    счёт находок в панели и не видел ни одной. Открытые находки реестра — это ровно то, за что
-    держится вердикт, поэтому они идут в сообщение строками: ID, шаг, суть, что сделать.
-    Текст режется по-строчно, а не молча: хвост называет число невлезших находок, а полный
-    реестр остаётся файлом.
-    """
-    head = (f"план {plan_id}: ревью вернуло REQUEST_CHANGES — правим план кругом "
-            f"{round_no} (карточка {cid}, профиль {profile}); после правки ревью повторится")
-    opened = [row for row in (rows or [])
-              if str(row.get("status") or "") == "открыто"]
-    if not opened:
-        return head
-    lines = [head, f"открыто находок: {len(opened)} — что править:"]
-    budget = NOTICE_TOTAL_CAP
-    shown = 0
-    for row in opened:
-        text = _notice_part(row.get("text"), NOTICE_TEXT_CAP)
-        action = _notice_part(row.get("action"), NOTICE_ACTION_CAP)
-        line = f"{row.get('id') or '?'} ({row.get('step') or '—'}): {text}"
-        if action:
-            line += f" → {action}"
-        if len(line) + 1 > budget:
-            break
-        budget -= len(line) + 1
-        lines.append(line)
-        shown += 1
-    if shown < len(opened):
-        lines.append(f"…и ещё {len(opened) - shown}: целиком — в реестре находок плана")
-    return "\n".join(lines)
-
-
-def _notice_part(value, cap: int) -> str:
-    """Одна фраза для сообщения: пробелы схлопнуты, длинное обрезано с многоточием."""
-    text = " ".join(str(value or "").split())
-    return text if len(text) <= cap else text[: cap - 1].rstrip() + "…"
-
-
-def plan_fix_card_body(p: Paths, plan_rel: str, report_rel: str,
-                       findings: list[str], round_no: int = 1,
-                       max_rounds: int = 0) -> str:
-    """Тело карточки правки плана: круг правок, только план, ревью повторится (D7).
-
-    *round_no* — номер этого круга правок, *max_rounds* — лимит кругов проекта: по ним
-    исполнитель видит, сколько попыток осталось, а не «круг 1» в каждой карточке.
-    """
-    limit = f" из {max_rounds}" if max_rounds else ""
-    # Числа допуска — из конфигурации проекта: карточка не держит вторую копию правила,
-    # которая разошлась бы с движком после правки `max_plan_growth`.
-    limits = _plan_growth_limits(getattr(p.cfg, "max_plan_growth", None))
-    lines = [
-        f"# Правки плана {p.plan_id} по ревью (круг {round_no}{limit})",
-        "",
-        f"Ревью плана вернуло REQUEST_CHANGES. План: `{plan_rel}`. Отчёт: `{report_rel}`.",
-        "",
-        "НАХОДКИ РЕВЬЮ",
-    ]
-    picked = list(findings or [])[:FINDINGS_LIMIT]
-    lines += [f"- {item}" for item in picked] or ["- Отчёт ревью без пунктов: читать целиком."]
-    lines += [
-        "",
-        "ЧТО СДЕЛАТЬ",
-        "- Правится только план: замысел, шаги, файлы, гейты, стоп-сигналы.",
-        "- Правится только то, что названо в находках: план не переписывается целиком,",
-        "  номера строк в коде и суммы тестов не пересчитываются, если находка не об этом.",
-        f"- Находка закрывается минимальной правкой: рост версии плана — не больше "
-        f"{limits['percent']}%",
-        f"  и не больше {limits['chars_per_finding']} символов на закрытую находку.",
-        "- Пояснения для ревьюера в план не писать: их место — отчёт карточки и журнал.",
-        "- Рост сверх лимита останавливает конвейер стоп-сигналом `max_plan_growth`:",
-        "  решает владелец.",
-        "- Разведка остаётся учтённой: раздел «## Разведка» и отметка правок на месте.",
-        "- Код шагов в этой карточке не пишется и не правится.",
-        "- После правки ревью повторится само; когда круги правок исчерпаны, отказ",
-        "  останавливает цикл и уходит владельцу с разбором.",
-        "",
-        "ЗАКРЫТИЕ",
-        "- Результат карточки — первая строка `Итог: …` и перечень правок с адресами.",
-    ]
-    return "\n".join(lines)
-
-
-def scout_fix_card_body(p: Paths, ctx: dict, round_no: int) -> str:
-    """Тело карточки правки плана по разведке (0.20.0): что именно не так и как чинить.
-
-    Карточка правит только план: разведка проведена, но план её не учёл, поэтому
-    `plan_cycle.check_plan` вернул FAIL по P1-P4 и ревью плана не заказывается.
-    """
-    plan_id = p.plan_id
-    plan_rel = ctx.get("plan_rel") or p.cfg.rel(Path(p.plan_file))
-    artifact_rel = ctx.get("scout_artifact_rel") or p.cfg.rel(scout_artifact(p))
-    fails = [row for row in (ctx.get("plan_checks") or []) if row[0] == "FAIL"]
-    takes = ctx.get("plan_take_candidates") or ()
-    lines = [
-        f"# Правка плана {plan_id} по разведке (круг {round_no})",
-        "",
-        "Разведка проведена, а план её не учёл: пока `plan_cycle.check_plan` возвращает",
-        f"FAIL по P1-P4, ревью плана не заказывается. План: `{plan_rel}`.",
-        f"Артефакт разведки: `{artifact_rel}` — читать целиком, это источник правок.",
-        "",
-        "ПРОВАЛЕННЫЕ ПРОВЕРКИ (P1-P4)",
-    ]
-    lines += [f"- {code}: {message}" for _level, code, message in fails] or [
-        "- проверки P1-P4 находок не дали — причину читать в причине решения стража"]
-    lines += [
-        "",
-        "ЧТО СДЕЛАТЬ",
-        "1. Вписать в раздел «## Разведка» строку `Правки по разведке: N`, где N — сколько",
-        "   правок внесено по разведке (`0` — правок нет, но разведка учтена): без отметки",
-        "   правка не оформлена (проверка P3).",
-    ]
-    if takes and any(code == "P2" for _level, code, _msg in fails):
-        lines += [
-            "2. Для каждого кандидата с вердиктом «берём» добавить шаг, в заголовке которого",
-            "   есть «Интеграц…»: `### S<n>. Интеграция <кандидат>`. Кандидаты «берём»: "
-            + ", ".join(f"`{name}`" for name in takes) + ".",
-        ]
-    elif takes:
-        # P2 проходит: шаг интеграции в плане уже есть. Второй не заказываем — иначе
-        # карточка нарушила бы собственные границы («шаги работ не трогаются»).
-        lines += [
-            "2. Шаг интеграции по кандидатам «берём» уже есть: "
-            f"`{ctx.get('plan_integration_step') or 'см. раздел «Шаги»'}` — проверка P2 "
-            "проходит, состав и порядок шагов не менять.",
-        ]
-    else:
-        lines += [
-            "2. Кандидатов с вердиктом «берём» в разделе нет — шаг интеграции не нужен.",
-        ]
-    lines += [
-        "3. Ссылка раздела «## Разведка» обязана указывать на артефакт ЭТОГО плана:",
-        f"   `{artifact_rel}`. Ссылка на артефакт другого плана — находка P4: тогда",
-        "   разведка проверялась по чужому файлу.",
-        "",
-        "ГРАНИЦЫ",
-        f"- Правится только файл плана `{plan_rel}`: замысел, шаги, ссылка, отметка.",
-        "- Код, шаги работ (их состав и порядок) и утверждение не трогаются.",
-        "- Утверждение обновляет владелец: после правки страж попросит",
-        f"  `hermes pipeline plan --accept {plan_id}` — сам он его не пишет и не подделывает.",
-        "- Коммит не делается: правку плана коммитит владелец или шаг после утверждения.",
-        "",
-        "ЗАКРЫТИЕ",
-        "- Результат карточки — первая строка `Итог: …` и перечень правок с адресами.",
-    ]
-    return "\n".join(lines)
-
-
-def prompt_order_body(p: Paths, step: dict) -> str:
-    """Тело карточки промптеру: заказ постановки, без которой шаг не начинается."""
-    plan_rel = p.cfg.rel(Path(p.plan_file))
-    step_id = step["id"]
-    files = ", ".join(f"`{f}`" for f in (step.get("files") or [])) or "—"
-    gates = "; ".join(f"`{g}`" for g in (step.get("gates") or [])) or "—"
-    return "\n".join([
-        f"ПОСТАНОВКА ШАГА {step_id} ПЛАНА {p.plan_id} — {step['title']}",
-        "",
-        f"Ты — роль `{p.cfg.prompter}`. Шаг не начинается, пока нет постановки.",
-        "Задача — написать постановку и довести гейт формы до PASS.",
-        "",
-        "КОНТРАКТ ШАГА (из сборщика шагов, не менять):",
-        f"- План и раздел: `{plan_rel}` §{step_id}",
-        f"- Цель: {step.get('goal', '')}",
-        f"- Файлы: {files}",
-        f"- Гейты: {gates}",
-        f"- Готово = {step.get('dod', '')}",
-        "",
-        "ЧТО СДЕЛАТЬ:",
-        f"1. Прочитать §{step_id} плана и фактическое состояние кода (файлы выше, `git log -3 -- <файлы>`).",
-        "2. Написать постановку по блокам шаблона (роль и цель; контекст с адресами-символами;",
-        "   границы; задачи; как проверить; стоп-сигналы; формат отчёта; вопросы; ревью).",
-        "3. В шапку постановки добавить строку `recon_commit:` с полным sha HEAD, на котором снят",
-        "   recon (рядом с датой, ветвью и HEAD): по ней страж отличает свежую постановку",
-        "   от устаревшей и не гоняет лишнее ревью.",
-        "4. Раздел «Состояние на момент постановки»: что уже сделано, чего не хватает до «Готово =».",
-        "5. Гейт: `python .pipeline/check_task_prompt.py <файл>` → `ИТОГ: PASS`.",
-        "6. Коммит и пуш ТОЛЬКО файла постановки, затем kanban_complete: путь, результат гейта, sha.",
-        "",
-        "ЗАПРЕТЫ: не править код приложения, не запускать тесты и сборки, не менять план,",
-        "не коммитить чужие файлы (`git add` перечислением, не `-A`).",
-    ])
-
-
 # Служебная строка «реестр шага не читается»: одна и та же в блоке карточки (13-S2, §4.7)
 # и в строках реестра — второй формулировки причины не вводим.
 STEP_FINDINGS_UNREADABLE = "- реестр находок шага не читается: "
-
-
-def _step_registry_line(item: dict) -> str:
-    """Строка реестра шага для карточек: ведущий код и название перед текстом (D5, S4).
-
-    Код печатается один раз и одним местом: строку реестра строит эта функция, её же зовут
-    `step_registry_lines`, `open_step_findings_lines` и блок карточки правок. Строка без кода
-    печатается дословно как до S4 — префикс `- F1 (блокирующая): ` не меняется.
-    """
-    text = str(item.get("text") or "")
-    code = registry.finding_code(text)
-    head = f"{code} «{registry.finding_code_title(code)}» — " if code else ""
-    body = registry.finding_text(text) if code else text
-    return f"- {item.get('id')} ({item.get('kind')}): {head}{body} → {item.get('action')}"
-
-
-def step_registry_lines(p: Paths, step: dict, only_open: bool = False) -> list[str]:
-    """Строки реестра шага для тела карточки; битый реестр — строкой с причиной (13-S2).
-
-    Читается терпимо, как блок `registry_lines` в `prompt_review_card_body`: сборка тела
-    карточки из-за реестра не падает (живой стоп на нём ставит решение). Файла нет — одна
-    служебная строка: реестр заводит страж на первом круге правок. `only_open=True` —
-    только статус `открыто`: карточке правок нужны ровно те строки, которые она закрывает.
-    """
-    path = step_findings_path(p, step["id"])
-    try:
-        rows = load_findings(path, STEP_FINDINGS_HEADER, STEP_FINDINGS_KEYS,
-                             kinds=STEP_FINDING_KINDS)
-    except (GateError, OSError, ValueError) as exc:
-        return [f"{STEP_FINDINGS_UNREADABLE}{exc}"]
-    if not path.is_file():
-        return ["- реестра ещё нет: первая находка создаёт файл с шапкой выше."]
-    if only_open:
-        rows = [item for item in rows if str(item.get("status") or "") == "открыто"]
-    return [_step_registry_line(item) for item in rows]
-
-
-def open_step_findings(ctx: dict) -> list[dict]:
-    """Открытые находки реестра шага: строки со статусом `открыто` в порядке файла.
-
-    Реестра нет — пустой список: решение по несуществующему реестру ничего не держит.
-    """
-    return [item for item in (ctx.get("step_findings") or [])
-            if str(item.get("status") or "") == "открыто"]
-
-
-def closed_step_finding_codes(ctx: dict) -> set[str]:
-    """Коды находок, снятых с держания шага: `закрыто` и `принято` (план 23, S2).
-
-    Реестр — тот же носитель статуса, что и у решения `_step_registry_decision`, поэтому
-    второго правила «что значит закрыто» здесь нет. Кода находки два источника (план 23,
-    S1, Д4): ведущий код в тексте строки, а если его нет — ID строки (`F3` → `F03`) вторым
-    аргументом `registry.finding_code`. ID передаёт только эта функция; печать строки
-    карточки (`_step_registry_line`) и статус новой строки из отчёта (`step_finding_rows`)
-    зовут `registry.finding_code` с одним аргументом — ID там был бы номером строки, а не
-    авторским кодом ревьюера.
-
-    Снимают держание два слова словаря (`registry.FINDING_RELEASING_STATUSES`), и оба —
-    решение человека, а не автоматика:
-
-    - `закрыто` — утверждение о факте правки (13-S2), работает на любом классе находки;
-    - `принято` — находка сознательно оставлена: причина, автор и дата записаны в строку
-      (план 23, S2). Без второго слова закрыть честно было нечем: `не блокирует` код НЕ
-      снимает (правило 9-S3, регресс 17-S10), а `закрыто` на оставленной находке было бы
-      ложью, и круг правок уходил впустую.
-
-    Исключение одно: блокирующую не принимают (допущение 3 плана 23). Статус `принято`
-    код строки класса `блокирующая` не снимает — реестр правят и руками, а ручная правка
-    не должна открывать дорогу принятию мимо решения плана. `закрыто` снимает код и такой
-    строки, как снимало до этого шага: иначе APPROVE с уже закрытой находкой `F01` встал
-    бы стопом владельцу (план 19, шаг S1, 05.12.2026).
-    """
-    closed: set[str] = set()
-    blocking = STEP_FINDING_KINDS[0]
-    for item in (ctx.get("step_findings") or []):
-        if not isinstance(item, dict):
-            continue
-        status = str(item.get("status") or "")
-        if status not in registry.FINDING_RELEASING_STATUSES:
-            continue
-        waived = status == registry.FINDING_RELEASING_STATUSES[1]
-        if waived and str(item.get("kind") or "") == blocking:
-            continue
-        code = registry.finding_code(str(item.get("text") or ""), str(item.get("id") or ""))
-        if code:
-            closed.add(code)
-    return closed
-
-
-def round_cause_of(counts: dict) -> str:
-    """Старший присутствующий класс находки — причина открытого круга (13-S5, §4.2).
-
-    `counts` — счёт по классам (`{"блокирующая": 2, "значимая": 0, ...}`); берётся первый
-    ненулевой в порядке старшинства `FIX_CAUSE_ORDER`. Нет ни одного — пустая строка: метрика
-    пишет такой круг «неизвестно», а не подставляет класс наугад.
-    """
-    for cause in FIX_CAUSE_ORDER:
-        if int(counts.get(cause) or 0) > 0:
-            return cause
-    return ""
-
-
-def open_step_findings_lines(p: Paths, step: dict) -> list[str]:
-    """Только строки находок реестра шага — без служебных («реестра ещё нет», ошибка)."""
-    return [line for line in step_registry_lines(p, step, only_open=True)
-            if line.startswith("- F")]
-
-
-def step_findings_block(p: Paths, step: dict) -> list[str]:
-    """Блок открытых находок реестра шага для карточки правок и комментария (13-S2, §4.7).
-
-    Нет реестра или открытых строк нет — пустой список: тело карточки без реестра обязано
-    остаться дословно прежним (на этом стоят `test_comments` и `test_prompt_fix_card`).
-    Реестр не читается — блоком идёт одна служебная строка с причиной (§4.7): молча
-    пропущенная ошибка читалась бы исполнителем как «открытых находок нет».
-    """
-    lines = step_registry_lines(p, step, only_open=True)
-    open_lines = [line for line in lines if line.startswith("- F")]
-    if not open_lines:
-        unreadable = [line for line in lines if line.startswith(STEP_FINDINGS_UNREADABLE)]
-        return [unreadable[0], ""] if unreadable else []
-    header = findings_table([], STEP_FINDINGS_HEADER, STEP_FINDINGS_KEYS)[0]
-    return [
-        "ОТКРЫТЫЕ НАХОДКИ РЕЕСТРА ШАГА (круг закрывает только их)",
-        f"- Реестр: `{step_findings_rel(p, step['id'])}`; шапка: `{header}`.",
-        *open_lines,
-        "",
-    ]
-
-
-def _step_fix_verdict_line(open_lines: list[str] | None, report_verdict: str,
-                           report_rel: str) -> str:
-    """Первая строка карточки правок шага: почему круг открыт — по реестру, а не по отчёту.
-
-    С шага 13-S2 круг правок открывает и открытая строка реестра — в том числе при
-    `APPROVE` в отчёте. Прежняя фраза «Ревьюер вернул REQUEST_CHANGES» в этом случае
-    врала исполнителю: он видел в отчёте `APPROVE`, решал, что карточка от прошлого
-    круга, и не правил ничего. Открытых строк нет — прежняя фраза дословно.
-    """
-    if open_lines:
-        return (f"Реестр находок шага держит {len(open_lines)} открытых находок "
-                f"(отчёт: {report_verdict or '—'}). Отчёт: `{report_rel}`.")
-    return f"Ревьюер вернул REQUEST_CHANGES. Отчёт: `{report_rel}`."
-
-
-def review_card_body(p: Paths, step: dict, attempt: int, report_rel: str,
-                     prompt: str | None = None, runs: dict | None = None) -> str:
-    plan_id = p.plan_id
-    plan_rel = p.cfg.rel(Path(p.plan_file))
-    if prompt:
-        prompt_block = [
-            "СВЕРКА С ПОСТАНОВКОЙ (обязательный раздел отчёта)",
-            f"- Постановка шага: `{prompt}` — прочитать её целиком.",
-            "- Сверить итог по трём разрезам: «Что сделать» (каждый пункт — выполнен/нет, с file:line),",
-            "  «Границы» (запрещённое — проверить, что НЕ сделано), «Формат отчёта».",
-            "- Выполненное СВЕРХ постановки — находка (расширение объёма), а не плюс;",
-            "  расхождение постановки с планом/кодом — отдельная находка с указанием, что верно.",
-        ]
-        if str(step.get("risk") or "").lower() == "high":
-            prompt_block += [
-                "- У шага пометка «Риск: high»: сверить сделанное с блоком «Спека» постановки.",
-                "  Расхождение со спекой (сделано не то или не всё) — блокирующая находка;",
-                "  стилистические замечания по-прежнему не блокируют.",
-            ]
-    else:
-        prompt_block = [
-            "СВЕРКА С ПОСТАНОВКОЙ (обязательный раздел отчёта)",
-            "- Постановки шага в каталоге промтов НЕТ — зафиксировать это находкой",
-            "  («шаг исполнен без постановки») и ревьюить только по §шага плана.",
-        ]
-    # Прогоны шага (план 9, S2): строка стража в карточке ревью — то же доказательство,
-    # что в журнале и в уведомлении. Ревьюер видит, что прогон уже прогнан, и сверяет СВОИМ
-    # прогоном гейта: расхождение двух доказательств — находка, а не повод закрыть шаг.
-    runs_block = []
-    counter = runs_counter(runs) if runs else ""
-    if counter:
-        proof_rel = p.cfg.rel(runs_proof_path(p, step["id"],
-                                              str(runs.get("sha") or "")))
-        runs_block = [
-            "",
-            "ПРОГОНЫ ШАГА (исполнил страж до ревью)",
-            f"- {counter}",
-            f"- Доказательство: `{proof_rel}` (sha `{runs.get('sha') or '—'}`)",
-            "- Свой прогон гейта обязателен и идёт отдельно: если он красный, а строка стража",
-            "  зелёная (или наоборот) — это находка про расхождение доказательств, а не",
-            "  повод закрыть шаг по одной из двух строк.",
-        ]
-    return "\n".join([
-        f"РЕВЬЮ ШАГА {step['id']} плана {plan_id} — {step['title']} (круг {attempt})",
-        "",
-        f"Отчёт писать в: `{report_rel}` (перезаписать, если файл есть).",
-        "",
-        f"Источники — РОВНО два (роль `{p.cfg.reviewer}`): (1) раздел шага в плане",
-        f"`{plan_rel}` §{step['id']}; (2) код — `git show` коммита шага, сами файлы, тесты.",
-        "Отчёт исполнителя и его транскрипт — НЕ доказательство.",
-        "",
-        *prompt_block,
-        *runs_block,
-        "",
-        *package_block_lines(package_for_card(p, step), "ПАКЕТ ШАГА (тот же вход)"),
-        "",
-        "РЕЕСТР НАХОДОК ШАГА (обязательно)",
-        f"- Файл: `{step_findings_rel(p, step['id'])}`; шапка таблицы — "
-        f"`{findings_table([], STEP_FINDINGS_HEADER, STEP_FINDINGS_KEYS)[0]}`.",
-        "- Код находки — ведущий `F01`…`F09` из словаря (`registry.py#ANCHOR:коды_находок`):",
-        "  блокирующая находка без кода открытой строкой не становится и шаг не держит.",
-        "- Блокирует вердикт только статус `открыто`: `закрыто` и `не блокирует` шаг не держат.",
-        "- Открытый ID закрывается фактом в колонке «Что сделать»: "
-        "`Закрыто: адрес-символ или sha правки`.",
-        "- Закрытая находка повторно не поднимается: круга она не даёт.",
-        f"- Новая тема вне контракта шага — строка в реестр плана (`{plan_findings_rel(p)}`)",
-        "  со статусом `не блокирует`; круга правок она не открывает.",
-        "- Судят открытые строки и дифф правок: открытая строка держит шаг сильнее вердикта",
-        "  отчёта, APPROVE с открытой строкой шаг не закроет.",
-        "- Объём шага страж назовёт сам в строке журнала при закрытии (`объём: N файлов "
-        "(вне постановки: k)`); F01 заводится только по файлам вне объявленных и вне белого",
-        "  списка D7 (`gate.py::step_file_offenders`), а по объёму — не заводить.",
-        "РЕЕСТР СЕЙЧАС",
-        *step_registry_lines(p, step),
-        "",
-        *machine_code_block(p, step, report_rel),
-        "",
-        "Гейты шага (прогнать САМОСТОЯТЕЛЬНО, свои цифры):",
-        *[f"- {g}" for g in step.get("gates") or []],
-        "",
-        f"Готово = {step.get('dod', '')}",
-        "",
-        "ОБЯЗАТЕЛЬНЫЙ ФОРМАТ ОТЧЁТА",
-        f"- Файл `{report_rel}` содержит РОВНО ОДНУ строку вердикта (заголовок допустим):",
-        "  `## ВЕРДИКТ: APPROVE` либо `## ВЕРДИКТ: REQUEST_CHANGES`.",
-        "  Две строки вердикта или цитата чужого вердикта = страж остановит конвейер (AMBIGUOUS).",
-        "- Первая строка блока «Объект ревью» — коммит шага в обратных кавычках:",
-        "  Объект ревью: коммит `<sha>`. Без него стражу нечего сверять.",
-        "- Разбор каждого пункта «Готово =» с file:line и свои прогоны с цифрами.",
-        "(а) Раздел «Находки»: каждый пункт начинается меткой класса в квадратных скобках — [блокирующая], [значимая], [стилистическая]; у блокирующей допустима подметка через дробь ([блокирующая/тест-недетерминирован]).",
-        "(б) Блок «Классы находок» со счётом по трём классам: блокирующих N, значимых N, стилистических N — без счёта стражу не с чем сверять вердикт.",
-        "(в) Вердикт обязан совпадать с классами: есть блокирующая — REQUEST_CHANGES, нет — APPROVE. REQUEST_CHANGES без блокирующих закрывает шаг с замечаниями (они уходят в реестр находок плана), а отчёт без меток классов — ошибка формата: круг правок не заказывается, шаг остаётся открытым.",
-        "",
-        "ЗАПРЕТЫ: не править код, не коммитить, не пушить, не запускать полный набор тестов,",
-        "не трогать данные приложения. Ревьюер выносит суждение — исправляет исполнитель.",
-        "",
-        "Закрыть карточку через kanban_complete: вердикт одной строкой + путь отчёта.",
-    ])
-
-
-def prompt_review_card_body(p: Paths, step: dict, report_rel: str,
-                            prompt: str | None, round_no: int = 1) -> str:
-    """Тело карточки ревью постановки: постановка против текущего HEAD (правило 3).
-
-    С шага 12-S2 тело несёт реестр находок постановки (`prompt_findings_rel`) целиком —
-    путь, правило блокирования и таблицу: закрыть все открытые ID можно, только если они
-    перед глазами. Файл читается терпимо: битый реестр печатается строкой с причиной, а не
-    роняет сборку тела (живой стоп на нём ставит решение).
-    """
-    plan_id = p.plan_id
-    plan_rel = p.cfg.rel(Path(p.plan_file))
-    prompt_line = f"`{prompt}`" if prompt else "— (файл постановки не найден)"
-    recon = prompt_recon(Path(p.repo) / prompt) if prompt else None
-    head = head_commit(p) or "—"
-    findings_path = prompt_findings_path(p, step["id"])
-    try:
-        rows = findings_table(prompt_findings_status(
-                                  load_findings(findings_path, PROMPT_FINDINGS_HEADER,
-                                                PROMPT_FINDINGS_KEYS)),
-                              PROMPT_FINDINGS_HEADER, PROMPT_FINDINGS_KEYS)
-        # Файл с одной шапкой значит «находок пока нет», а не «реестра ещё нет».
-        registry_lines = rows if findings_path.is_file() else [
-            "- реестра ещё нет: первая находка создаёт файл с шапкой выше."]
-    except (GateError, OSError, ValueError) as exc:
-        registry_lines = [f"- реестр находок постановки не читается: {exc}"]
-    return "\n".join([
-        f"РЕВЬЮ ПОСТАНОВКИ ШАГА {step['id']} плана {plan_id} — {step['title']}",
-        "",
-        f"Отчёт писать в: `{report_rel}` (перезаписать, если файл есть).",
-        "",
-        f"Постановка: {prompt_line}",
-        f"Снята на: recon_commit `{recon or '—'}`; текущий HEAD: `{head}`.",
-        *([f"Постановка переписана после REQUEST_CHANGES (круг {round_no}) — проверь, что",
-           "находки прошлого отчёта закрыты и что правка не принесла новых расхождений."]
-          if round_no > 1 else
-          ["Постановка старше кода: проверить, не разъехалась ли она с фактом.",
-           "Файлы уже существуют, поведение уже сделано, гейты не совпадают с реальными —",
-           "это находки, а не повод согласиться «на глаз»."]),
-        "",
-        "ИСТОЧНИКИ — РОВНО ТРИ: (1) постановка; (2) раздел шага в плане",
-        f"`{plan_rel}` §{step['id']}; (3) код — `git show`, файлы и тесты на HEAD.",
-        "Отчёт исполнителя и его транскрипт — НЕ доказательство.",
-        "",
-        "ЧТО ПРОВЕРИТЬ",
-        "- Символы и команды из постановки находятся в коде на HEAD. Несуществующий символ —",
-        "  блокирующая находка; сдвиг строки находкой не считается.",
-        "- Имена символов, ключей конфига и тестов не выдуманы: находятся по команде из",
-        "  постановки.",
-        "- «Готово =» и гейты постановки не противоречат разделу шага в плане.",
-        "- Объём и запреты на месте: постановка не расширяет шаг и не разрешает запрещённое.",
-        "- Стоп-сигналы не обходятся формулировками («уточнить», «при необходимости»).",
-        "- Блок «Ревью» требует вердикта роли `reviewer`, а не самопроверки исполнителя.",
-        "- Расхождение постановки с планом или кодом — находка с указанием, что верно.",
-        "",
-        "РЕЕСТР НАХОДОК ПОСТАНОВКИ (обязательно)",
-        f"- Файл: `{prompt_findings_rel(p, step['id'])}`; шапка таблицы — "
-        f"`{findings_table([], PROMPT_FINDINGS_HEADER, PROMPT_FINDINGS_KEYS)[0]}`.",
-        "- Статус выводится стражем из класса, а не ставится подписью: `замысел`,",
-        "  `двусмысленность`, `гейт-исполнение` держат старт шага; `формат-стража` и `стиль`",
-        "  нет. `закрыто` ставится только с фактом правки.",
-        "- Находка класса `двусмысленность` обязана назвать ДВА чтения и наблюдаемую разницу:",
-        "  что разойдётся в коде или тесте. Разницы нет — это `стиль`, и шаг он не держит:",
-        "  рассуждение о формулировке не повод для круга правок постановки.",
-        "- Находка «постановка не говорит, в какой ветви вставлять код» — тоже `стиль`:",
-        "  постановка задаёт поведение и приёмку, место вставки выбирает исполнитель, если",
-        "  гейты зелены. Сверять надо расхождение с планом и кодом, а не наличие инструкции.",
-        "- Открытые ID закрыть фактом или подтвердить статус, новые находки добавлять строками",
-        "  с новым F-N. Закрытые повторно не поднимаются.",
-        "- `закрыто` — только с фактом: адрес-символ (`файл.py::символ`) в действующей",
-        "  редакции постановки либо sha коммита круга правок. Запись `закрыто` без факта —",
-        "  дефект ревьюера.",
-        "- Реестр переживает переписывание постановки: статусы `закрыто`/`не блокирует` остаются,",
-        "  новая находка встаёт со следующим ID, нумерация F-N сквозная по шагу.",
-        "- Отсутствие в отчёте строки `recon_commit:` — находка `не блокирует` (шаг стартует),",
-        "  а не повод остановить конвейер.",
-        "",
-        "РЕЕСТР СЕЙЧАС",
-        *registry_lines,
-        "",
-        "ОБЯЗАТЕЛЬНЫЙ ФОРМАТ ОТЧЁТА",
-        f"- Файл `{report_rel}` содержит РОВНО ОДНУ строку вердикта (заголовок допустим):",
-        "  `## ВЕРДИКТ: APPROVE` либо `## ВЕРДИКТ: REQUEST_CHANGES`.",
-        "  Две строки вердикта или цитата чужого вердикта = страж остановит конвейер (AMBIGUOUS).",
-        "- В ревью постановки вердикт ставится по реестру находок: отчёт остаётся разбором и",
-        "  перечнем находок, а старт шага решает закрытый реестр.",
-        f"- Первая строка отчёта — отметка версии: `recon_commit: {recon or '<sha постановки>'}`;",
-        "  тот же sha, что в шапке постановки. Другой sha — страж закажет пересборку постановки",
-        "  и повторное ревью.",
-        "",
-        "ЗАПРЕТЫ: не править постановку и код, не коммитить, не пушить, не запускать тесты.",
-        f"Постановку после REQUEST_CHANGES переписывает роль `{p.cfg.prompter}`, не ревьюер.",
-        "",
-        "Закрыть карточку через kanban_complete: вердикт одной строкой + путь отчёта.",
-    ])
-
-
-def _prompt_fix_verdict_line(findings: list[str] | None, report_verdict: str,
-                             report_rel: str) -> str:
-    """Первая строка карточки правок: почему круг открыт — по действующему вердикту.
-
-    С шага 12-S2 круг правок открывает не только отчёт `REQUEST_CHANGES`: реестр с открытой
-    находкой держит постановку и при отчёте `APPROVE`. Текст «ревью вернуло REQUEST_CHANGES»
-    в этом случае врал исполнителю — он видел в отчёте `APPROVE`, решал, что карточка от
-    прошлого круга, и не правил ничего (правило «0 закрытых» давало owner-стоп). Без
-    действующего вердикта (прямой вызов) строка прежняя.
-    """
-    if report_verdict in ("APPROVE", "REQUEST_CHANGES"):
-        return (f"Реестр находок постановки держит {len(findings or [])} открытых находок "
-                f"(отчёт: {report_verdict}). Отчёт: `{report_rel}`.")
-    return f"Ревью постановки вернуло REQUEST_CHANGES. Отчёт: `{report_rel}`."
-
-
-def _prompt_spec_section(spec: list[str], limit: int, round_no: int) -> list[str]:
-    """Блок «спека не готова» для карточки правок high-шага (8-S2B).
-
-    Спека — часть роли постановщика (D7): здесь названы недостатки формы (C7) и что в них
-    дописать, чтобы исполнитель правил постановку, а не выяснял гейт заново.
-    """
-    round_text = f"круг {round_no} из {limit}" if limit else f"круг {round_no}"
-    return [
-        "",
-        f"СПЕКА НЕ ГОТОВА ({round_text}) — у шага пометка «Риск: high» "
-        f"и режим `risk_gate: spec`:",
-        *[f"- {item}" for item in spec],
-        "Дописать в блок «Спека» (шаблон — `.pipeline/task-prompt.md`):",
-        "- «Замысел» — что появляется в репозитории и что мешает это получить сейчас;",
-        "- «Границы» — что входит и что не входит в шаг;",
-        "- «Критерии готовности» — проверяемые пункты «команда → значение»;",
-        "- «Риски» — что может сломаться и на что смотреть в диффе.",
-        "- Тело блока — не меньше 600 символов; подразделы ищутся по смыслу названия.",
-        "- Без блока «Спека» гейт не пройдёт, а шаг не начнётся: команда гейта — в списке",
-        "  «ЧТО ДЕЛАТЬ» выше, она спрашивает спеку (`--risk high`).",
-    ]
-
-
-def prompt_fix_card_body(p: Paths, step: dict, round_no: int, report_rel: str,
-                         findings: list[str] | None = None,
-                         max_rounds: int = 0, report_verdict: str = "",
-                         spec: list[str] | None = None) -> str:
-    """Тело карточки «переписать постановку»: закрыть находки ревью, код не трогать.
-
-    *findings* — открытые ID реестра находок постановки (шаг 12-S2): реестр говорит, что
-    осталось, отчёт — что не так, поэтому блокирующие пункты отчёта не заменяются, а
-    дополняются списком реестра. *max_rounds* — предел кругов правок проекта: по нему
-    исполнитель видит, сколько попыток осталось («круг N из M»), а не «круг N» в каждой
-    карточке. Умолчание `0` сохраняет прежний вид строки. *report_verdict* — вердикт отчёта
-    ревью: по нему первая строка карточки говорит правду и при отчёте `APPROVE`, где
-    постановку держит открытая находка реестра. *spec* — пункты C7 «спека не готова»
-    (8-S2B): с ними круг открыт риск-гейтом, а не ревью, поэтому вместо находок ревью
-    карточка несёт раздел «СПЕКА НЕ ГОТОВА» и что дописать в блок «Спека».
-    """
-    sid = step["id"]
-    plan_id = p.plan_id
-    plan_rel = p.cfg.rel(Path(p.plan_file))
-    prompt_path = prompt_rel(p, sid) or ""
-    head = head_commit(p) or "—"
-    recon = prompt_recon(Path(p.repo) / prompt_path) if prompt_path else None
-    limit = f" из {max_rounds}" if max_rounds else ""
-    spec_items = [str(item) for item in (spec or []) if str(item)]
-    # Гейт круга правок у high-шага проверяет и спеку (F6 ревью 8-S2B): флаг привязан к
-    # пометке шага и режиму, а не к непустому `spec` — обычный круг правок и пересборка
-    # пишут постановку с нуля так же, и «PASS 8/8» без флага спеку не спрашивает.
-    # Вторая такая же строка в карточке не печатается: команда одна.
-    gate_cmd = _prompt_gate_cmd(p, step, prompt_path)
-    head_line = (f"ПОСТАНОВКУ ШАГА {sid} плана {plan_id} ПЕРЕПИСАТЬ — {step['title']} "
-                 f"(круг {round_no}{limit})")
-    if spec_items:
-        head_line += " — спека high-шага"
-    lines = [
-        head_line,
-        "",
-        (f"Спека high-шага не готова (замечаний: {len(spec_items)}). "
-         f"Отчёт ревью постановки, если он есть: `{report_rel}`."
-         if spec_items else _prompt_fix_verdict_line(findings, report_verdict, report_rel)),
-        f"Постановка: `{prompt_path}` (recon_commit `{recon or '—'}`, текущий HEAD `{head}`).",
-        f"Контракт шага — `{plan_rel}` §{sid}.",
-        "",
-        "ЧТО ДЕЛАТЬ",
-    ]
-    if spec_items:
-        # Круг открыт формой постановки, а не отчётом ревью (правки по ревью 8-S2B, круг 2):
-        # первое действие — недостающий блок «Спека», а отчёт «прочитать целиком» уводил бы
-        # исполнителя в отчёт, которого может не быть. Раздел «СПЕКА НЕ ГОТОВА» печатается
-        # сразу за списком, до «ЗАПРЕТОВ»: что дописать, читают прежде, чем чего нельзя.
-        lines += [
-            "- Дописать в постановку блок «Спека» — по разделу «СПЕКА НЕ ГОТОВА» ниже.",
-            "- Готовые разделы постановки не переписывать: правка — спека, а не новый документ.",
-            "- Сверить факты с текущим HEAD: символы и команды поиска, числа тестов, пути.",
-            f"- Обновить в шапке `recon_commit:` на текущий HEAD (`{head}`).",
-            f"- Прогнать `{gate_cmd}` → PASS 8/8.",
-            "- Коммит и пуш ТОЛЬКО файла постановки, сообщение на русском.",
-            *_prompt_spec_section(spec_items, max_rounds or 0, round_no),
-        ]
-    else:
-        lines += [
-            "- Прочитать отчёт целиком и закрыть КАЖДУЮ блокирующую находку правкой постановки.",
-            "- Значимые находки — по существу, а не косметикой; «уточнить» и «при необходимости» не годятся.",
-            "- Сверить факты с текущим HEAD: символы и команды поиска, числа тестов, пути.",
-            "- Решения D-блока не пересматривать; если находка требует иного — назвать цену.",
-            f"- Обновить в шапке `recon_commit:` на текущий HEAD (`{head}`).",
-            f"- Прогнать `{gate_cmd}` → PASS 8/8.",
-            "- Коммит и пуш ТОЛЬКО файла постановки, сообщение на русском.",
-        ]
-    lines += [
-        "",
-        "СВИП КЛАССА — почему правка прошлого круга рождала находку следующего",
-        "- Закрывать находку не в одной строке, а во всём классе: назвать класс дефекта",
-        "  (правило, приём теста, изоляция окружения, ожидаемая форма значения) и найти",
-        "  `search_files` все места постановки, где он встречается; править одним проходом.",
-        "- Вводишь правило в одном тесте — применять его к каждому тесту, где оно нужно,",
-        "  и перечислить эти тесты; оставить одно место из списка нельзя.",
-        "- После правки пройти документ целиком, а не диффом: числа тестов, адреса-символы,",
-        "  пары «вход → исход», ожидаемые типы в соседних разделах не должны разойтись.",
-        "- В отчёте карточки: находка → класс → где ещё нашёл → что стало. Место, оставленное",
-        "  как есть, объяснить одной фразой — почему правило там не нужно.",
-        "",
-        "ЗАПРЕТЫ",
-        "- Не менять код, тесты, план и журнал; «ЗАКРЫТ» не ставить.",
-        "- Не расширять объём шага и не смягчать гейты.",
-        "",
-    ]
-    if spec_items:
-        return "\n".join(lines + ["ЗАВЕРШЕНИЕ",
-                                  "kanban_complete: что дописано в спеку (по замечаниям), "
-                                  "вывод проверки постановки, sha коммита.",
-                                  "Следующий круг ревью постановки ставит страж — "
-                                  "ревью сам не заказывай."])
-    blocking = _blocking_findings(Path(p.repo) / report_rel, FINDINGS_LIMIT)
-    if blocking:
-        lines.append("БЛОКИРУЮЩИЕ НАХОДКИ — закрыть полностью, ответить на каждую:")
-        lines += [f"{num}. {finding}" for num, finding in enumerate(blocking, 1)]
-    else:
-        others = _review_findings(Path(p.repo) / report_rel, 5)
-        lines.append("Блокирующих пометок в отчёте нет — замечания ревьюера:")
-        lines += [f"{num}. {finding}" for num, finding in enumerate(others, 1)] or ["- (отчёт пуст)"]
-    registry = list(findings or [])
-    if registry:
-        # Реестр — источник вердикта (12-S2): без его открытых ID правка закроет только то,
-        # что назвал отчёт, и реестр останется открытым на новый круг.
-        lines += ["", "ОТКРЫТЫЕ НАХОДКИ РЕЕСТРА — закрыть полностью, ответить на каждую:",
-                  *[f"- {item}" for item in registry]]
-    lines += [
-        "",
-        "ЗАВЕРШЕНИЕ",
-        "kanban_complete: какие находки закрыты (по номерам), вывод проверки постановки, sha коммита.",
-        "Следующий круг ревью постановки ставит страж — ревью сам не заказывай.",
-    ]
-    return "\n".join(lines)
-
-
-def _short_hash(value: str | None) -> str:
-    """Первые 8 знаков sha256 для карточки; литерал `absent` остаётся словом."""
-    text = str(value or "")
-    if not text or text == INPUT_ABSENT:
-        return INPUT_ABSENT
-    return text[:8]
-
-
-def prompt_stale_card_body(p: Paths, step: dict, decision: dict, report_rel: str) -> str:
-    """Тело карточки «пересобрать протухшую постановку»: почему протухла и что делать.
-
-    Всё печатаемое берётся из решения и `Paths`: в состояние функция не смотрит, поэтому её
-    можно звать в тесте руками. Отпечаток показывается агрегатом (12 знаков) плюс пофайловым
-    перечнем: `sha256` целиком человеку и агенту ничего не даёт, а перечень называет, что
-    именно изменилось.
-    """
-    sid = step["id"]
-    plan_id = p.plan_id
-    plan_rel = p.cfg.rel(Path(p.plan_file))
-    prompt_path = prompt_rel(p, sid) or ""
-    head = head_commit(p) or "—"
-    rebuild = int(decision.get("rebuild") or 1)
-    limit = int(decision.get("limit") or 0)
-    fp = str(decision.get("fp") or "")
-    changed = decision.get("changed") or {}
-    lines = [
-        f"ПЕРЕСОБРАТЬ ПРОТУХШУЮ ПОСТАНОВКУ ШАГА {sid} плана {plan_id} — "
-        f"{step['title']} (пересборка {rebuild} из {limit})",
-        "",
-        f"Постановка: `{prompt_path}`. Контракт шага — `{plan_rel}` §{sid}.",
-        f"Отчёт прошлого ревью: `{report_rel}`.",
-        "",
-        "ПОЧЕМУ ПРОТУХЛА",
-        f"- Прошлый recon_commit: `{decision.get('prev_recon') or '—'}`; текущий HEAD: `{head}`.",
-        f"- Причина: {decision.get('reason') or 'расхождение версий'}",
-    ]
-    if fp:
-        lines.append(f"- Отпечаток входа (первые 12 знаков): `{fp[:12]}`")
-    if changed:
-        lines.append("- Изменившиеся входы:")
-        for rel in sorted(changed):
-            was, now = changed[rel]
-            lines.append(f"  - `{rel}`: было {_short_hash(was)}, стало {_short_hash(now)}")
-    elif decision.get("stale_reason") == "stale-recon":
-        lines.append("- Вход не менялся: причина — отметка версии.")
-    else:
-        lines.append("- Опоры нет: признак по отметке.")
-    prev = _resolve_commit(Path(p.repo), decision.get("prev_recon"))
-    commits: list[str] = []
-    if prev:
-        try:
-            res = _run(["git", "log", "--oneline", f"{prev}..HEAD"], Path(p.repo), timeout=60)
-        except (OSError, subprocess.SubprocessError):
-            res = None
-        if res is not None and res.returncode == 0:
-            commits = [line for line in (res.stdout or "").splitlines() if line.strip()]
-    if commits:
-        lines.append("- Коммиты между версиями (не больше 20):")
-        lines += [f"  - {line}" for line in commits[:20]]
-        if len(commits) > 20:
-            lines.append(f"  - … и ещё {len(commits) - 20}")
-    else:
-        lines.append("- Отметка не разрешается в коммит: список коммитов не собрать.")
-    lines += [
-        "",
-        "ЧТО ДЕЛАТЬ",
-        "- Пересобрать постановку от текущего HEAD: символы и команды поиска, числа тестов и",
-        "  гейты должны совпадать с кодом на этом коммите.",
-        f"- Обновить в шапке `recon_commit:` на текущий HEAD (`{head}`).",
-        "- Принятые находки прошлого ревью НЕ переоткрывать: закрытое остаётся закрытым,",
-        "  пересборка возвращает постановку к факту, а не начинает ревью заново.",
-        *(["- У шага «Риск: high» и режим `risk_gate: spec`: постановка обязана нести блок",
-           "  «Спека» (четыре подраздела, не меньше 600 символов) — пересборка пишет его заново."]
-          if _risk_spec_required(p, step) else []),
-        f"- Прогнать `{_prompt_gate_cmd(p, step, prompt_path)}` → `ИТОГ: PASS`.",
-        "",
-        "ЗАПРЕТЫ",
-        "- Не менять код, тесты, план и журнал; «ЗАКРЫТ» не ставить и версию не поднимать.",
-        "- Не расширять объём шага и не смягчать гейты.",
-        "- Ревью постановки заказывает страж: сам его не заказывай.",
-        f"- После пересборки ревью пойдёт кругом {int(decision.get('review_round') or 2)}.",
-        "",
-        "ЗАВЕРШЕНИЕ",
-        "kanban_complete: путь постановки, что пересобрано, новый recon_commit, вывод гейта.",
-    ]
-    return "\n".join(lines)
 
 
 # ───────────── форма ответа исполнителя по номерам реестра шага (13-S4) ─────────────
@@ -5324,351 +3395,6 @@ _ANSWER_PART_RE = re.compile(r"\s+[—–-]\s+")
 
 #: Упоминание реестра плана — замена командному токену для формы «вне объёма шага».
 _PLAN_REGISTRY_RE = re.compile(r"plan-\d+-findings\.md")
-
-
-def _answer_line_ok(fid: str, line: str) -> bool:
-    """Отвечает ли строка за номер `fid` в одной из трёх форм (13-S4, §4.2 правила 2–5)."""
-    match = re.match(rf"^{re.escape(fid)}\s*:\s*(.*)$", line)
-    if not match:
-        return False
-    rest = match.group(1).strip()
-    label = next((form for form in FIX_ANSWER_FORMS if rest.startswith(form)), "")
-    if not label:
-        return False
-    tail = rest[len(label):].strip()
-    parts = [part.strip() for part in _ANSWER_PART_RE.split(tail) if part.strip()]
-    if len(parts) < (1 if label == FIX_ANSWER_FORMS[2] else 2):
-        return False
-    lowered = rest.lower()
-    if any(token in lowered for token in ANSWER_COMMAND_TOKENS):
-        return True
-    return label == FIX_ANSWER_FORMS[2] and bool(_PLAN_REGISTRY_RE.search(rest)
-                                                 or "реестр" in lowered)
-
-
-def fix_answer_problems(open_ids: list[str], text: str) -> list[str]:
-    """ID строк реестра шага, по которым ответа формы нет; порядок — как в `open_ids`.
-
-    Чистая функция, как `step_key`: без путей, состояния и subprocess. Один номер может
-    быть отвечен несколькими строками — годится любая, где правила формы выполнены;
-    повтор номера не ошибка. Пустой список — ответ по форме есть у каждого номера.
-    """
-    lines = [_ANSWER_BULLET_RE.sub("", raw) for raw in str(text or "").splitlines()]
-    return [fid for fid in open_ids
-            if fid and not any(_answer_line_ok(fid, line) for line in lines)]
-
-
-def fix_answer_text(card: dict) -> str:
-    """Текст ответа исполнителя: `result` плюс `summary`, склеенные переводом строки.
-
-    Оба поля обязательны: `kanban_complete(summary=…)` не заполняет `tasks.result`, а
-    закрытие через `result=` не заполняет `task_runs.summary` (§4.3). Проверка формы по
-    одному полю возвращала бы карточку живому исполнителю за то, что он ответил «не туда».
-    """
-    return "\n".join(str(card.get(key) or "") for key in ("result", "summary")).strip()
-
-
-def fix_return_cards(cards: list[dict], round_no: int) -> list[dict]:
-    """Карточки возврата правок круга: ключи с суффиксом `:fix:<круг>:return`.
-
-    Чистая функция: в `fixes`/`attempt` такие карточки не попадают (`card_of` берёт только
-    `:fix` и `:fix:<N>`), поэтому номера кругов возврат не сдвигает.
-    """
-    suffix = f":fix:{round_no}:return"
-    return [card for card in cards if str(card.get("key") or "").endswith(suffix)]
-
-
-def fix_answer_block(p: Paths, step: dict, open_lines: list[str] | None = None) -> list[str]:
-    """Блок формы ответа для карточки правок (13-S4, §4.1).
-
-    Печатается тем же условием, что блок реестра: открытых строк нет — пустой список и
-    тело карточки дословно прежнее. Метки трёх форм берутся из `FIX_ANSWER_FORMS`.
-    """
-    lines = open_step_findings_lines(p, step) if open_lines is None else open_lines
-    if not lines:
-        return []
-    return [
-        "ФОРМА ОТВЕТА ПО КАЖДОМУ НОМЕРУ РЕЕСТРА (обязательно)",
-        f"- Ответить на КАЖДЫЙ открытый номер: сейчас их {len(lines)} (`F1…`); одна строка "
-        "на номер, ровно одна из трёх форм:",
-        f"  `F1: {FIX_ANSWER_FORMS[0]} — <коммит/файл> — <команда и итог>`",
-        f"  `F1: {FIX_ANSWER_FORMS[1]} — <почему, с доказательством> — <команда>`",
-        f"  `F1: {FIX_ANSWER_FORMS[2]} — в реестр плана <строка>`",
-        "- Форма по номеру и есть его строка реестра шага: ID берётся из реестра, а не",
-        "  из абзаца отчёта ревьюера.",
-        "- Ответ писать в `kanban_complete` (`result` и `summary`), карточку закрывать только",
-        "  с ответом: по нему судит страж, иначе ответа не увидит никто.",
-        "- «Не находка» — законный ответ, но только с доказательством: команда и её вывод;",
-        "  спор без доказательства остаётся находкой.",
-        "- Ответ без формы — незакрытый пункт: новый круг не заказывается, карточка",
-        "  возвращается тем же кругом один раз.",
-        "",
-    ]
-
-
-def fix_return_problem_lines(p: Paths, step: dict, problems: list[str]) -> list[str]:
-    """Строки реестра шага только по пунктам без формы — повод возврата (13-S4, §4.5)."""
-    wanted = {str(item) for item in problems}
-    rows = [line for line in open_step_findings_lines(p, step)
-            if line.startswith("- ") and line[2:].split(" ", 1)[0].rstrip(":") in wanted]
-    return rows or [f"- {item}: строка реестра шага не найдена — сверься с реестром"
-                    for item in problems]
-
-
-def fix_return_card_body(p: Paths, step: dict, round_no: int, problems: list[str],
-                         report_rel: str) -> str:
-    """Карточка возврата правок: ответ не по форме, круг тот же (13-S4, §4.5)."""
-    plan_rel = p.cfg.rel(Path(p.plan_file))
-    ids = ", ".join(problems)
-    return "\n".join([
-        f"ВОЗВРАТ ПРАВОК шага {step['id']} плана {p.plan_id} — {step['title']} "
-        f"(круг {round_no})",
-        "",
-        f"Ответ карточки правок не по форме: пункт {ids} без формы.",
-        f"Реестр находок шага: `{step_findings_rel(p, step['id'])}`; "
-        f"отчёт ревью: `{report_rel}`.",
-        f"Контракт шага — `{plan_rel}` §{step['id']}, критерий: {step.get('dod', '')}",
-        "",
-        "ПУНКТЫ БЕЗ ФОРМЫ",
-        *fix_return_problem_lines(p, step, problems),
-        "",
-        "ФОРМА ОТВЕТА (одна строка на номер, метка дословно)",
-        f"- `F1: {FIX_ANSWER_FORMS[0]} — <коммит/файл> — <команда и итог>`",
-        f"- `F1: {FIX_ANSWER_FORMS[1]} — <почему, с доказательством> — <команда>`",
-        f"- `F1: {FIX_ANSWER_FORMS[2]} — в реестр плана <строка>`",
-        "- «Не находка» — законный ответ, но только с доказательством: команда и её вывод.",
-        "",
-        "ЭТО НЕ НОВЫЙ КРУГ",
-        f"- Круг {round_no} тот же: правки круга не переделывать, повторный коммит не нужен,",
-        "  если он уже был.",
-        "- Ответ на каждый пункт — в `kanban_complete` (`result` и `summary`): по этому",
-        "  тексту страж проверяет форму.",
-        "- Второй неформальный ответ уходит на ревью: возврат на круг один.",
-        "",
-        "ГЕЙТЫ КРУГА",
-        *[f"  - {gate}" for gate in step.get("gates") or []],
-    ])
-
-
-def fix_return_comment_body(p: Paths, step: dict, round_no: int, problems: list[str],
-                            fix_card_id: str | None) -> str:
-    """Комментарий в карточку правок: какие пункты вернулись без формы (13-S4, §4.5)."""
-    return "\n".join([
-        f"ВОЗВРАТ ПРАВОК: шаг {step['id']} плана {p.plan_id} — {step['title']} "
-        f"(круг {round_no})",
-        f"Карточка правок: {fix_card_id or '—'}",
-        f"Реестр шага: {step_findings_rel(p, step['id'])}",
-        "",
-        "Пункты без формы — ответить по номеру одной строкой:",
-        *fix_return_problem_lines(p, step, problems),
-        "Формы: " + "; ".join(f"`{form}`" for form in FIX_ANSWER_FORMS)
-        + "; ответ — в `kanban_complete` (`result` и `summary`).",
-    ])[:COMMENT_MAX_LEN]
-
-
-def fix_card_body(p: Paths, step: dict, round_no: int, report_rel: str,
-                  max_rounds: int = 0, report_verdict: str = "") -> str:
-    """Карточка правок шага. `max_rounds` — предел кругов по риску шага (`step_fix_limit`).
-
-    Умолчание `0` сохраняет прежний вид карточки: без числа кругов «(круг N)» и прежняя
-    строка про последний круг. Когда предел известен, шапка печатает «(круг N из M)», а
-    фраза «это последний автоматический круг» остаётся только на последнем круге — на
-    `high`-шаге прежний текст врал бы про единственный круг.
-
-    С шага 13-S2 карточка несёт блок открытых находок реестра шага (только их закрывает
-    круг) и говорит правду о поводе круга (`_step_fix_verdict_line`): реестр держит шаг и
-    при `APPROVE` в отчёте. Нет реестра или открытых строк — тело дословно прежнее.
-
-    С шага 13-S4 к блоку реестра добавлен блок формы ответа (`fix_answer_block`): ответ на
-    каждый открытый номер одной из трёх форм, иначе карточка вернётся тем же кругом.
-    """
-    plan_rel = p.cfg.rel(Path(p.plan_file))
-    round_label = f"(круг {round_no} из {max_rounds})" if max_rounds else f"(круг {round_no})"
-    if max_rounds and round_no >= max_rounds:
-        tail = [
-            "ВАЖНО: это последний автоматический круг правок. Следующий REQUEST_CHANGES",
-            "останавливает конвейер и уходит владельцу — доведи находки до конца.",
-        ]
-    elif max_rounds:
-        tail = [
-            f"Осталось кругов: {max(0, max_rounds - round_no)} из {max_rounds}. "
-            "Исчерпание лимита — стоп владельцу:",
-            "следующий отказ после последнего круга останавливает конвейер.",
-        ]
-    else:
-        tail = [
-            "ВАЖНО: это последний автоматический круг правок. Следующий REQUEST_CHANGES",
-            "останавливает конвейер и уходит владельцу — доведи находки до конца.",
-        ]
-    registry = step_findings_block(p, step)
-    answer = fix_answer_block(p, step)
-    # Машинные проверки кодов (план 9, S4): после реестра и до формы ответа — исполнитель
-    # видит, что гейт нашёл сам, а не только что написал ревьюер.
-    checks = machine_code_block(p, step, report_rel)
-    # Разбор классов отчёта (13-S3): разбор делает S1, второй не пишем — карточка печатает счёт.
-    classes = report_finding_classes_at(Path(p.repo) / report_rel)
-    classes_line = (f"Классы находок отчёта: блокирующих {classes['blocking']}, "
-                    f"значимых {classes['significant']}, стилистических {classes['style']}")
-    if classes["sublabels"]:
-        classes_line += "; подметки: " + ", ".join(
-            f"{name} ×{count}" for name, count in sorted(classes["sublabels"].items()))
-    return "\n".join([
-        f"ПРАВКИ ПО РЕВЬЮ шага {step['id']} плана {p.plan_id} — {step['title']} {round_label}",
-        "",
-        _step_fix_verdict_line(open_step_findings_lines(p, step), report_verdict, report_rel),
-        f"Контракт шага — `{plan_rel}` §{step['id']}, критерий: {step.get('dod', '')}",
-        classes_line,
-        "",
-        *registry,
-        *checks,
-        "",
-        *package_block_lines(package_for_card(p, step), "ПАКЕТ ШАГА (тот же вход)"),
-        *answer,
-        "ЧТО ДЕЛАТЬ",
-        "- Исправить БЛОКИРУЮЩИЕ находки полностью; значимые — по существу (не косметикой).",
-        "- Находка — это класс: проверить соседние вызовы, ветки и тесты на тот же дефект",
-        "  и починить их сразу; в отчёте перечислить места, а не только строку из отчёта.",
-        "- Ничего не расширять за пределы шага; тесты не ослаблять и не удалять.",
-        "- Гейты шага перегнать и показать фактические цифры:",
-        *[f"  - {g}" for g in step.get("gates") or []],
-        "- Прогоны: точечно по затронутым тестам, полный прогон — один раз перед коммитом",
-        "  (на крупном проекте это десятки минут: круг правок не должен ждать его дважды).",
-        "- Точечный прогон — `pytest -m \"not slow\"` по затронутым тестам: медленные тесты",
-        "  помечены `slow` и в него не входят; полный (`python -m pytest`) — один раз перед коммитом.",
-        "- `-q` не дублировать, если он уже в `pytest.ini` проекта: второй скрывает итог прогона.",
-        "ДЕТЕРМИНИРОВАННОСТЬ: мигающий тест — дефект теста, а не машины",
-        "- Затронутые тесты прогнать ТРИ раза подряд, три итога — в отчёт.",
-        "- Расхождение прогонов — находка, а не повод повторить.",
-        "- Повторяемость доказывается фиксацией времени, порядка и окружения (`monkeypatch`, `os.replace`).",
-        "- Цикл повторов до успеха запрещён: `pytest.fail` в retry-цикле, `for attempt in range(N)`, `--reruns`.",
-        "- Находка «тест недетерминирован» — блокирующая с подметкой `[блокирующая/тест-недетерминирован]`.",
-        "- Три прогона — только затронутые тесты; полный набор — один раз перед коммитом.",
-        "",
-        "ЗАВЕРШЕНИЕ",
-        "1. Коммит и пуш ТОЛЬКО файлов правок (`git add <файлы>`, НЕ `-A`), сообщение на русском.",
-        "2. kanban_complete: какие находки закрыты (по номерам), прогоны с цифрами, sha коммита.",
-        "   Журнал плана не трогать. Следующий круг ревью ставит страж.",
-        "",
-        *tail,
-    ])
-
-
-def runs_fix_card_body(p: Paths, step: dict, round_no: int, proof: dict,
-                       max_rounds: int) -> str:
-    """Карточка правок по красному прогону (план 9, S2, §4 п.7).
-
-    Находка F03 — код словаря шага (`registry.py#ANCHOR:коды_находок`, введён шагом S4):
-    карточка обязана назвать
-    команду, ожидание, код возврата, секунды и хвост вывода, иначе исполнителю нечего
-    чинить — «прогон красный» без вывода это догадка, а не находка. Отчёта ревью ещё нет,
-    поэтому реестр находок шага НЕ заводится (`ensure_step_findings` не зовётся: строка
-    без отчёта была бы сиротой) и блок классов в тело не входит.
-
-    `max_rounds` — предел кругов из `step_fix_limit`: тело обязано печатать «Осталось
-    кругов: N из M», а в поле решения `create_fix` предела нет. Пятый аргумент —
-    осознанное отклонение от сигнатуры §4 п.7, и его причина — ровно эта строка.
-    """
-    round_label = (f"(круг {round_no} из {max_rounds})" if max_rounds
-                   else f"(круг {round_no})")
-    sha = str(proof.get("sha") or "")
-    lines = [
-        f"ПРАВКИ ПО ПРОГОНАМ шага {step['id']} плана {p.plan_id} — {step['title']} "
-        f"{round_label}",
-        "",
-        "F03 Прогон красный: страж исполнил пункты «Прогон» шага ДО ревью, и шаг не",
-        "     получил карточки ревью — круг ревью не потрачен.",
-        f"Доказательство: `{p.cfg.rel(runs_proof_path(p, step['id'], sha))}` "
-        f"(sha `{sha or '—'}`)",
-        runs_counter(proof),
-        "",
-        "НАХОДКИ (F03 — код словаря: прогон красный)",
-    ]
-    red = [row for row in proof.get("runs") or []
-           if isinstance(row, dict) and row.get("outcome") != "green"]
-    for row in red:
-        code = row.get("code")
-        where = f"код {code}" if code is not None else "без кода возврата"
-        reason = str(row.get("reason") or row.get("outcome") or "").strip()
-        lines.append(f"F03 — прогон `{row.get('command')}` красный ({where}): {reason}")
-    lines += ["", "КОМАНДЫ И ИТОГИ"]
-    for row in proof.get("runs") or []:
-        if not isinstance(row, dict):
-            continue
-        code = row.get("code")
-        lines.append(f"- {row.get('command')} → {row.get('outcome')} "
-                     f"(ожидание `{row.get('expect')} {row.get('value')}`; код "
-                     f"{code if code is not None else '—'}; "
-                     f"{_seconds_text(float(row.get('seconds') or 0))})")
-        tail = str(row.get("tail") or "").strip()
-        if tail and row.get("outcome") != "green":
-            lines.append("  хвост вывода (конец):")
-            lines.append("  ```")
-            lines.extend(f"  {line}" for line in tail.splitlines()[-25:])
-            lines.append("  ```")
-    lines += [
-        "",
-        "ЧТО ДЕЛАТЬ",
-        "- Починить ПРИЧИНУ, а не прогон: прогон объявлен в плане, шаг без него не закроется.",
-        "- Пункт «Прогон» в плане править нельзя (его ведёт только владелец): если команда",
-        "  неверна — это вопрос владельцу в отчёте, а не правка плана исполнителем.",
-        "- Гейты шага перегнать и показать фактические цифры:",
-        *[f"  - {g}" for g in step.get("gates") or []],
-        "- Тесты не ослаблять и не удалять; расширение объёма шага — находка.",
-        "",
-        "ВАЖНО",
-        "- С S4 «находка с кодом» — ведущая метка из словаря шага",
-        "  (`registry.py#ANCHOR:коды_находок`): код в ТЕКСТЕ строки держит шаг, а код вне",
-        "  словаря (`F10`) кодом не считается и называется линтером отчёта. F03 — код",
-        "  словаря «прогон красный», а не свободный текст карточки.",
-        "- Номера в скобках по всему документу — из реестра находок шага и к метке",
-        "  карточки не относятся; реестр шага здесь НЕ заводится (отчёта ревью ещё нет).",
-        "",
-        "ЗАВЕРШЕНИЕ",
-        "1. Коммит и пуш ТОЛЬКО файлов правок (`git add <файлы>`, НЕ `-A`), сообщение на русском.",
-        "2. kanban_complete: что исправлено, прогоны с цифрами, sha коммита.",
-        "   Журнал плана не трогать. Следующий тик снова исполнит прогоны и при зелёном",
-        "   результате сам заказывает ревью.",
-        "",
-        f"Осталось кругов: {max(0, max_rounds - round_no)} из {max_rounds}. "
-        "Исчерпание лимита — стоп владельцу.",
-    ]
-    return "\n".join(lines)
-
-
-def fix_comment_body(p: Paths, step: dict, round_no: int, report_rel: str,
-                     review_card_id: str | None) -> str:
-    """Комментарий к карточке правок: находки ревьюера там, где идёт работа (S2).
-
-    С шага 13-S2 первым блоком идут открытые находки реестра шага: круг правок закрывает
-    именно их, а выжимка отчёта — вторична (она может цитировать уже закрытое). Нет
-    реестра или открытых строк — тело дословно прежнее.
-    """
-    report = Path(p.repo) / report_rel
-    lines = [
-        f"ПРАВКИ ПО РЕВЬЮ: шаг {step['id']} плана {p.plan_id} — {step['title']} "
-        f"(круг {round_no})",
-        f"Отчёт ревью: {report_rel}",
-        f"Карточка ревью: {review_card_id or '—'}",
-        "",
-    ]
-    registry = step_findings_block(p, step)
-    if registry:
-        lines += registry
-    blocking = _blocking_findings(report, FINDINGS_LIMIT)
-    if blocking:
-        lines.append("Блокирующие находки — закрыть полностью, ответить на каждую:")
-        lines += [f"{num}. {finding}" for num, finding in enumerate(blocking, 1)]
-    else:
-        others = _review_findings(report, 3)
-        if others:
-            lines.append("Блокирующих находок с пометкой в отчёте нет — замечания из отчёта:")
-            lines += [f"{num}. {finding}" for num, finding in enumerate(others, 1)]
-        else:
-            lines.append("Отчёт без пунктов: разбирать целиком.")
-    lines += ["",
-              "Ответ на находку — комментарий в этой карточке по её номеру; "
-              "отчёт ревью не переписывать."]
-    return "\n".join(lines)[:COMMENT_MAX_LEN]
 
 
 # ───────────────────────────── решения ─────────────────────────────
@@ -6221,53 +3947,6 @@ def stop_kind(stop: dict | None) -> str:
     return stop.get("kind") or ("owner" if stop.get("source") == "owner" else "incident")
 
 
-def _card_deadline_stop(ctx: dict) -> dict | None:
-    """Владельческий стоп по висящей карточке (план 10, S2A).
-
-    Заменяет молчаливое ожидание: карточка в нетерминальном статусе, дольше предела
-    не менявшая последнего события, — это простой, о котором владелец должен узнать
-    с командами, а не «в работе: карточка» каждые десять минут.
-
-    Решение чистое: всё нужное пришло в `ctx["stuck_cards"]` из `build_ctx`. Отметка
-    `card_deadline_reported` гасит повторный стоп на ту же карточку — стоп
-    владельческий, снимается `--resume`, и без отметки он возвращался бы после каждого
-    снятия. Другая карточка после снятия даёт новый стоп: гасится только свой id.
-    """
-    stuck = [item for item in (ctx.get("stuck_cards") or []) if isinstance(item, dict)]
-    if not stuck:
-        return None
-    oldest = stuck[0]
-    card_id = str(oldest.get("id") or "")
-    if not card_id or card_id == str(ctx.get("card_deadline_reported") or ""):
-        return None
-    limits = ctx.get("watchdog")
-    limit = int((limits or {}).get("card_deadline_hours") or 0) if isinstance(limits, dict) else 0
-    age = int(oldest.get("age") or 0)
-    status = str(oldest.get("status") or "")
-    title = str(oldest.get("title") or "")[:60]
-    tail = f" (предел {limit} ч)" if limit else ""
-    reason = (f"карточка {card_id} висит {_ago(age)}{tail}: статус {status} — конвейер "
-              f"не двигается, нужно решение владельца")
-    details = "\n".join([
-        f"- карточка {card_id} «{title}», статус {status}, последнее событие "
-        f"{_ago(age)} назад;",
-        f"- предел ожидания: `watchdog.card_deadline_hours` = {limit or '—'} ч "
-        f"(предел смотрителя, `pipeline.json` проекта);",
-        "Что сделать (одно из трёх):",
-        f"  1) работа сделана — закрыть карточку: "
-        f"`hermes kanban --board <борда> complete {card_id} --result \"…\"`;",
-        f"  2) работа не пойдёт — заблокировать: "
-        f"`hermes kanban --board <борда> block {card_id} \"причина\"`;",
-        f"  3) карточка потеряна — снять прогон и выпустить заново: "
-        f"`hermes kanban --board <борда> reclaim {card_id}`, затем тик закажет новую;",
-        "Поднять предел: `watchdog.card_deadline_hours` в `pipeline.json` проекта "
-        "(0 — проверка выключена).",
-        "Стоп владельческий: снимается `python .pipeline/gate.py --resume`.",
-    ])
-    return {"action": "stop", "kind": "owner", "code": "card_deadline", "card_deadline": card_id,
-            "reason": reason, "details": details}
-
-
 # Ожидание по законной причине (находка F2 ревью 10-S2A): `idle` с одним из этих флагов —
 # не простой, а ожидание ответа, допуска или закрытие плана, и останавливать там нечего.
 # Ограда одна на обе ветки, которые перебивают `idle` (висящая карточка и предзаказ
@@ -6276,11 +3955,6 @@ def _card_deadline_stop(ctx: dict) -> dict | None:
 # `plan_clarify`: шаг, ждущий ответа владельца, тоже не «висит».
 IDLE_WAIT_FLAGS = ("approval_blocked", "incident", "plan_done", "close_blocked",
                    "plan_clarify", "question")
-
-
-def _legit_idle_wait(base: dict) -> bool:
-    """`idle` ждёт по делу (ответа, допуска, закрытия плана), а не простаивает молча."""
-    return any(bool(base.get(flag)) for flag in IDLE_WAIT_FLAGS)
 
 
 #: Префикс строки простоя в stdout. В решении причина идёт без него: у текста один
@@ -6315,85 +3989,6 @@ def _stall_reason(ctx: dict, idle: dict, facts: dict) -> str:
             f"{_ago(facts.get('deadline_s') or 0)} "
             f"(лимит роли {_ago(facts.get('limit_s') or 0)} плюс {grace} мин); снять: "
             f"hermes kanban {target}reclaim {card}, пока стоп не поставлен")
-
-
-def _stall_stop(ctx: dict, idle: dict, facts: dict) -> dict:
-    """Владельческий стоп за верхней границей окна простоя (Д2, Д8; шаг 19-S3).
-
-    Причина — **без живого возраста**: ветка стопа сравнивает предыдущую причину, и
-    меняющийся текст уведомлял бы заново каждый тик. Числа живут в подробностях. Поля
-    `card_deadline` здесь нет: оно принадлежит правилу 12 ч, и его отметка погасила бы
-    то правило для этой карточки (Д8). Маркер повтора — `run_deadline` (попытка, а не
-    карточка): его пишет `run_gate` в состояние плана (Д4).
-    """
-    card = str(facts.get("card") or "")
-    step_id = str(idle.get("step") or (ctx.get("next") or {}).get("id") or "?")
-    board = str(ctx.get("board") or "")
-    target = f"--board {board} " if board else ""
-    number = int(facts.get("attempt") or 0)
-    grace = int(facts.get("grace_minutes") or 0)
-    started = int(facts.get("started_at") or 0)
-    marker = str(facts.get("run_deadline") or f"{int(facts.get('run_id') or 0)}@{started}")
-    pid = int(facts.get("pid") or 0)
-    process = f"pid {pid}" if pid else "pid не записан"
-    # Команда снятия — в причине, а не только в подробностях: `--status` печатает
-    # причину (`Решение: stop — …`), и владелец должен увидеть готовую команду там.
-    reason = (f"попытка карточки {card} вышла за предел ожидания (шаг {step_id}): "
-              f"конвейер не двигается, нужно решение владельца; снять: "
-              f"hermes kanban {target}reclaim {card}")
-    attempt = (f"попытка {number}" if number
-               else "строки попытки нет, возраст от старта карточки")
-    details = "\n".join([
-        f"- карточка {card}, статус {facts.get('status') or '—'}, {attempt};",
-        f"- процесс попытки: {process};",
-        f"- идёт {_ago(facts.get('age_s') or 0)} при пределе "
-        f"{_ago(facts.get('deadline_s') or 0)} (лимит роли "
-        f"{_ago(facts.get('limit_s') or 0)} плюс {grace} мин, "
-        f"`watchdog.run_deadline_grace_minutes`);",
-        "Что сделать (одно из):",
-        f"  1) снять зависшую попытку — тик закажет новую: "
-        f"`hermes kanban {target}reclaim {card}`;",
-        f"  2) работа не пойдёт — заблокировать: "
-        f"`hermes kanban {target}block {card} \"причина\"`;",
-        "Стоп владельческий: снимается `python .pipeline/gate.py --resume`.",
-    ])
-    return {"action": "stop", "kind": "owner", "code": "card_deadline", "card": card,
-            "run_deadline": marker, "pid": pid, "reason": reason, "details": details}
-
-
-def _run_deadline_stop(ctx: dict, base: dict) -> dict | None:
-    """Попытка вышла за предел — стоп владельцу; одно условие на два места (Д2).
-
-    Зовётся `decide` ВЫШЕ ветки `if stop:` (уже стоящий инцидентный стоп не должен
-    глотать зависшую попытку) и `_stall_adjust` — второго разбора условия нет.
-    Молчит на: не-ожидании (заказ работы и содержательный стоп важнее возраста, Д6),
-    законном ожидании (`_legit_idle_wait`), отсутствии фактов, карточке правила 12 ч
-    (`ctx["stuck_cards"]`, Д3), границе включительно (`age <= deadline_s`) и на попытке,
-    по которой уже доложено (`run_deadline_reported`, Д4).
-    """
-    if not isinstance(base, dict) or base.get("action") != "idle":
-        return None
-    if _legit_idle_wait(base):
-        return None
-    card = str(base.get("card") or "")
-    if not card:
-        return None
-    facts = (ctx.get("run_facts") or {}).get(card)
-    if not isinstance(facts, dict):
-        return None                     # таблицы/строки нет — источник молчит
-    stuck = {str(item.get("id") or "") for item in (ctx.get("stuck_cards") or [])
-             if isinstance(item, dict)}
-    if card in stuck:
-        return None                     # правило 12 ч сохраняет приоритет (Д3)
-    deadline_s = int(facts.get("deadline_s") or 0)
-    age = int(facts.get("age_s") or 0)
-    if deadline_s <= 0 or age <= deadline_s:
-        return None                     # ровно на пределе — ещё окно простоя
-    marker = str(facts.get("run_deadline") or f"{int(facts.get('run_id') or 0)}@"
-                 f"{int(facts.get('started_at') or 0)}")
-    if marker and marker == str(ctx.get("run_deadline_reported") or ""):
-        return None                     # по этой попытке уже доложено
-    return _stall_stop(ctx, base, facts)
 
 
 def _stall_adjust(ctx: dict, idle: dict) -> dict:
@@ -9954,19 +7549,6 @@ def _local_stamp(ts: float) -> str:
     return time.strftime("%d.%m.%Y %H:%M", time.localtime(ts))
 
 
-def _ago(seconds: float) -> str:
-    """Длительность по-русски: «4 ч 10 мин», «4 ч», «45 мин», «меньше минуты»."""
-    total = max(0, int(seconds))
-    hours, minutes = total // 3600, total % 3600 // 60
-    if hours and minutes:
-        return f"{hours} ч {minutes} мин"
-    if hours:
-        return f"{hours} ч"
-    if minutes:
-        return f"{minutes} мин"
-    return "меньше минуты"
-
-
 def _positive(raw, default: float) -> float:
     """Число из pipeline.json; битое или неположительное значение — умолчание (D4)."""
     try:
@@ -10845,8 +8427,6 @@ def clean_agent_output(text: str) -> str:
     return "\n".join(lines).strip()
 
 
-
-
 def split_message(text: str, limit: int = TG_TEXT_LIMIT) -> list[str]:
     """Режет длинный ответ по строкам под лимит Telegram (без разрыва слов, если можно).
 
@@ -11118,6 +8698,1030 @@ def _register_remarks(p: Paths, step: dict, verdict: dict) -> int:
         return 0
     add_findings(plan_findings_path(p), rows)
     return len(rows)
+
+
+def _apply_queue_wait(decision, result, action):
+    """Применение решения `queue_wait`: тело ветви, вынесенное из `run_gate`.
+
+    Логика не менялась (19-S13, Д2): те же проверки, те же тексты, тот же порядок.
+    `return` внутри тела значит «тик здесь закончен»; итог несёт `result`,
+    который функция меняет по месту.
+    """
+    # Ожидание очереди: карточки нет и уведомления нет (Д8) — видимый след только строка
+    # статуса и запись в `queue.json`, уже записанная `apply_queue`.
+    result.update(applied=False, detail=str(decision.get("reason") or ""))
+
+
+def _apply_idle(p, ctx, decision, result, say, action):
+    """Применение решения `idle`: тело ветви, вынесенное из `run_gate`.
+
+    Логика не менялась (19-S13, Д2): те же проверки, те же тексты, тот же порядок.
+    `return` внутри тела значит «тик здесь закончен»; итог несёт `result`,
+    который функция меняет по месту.
+    """
+    # Простой виден только здесь (и в tick), поэтому и записывается здесь.
+    if decision.get("approval_blocked"):
+        # Сторож простоя для неутверждённого плана не запускается: иначе владелец
+        # получит второе уведомление о том же плане.
+        approval_notice(p, ctx, decision, say)
+        result["watch"] = {"notice": False, "waiting_since": None}
+        return
+    result["watch"] = watch_idle(p.cfg, p, ctx, decision, say)
+
+
+def _apply_hold_risk(decision, result, say, touch, state, action):
+    """Применение решения `hold_risk`: тело ветви, вынесенное из `run_gate`.
+
+    Логика не менялась (19-S13, Д2): те же проверки, те же тексты, тот же порядок.
+    `return` внутри тела значит «тик здесь закончен»; итог несёт `result`,
+    который функция меняет по месту.
+    """
+    step = decision["data"]
+    hold = set(_list_field(state.get("hold_steps")))
+    hold.add(str(step["id"]).upper())
+    state["hold_steps"] = sorted(hold)
+    # Это ДЕЙСТВИЕ, а не простой: при нескольких действиях за тик (max_actions > 1)
+    # hold ставится первым и не теряется. `touch` сохраняет ТОТ ЖЕ словарь состояния,
+    # поэтому запись hold_steps уходит на диск вместе с отметкой о тике.
+    touch(f"hold_risk:{step['id']}")
+    reason = decision.get("reason", "")
+    say("⏸ " + reason)
+    result.update(applied=True, detail=reason)
+
+
+def _apply_escalate_attempt(p, ctx, decision, result, say, touch, create_card, assignee_or_stop, reused_card, trust_stopped, plan_id, action):
+    """Применение решения `escalate_attempt`: тело ветви, вынесенное из `run_gate`.
+
+    Логика не менялась (19-S13, Д2): те же проверки, те же тексты, тот же порядок.
+    `return` внутри тела значит «тик здесь закончен»; итог несёт `result`,
+    который функция меняет по месту.
+    """
+    # Повтор убитой по лимиту попытки (17-S4, П6): та же карточка вида, но с лимитом
+    # в `factor` раз больше и с меткой эскалации в состоянии. Ключ — вид плюс номер
+    # попытки (Д1): номер в ключе значит попытку, а не круг правок.
+    step = ctx.get("next") or {}
+    step_id = str(step.get("id") or "")
+    kind = str(decision.get("kind") or "")
+    attempt = _as_int(decision.get("attempt"), 2)
+    limit_s = _as_int(decision.get("limit_s"), 0)
+    cards = card_of(ctx.get("cards") or [], kind)
+    killed = cards[-1] if cards else {}
+    killed_id = str(killed.get("id") or decision.get("card") or "")
+    numbers = [str(item) for item in (decision.get("numbers") or [])]
+    # 1) Убитая карточка остаётся blocked; ready/todo блокируем, иначе борда подхватит
+    #    её сама и повтор пойдёт с прежним лимитом — ровно та петля, ради которой правило.
+    if str(killed.get("status") or "") in ("ready", "todo"):
+        block_attempt_card(p, killed_id)
+    key = f"planloop:{plan_id}:{step_id}:{kind}:{attempt}"
+    if kind == "step":
+        assignee, _why = assignee_or_stop(step)
+        if assignee is None:
+            return
+        title = f"[план {plan_id} {step_id} попытка {attempt}] {step.get('title', '')}"
+        # Повтор шага несёт тот же пакет, что и первая карточка (F04/F6): файл уже лежит
+        # в каталоге состояния, сводка читается из него и не пересобирается.
+        body = step_card_body(p, step, prompt_rel(p, step_id),
+                              package=package_for_card(p, step))
+        skills = p.cfg.step_skills
+    else:
+        assignee = p.cfg.prompter
+        title = (f"[постановка {plan_id} {step_id} попытка {attempt}] "
+                 f"{step.get('title', '')}")
+        body = prompt_order_body(p, step)
+        skills = p.cfg.prompt_skills
+    cid = create_card(p, title, body, assignee, key, skills,
+                      max_runtime=f"{limit_s // 60}m" if limit_s else None)
+    if trust_stopped():
+        # Заказ остановлен правилом доверия (19-S7): свой стоп «повтор не заказан» здесь
+        # перебил бы причину доверия и увёл владельца не к той команде.
+        return
+    if reused_card(cid, key, f"повтор {step_id}"):
+        return
+    if not cid:
+        reason = (f"повтор шага {step_id} не заказан: карточку {key} создать не удалось, "
+                  f"карточка убитой попытки {killed_id} осталась blocked")
+        write_stop(p, reason, "gate", kind="incident", code="retry_failed")
+        result.update(applied=True, detail=reason)
+        touch("stop:escalate")
+        say("⛔ " + reason)
+        return
+    # 2) Числа — комментарием в убитую карточку ПОСЛЕ успешного заказа: без них
+    #    исполнитель повтора не узнает, за что получил повышенный лимит, а до заказа
+    #    они повторялись бы на каждом тике, пока карточку не удаётся создать. Отказ
+    #    комментария — предупреждение (`[comment]` в stderr), не остановка тика.
+    if killed_id and numbers:
+        _comment(p, killed_id, escalate_comment(decision))
+    # 3) Метка эскалации — после заказа: `step_metrics.record` помечает `escalated`
+    #    именно эту карточку, и до её появления метке нечего означать (Д7).
+    write_runtime_guard(p, {
+        "step": step_id, "card": cid, "limit_s": limit_s,
+        "prev_limit_s": _as_int((ctx.get("attempts") or [{}])[-1].get("limit_s"), 0),
+        "escalations": max(attempt - 2, 0),
+        "at": time.strftime("%d.%m.%Y %H:%M:%S")})
+    result.update(applied=True,
+                  detail=f"повтор {step_id} ({kind}): карточка {cid}, лимит {limit_s} с")
+    touch(f"escalate_attempt:{cid}")
+    say(f"🔁 шаг {step_id}: попытка {attempt} после убийства по лимиту — "
+        f"карточка {cid}, лимит {limit_s} с")
+
+
+def _apply_create_step(p, ctx, decision, result, say, touch, create_card, assignee_or_stop, reused_card, trust_stopped, plan_id, action):
+    """Применение решения `create_step`: тело ветви, вынесенное из `run_gate`.
+
+    Логика не менялась (19-S13, Д2): те же проверки, те же тексты, тот же порядок.
+    `return` внутри тела значит «тик здесь закончен»; итог несёт `result`,
+    который функция меняет по месту.
+    """
+    step = decision["data"]
+    prompt = prompt_rel(p, step["id"])
+    if prompt is None and p.cfg.require_prompt:
+        # Шаг без постановки не начинается: заказ промптеру + инцидентный стоп,
+        # который снимется сам, как только файл постановки появится.
+        order_key = f"planloop:{plan_id}:{step['id']}:prompt"
+        order_id = create_card(p, f"[постановка {plan_id} {step['id']}] {step['title']}",
+                               prompt_order_body(p, step), p.cfg.prompter, order_key,
+                               p.cfg.prompt_skills, max_runtime=p.cfg.prompt_runtime)
+        if trust_stopped():
+            # Постановщик не доверен проекту: стоп `trust_untrusted` уже стоит, и текст
+            # про «заказана роли … (карточку создать не удалось)» был бы ложью (19-S7, F1).
+            return
+        where = f"карточка {order_id}" if order_id else "карточку заказа создать не удалось"
+        reason = (f"нет постановки шага {step['id']}: заказана роли {p.cfg.prompter} ({where}); "
+                  f"ожидается {p.cfg.rel(Path(p.cfg.prompts_dir))}/<дата>_{plan_id}-{step['id']}"
+                  f"_prompt.md — шаг не начинаю")
+        current = load_stop(p) or {}
+        if current.get("reason") == reason:
+            result.update(applied=False, detail=reason)
+            return
+        write_stop(p, reason, "gate", kind="incident", code="prompt_missing")
+        result.update(applied=True, detail=reason)
+        touch("stop:no_prompt")
+        say("⛔ " + reason)
+        return
+    key = f"planloop:{plan_id}:{step['id']}:step"
+    # Страховка: при текущем порядке решений тот же шаг уже остановлен в `_decide_base`
+    # (`assignee_error`), поэтому здесь проверка срабатывает только для правок.
+    assignee, reason = assignee_or_stop(step)
+    if assignee is None:
+        return
+    # Пакет шага собирается здесь ОДИН раз: тело карточки и комментарий несут один и тот же
+    # путь и одни числа (план 9, S5). Файл остаётся входом ревьюера — тот же, без пересборки.
+    package = package_for_card(p, step)
+    cid = create_card(p, f"[план {plan_id} {step['id']}] {step['title']}",
+                      step_card_body(p, step, prompt, package=package), assignee, key,
+                      p.cfg.step_skills, max_runtime=p.cfg.step_runtime)
+    if trust_stopped():
+        # Профиль-исполнитель не доверен проекту: причина и стоп уже от `trust_gate`,
+        # карточки нет — «не смог создать» и `create_step:None` были бы ложью (F1).
+        return
+    if reused_card(cid, key, f"шаг {step['id']}"):
+        return
+    result.update(applied=bool(cid), detail=f"карточка шага: {cid}")
+    touch(f"create_step:{cid}")
+    if cid:
+        package_note = package_comment(package)
+        if package_note:
+            _comment(p, cid, package_note)
+        summary = _step_summary(step)
+        lines = [f"план {plan_id}, шаг {step['id']} взят в работу — {step['title']}",
+                 f"  что делаем: {summary}"]
+        # Разведка закрылась исходом «готового нет»: владелец должен видеть, что план
+        # идёт своим решением, а не по найденному готовому (D7).
+        if ctx.get("scout_note"):
+            lines.insert(0, ctx["scout_note"])
+        dod = " ".join(str(step.get("dod") or "").split())
+        if dod and dod[:60] != summary[:60]:
+            lines.append(f"  готово, когда: {dod[:240]}")
+        lines.append(f"  карточка {cid}")
+        say("\n".join(lines))
+        # Расхождение «отчёт говорит одно, реестр другое» уходит в карточку ревью: именно она
+        # вела реестр. Шаг пишется комментарием только пока журнал открыт — после первой
+        # строки журнала план уже не плановый, и ревью задним числом не догоняем.
+        note = verdict_discrepancy_text(ctx)
+        review_cards = ctx.get("plan_review_cards") or []
+        if note and review_cards and not ctx.get("plan_started_journal"):
+            if _comment(p, str(review_cards[-1]["id"]),
+                        "ЗАМЕЧАНИЕ СТРАЖА\n" + note):
+                say("  замечание о расхождении вердикта — комментарием в карточку ревью "
+                    f"{review_cards[-1]['id']}")
+    else:
+        say(f"не смог создать карточку шага {step['id']} — проверь `hermes kanban ls`")
+
+
+def _apply_create_scout(p, ctx, result, say, touch, create_card, reused_card, trust_stopped, plan_id, action):
+    """Применение решения `create_scout`: тело ветви, вынесенное из `run_gate`.
+
+    Логика не менялась (19-S13, Д2): те же проверки, те же тексты, тот же порядок.
+    `return` внутри тела значит «тик здесь закончен»; итог несёт `result`,
+    который функция меняет по месту.
+    """
+    # Разведка планового уровня: ключ без шага, `--parent` не ставится. Форма ключа та же,
+    # что у соседей: `planloop:<план>:scout` (C4, C5).
+    key = f"planloop:{plan_id}:{SCOUT_KEY}"
+    profile = scout_profile(p.cfg)
+    cid = create_card(p, f"[разведка {plan_id}] Разведка плана: готовые решения",
+                      scout_card_body(p, ctx.get("steps") or []), profile, key,
+                      scout_skills(p.cfg), max_runtime=scout_runtime(p.cfg))
+    if trust_stopped():
+        # Профиль разведки не доверен: стоп `trust_untrusted` уже стоит (F1, 19-S7).
+        return
+    if reused_card(cid, key, "разведка плана"):
+        return
+    result.update(applied=bool(cid),
+                  detail=(f"карточка разведки: {cid} (профиль {profile})" if cid
+                          else "карточку разведки создать не удалось"))
+    touch(f"create_scout:{cid}")
+    if cid:
+        say(f"план {plan_id}: разведка готовых решений — карточка {cid} "
+            f"(профиль {profile}), план ждёт её результата")
+    else:
+        say("карточку разведки создать не удалось, проверь `hermes kanban ls`")
+
+
+def _apply_create_plan_review(p, decision, result, say, touch, create_card, reused_card, trust_stopped, plan_id, action):
+    """Применение решения `create_plan_review`: тело ветви, вынесенное из `run_gate`.
+
+    Логика не менялась (19-S13, Д2): те же проверки, те же тексты, тот же порядок.
+    `return` внутри тела значит «тик здесь закончен»; итог несёт `result`,
+    который функция меняет по месту.
+    """
+    # Ревью плана — карточка планового уровня: ключ без шага, `--parent` не ставится.
+    # Номер круга живёт отдельным сегментом ключа: первый круг — как у соседей.
+    round_no = int(decision.get("round") or 1)
+    key = f"planloop:{plan_id}:{PLAN_REVIEW_KEY}"
+    if round_no > 1:
+        key += f":{round_no}"
+    profile = plan_review_profile(p.cfg)
+    report_rel = plan_review_rel(p)
+    cid = create_card(p, f"[ревью плана {plan_id}] Ревью плана: замысел до кода",
+                      plan_review_card_body(p, p.cfg.rel(Path(p.plan_file)), report_rel,
+                                            profile, round_no=round_no),
+                      profile, key, plan_review_skills(p.cfg),
+                      max_runtime=plan_review_runtime(p.cfg))
+    if trust_stopped():
+        # Ревьюер плана не доверен: стоп с командой доверия уже записан (F1, 19-S7).
+        return
+    if reused_card(cid, key, "ревью плана"):
+        return
+    result.update(applied=bool(cid), detail=f"карточка ревью плана: {cid}")
+    if cid:
+        # Сбой создания карточки состояние НЕ пишет: `touch` перевёл бы план в
+        # «идущие» (`registry.plan_started`) и открыл бы шаги без вердикта
+        # (находка 1 ревью 5-S5). Без отметки следующий тик честно повторит заказ.
+        touch(f"create_plan_review:{cid}")
+    if cid:
+        say(f"план {plan_id}: ревью плана как отдельный шаг — карточка {cid} "
+            f"(профиль {profile}, круг {round_no}); шаги не начинаются без APPROVE")
+    else:
+        say(f"план {plan_id}: не смог поставить ревью плана — проверь `hermes kanban ls`")
+
+
+def _apply_create_plan_fix(p, ctx, decision, result, say, touch, state, create_card, reused_card, trust_stopped, plan_id, action):
+    """Применение решения `create_plan_fix`: тело ветви, вынесенное из `run_gate`.
+
+    Логика не менялась (19-S13, Д2): те же проверки, те же тексты, тот же порядок.
+    `return` внутри тела значит «тик здесь закончен»; итог несёт `result`,
+    который функция меняет по месту.
+    """
+    # Один круг правок плана (D7): ключ с маркером круга ревью, дальше — повторное
+    # ревью. Маркер — номер круга ревью, по которому пришёл отказ (T3e), он же делит
+    # бюджет отказов; тело карточки по-прежнему говорит «круг 1» правок.
+    review_round = int(decision.get("review_round") or 1)
+    # Номер в ключе — по числу уже созданных правок, а не по кругу ревью: после
+    # переутверждения план получает свежий круг ревью (`review_round` снова 1), а
+    # ключ `planfix:1` занят выполненной карточкой прошлой версии. `hermes kanban
+    # create` идемпотентен по ключу и вернул бы её — новых правок не появилось бы.
+    key_round = next_fix_round(ctx.get("plan_fix_cards") or [], review_round)
+    key = f"planloop:{plan_id}:{PLAN_FIX_KEY}:{key_round}"
+    # Номер в заголовке и теле — круг эпохи (столько правок уже было при этой метке
+    # переутверждения), а не `key_round`: ключ нумеруется по всем правкам за жизнь
+    # плана, и заголовок читался как «круг 5 из 4» при бюджете в четыре круга.
+    display_round = int(decision.get("round") or key_round)
+    profile = plan_fix_profile(p.cfg)
+    report_rel = plan_review_rel(p)
+    # Открытые ID реестра — первыми: ими и продиктован вердикт, когда реестр сильнее отчёта.
+    # Отчёт остаётся запасным путём для планов без реестра (и для шагов до 7-S1).
+    findings = (open_findings_lines(ctx)
+                or _blocking_findings(plan_review_path(p), FINDINGS_LIMIT)
+                or _review_findings(plan_review_path(p), FINDINGS_LIMIT))
+    cid = create_card(p, f"[правки плана {plan_id}] Правки плана по ревью (круг {display_round})",
+                      plan_fix_card_body(p, p.cfg.rel(Path(p.plan_file)), report_rel,
+                                         findings, round_no=display_round,
+                                         max_rounds=plan_fix_budget(ctx)),
+                      profile, key, plan_fix_skills(p.cfg),
+                      max_runtime=plan_fix_runtime(p.cfg))
+    if trust_stopped():
+        # Правка плана не заказана: профиль не доверен, стоп уже с командой (F1, 19-S7).
+        return
+    if reused_card(cid, key, "правка плана по ревью"):
+        return
+    result.update(applied=bool(cid), detail=f"карточка правок плана: {cid}")
+    if cid:
+        # Базовая версия плана ДО правки (S4): иначе расширение сравнивать не с чем.
+        state["plan_fix_baseline"] = plan_fix_snapshot(p, key_round, ctx, findings)
+        touch(f"create_plan_fix:{cid}")
+        # Правит план не тот, кто пишет отчёт: расхождение вердикта адресуется автору отчёта.
+        note = verdict_discrepancy_text(ctx)
+        review_cards = ctx.get("plan_review_cards") or []
+        if note and review_cards:
+            if _comment(p, str(review_cards[-1]["id"]),
+                        "ЗАМЕЧАНИЕ СТРАЖА\n" + note):
+                say("  замечание о расхождении вердикта — комментарием в карточку ревью "
+                    f"{review_cards[-1]['id']}")
+    if cid:
+        # Находки — в сообщение, не только счётом: владелец должен видеть, что править,
+        # не открывая панель (0.34.0). Порядок строк — как в реестре.
+        say(plan_fix_notice(plan_id, cid, profile, key_round,
+                            ctx.get("plan_findings") or []))
+    else:
+        say(f"план {plan_id}: не смог поставить правку плана — проверь `hermes kanban ls`")
+
+
+def _apply_create_scout_fix(p, ctx, decision, result, say, touch, create_card, reused_card, trust_stopped, plan_id, action):
+    """Применение решения `create_scout_fix`: тело ветви, вынесенное из `run_gate`.
+
+    Логика не менялась (19-S13, Д2): те же проверки, те же тексты, тот же порядок.
+    `return` внутри тела значит «тик здесь закончен»; итог несёт `result`,
+    который функция меняет по месту.
+    """
+    # Правка плана по разведке (0.20.0): ключ планового уровня с номером круга, как у
+    # ревью плана; `--parent` не ставится. Роль та же, что у правки по ревью (D3):
+    # профиль, скиллы и лимит читаются теми же владельческими ключами конфига.
+    round_no = int(decision.get("round") or 1)
+    key = f"planloop:{plan_id}:{PLAN_SCOUTFIX_KEY}:{round_no}"
+    profile = plan_fix_profile(p.cfg)
+    cid = create_card(
+        p, f"[правка по разведке {plan_id}] Правка плана по разведке (круг {round_no})",
+        scout_fix_card_body(p, ctx, round_no), profile, key, plan_fix_skills(p.cfg),
+        max_runtime=plan_fix_runtime(p.cfg))
+    if trust_stopped():
+        # Правка по разведке не заказана: профиль не доверен, причина уже в стопе (F1).
+        return
+    if reused_card(cid, key, "правка плана по разведке"):
+        return
+    result.update(applied=bool(cid), detail=f"карточка правки плана по разведке: {cid}")
+    if cid:
+        # Сбой создания состояние не пишет (как у ревью плана): без отметки следующий
+        # тик честно повторит заказ, а план не «станет идущим» из-за промаха борды.
+        touch(f"create_scout_fix:{cid}")
+        say(f"план {plan_id}: разведка не учтена в плане — правку заказываю карточкой "
+            f"{cid} (профиль {profile}, круг {round_no}); после правки план надо "
+            f"переутвердить")
+    else:
+        say(f"план {plan_id}: не смог поставить правку плана по разведке — "
+            f"проверь `hermes kanban ls`")
+
+
+def _apply_create_prompt(p, decision, result, say, touch, create_card, trust_stopped, plan_id, action):
+    """Применение решения `create_prompt`: тело ветви, вынесенное из `run_gate`.
+
+    Логика не менялась (19-S13, Д2): те же проверки, те же тексты, тот же порядок.
+    `return` внутри тела значит «тик здесь закончен»; итог несёт `result`,
+    который функция меняет по месту.
+    """
+    # Постановка N+1: заказ заранее (правило 2) и заказ вместо закрытия (правило 1).
+    step = decision["data"]
+    step_id = step["id"]
+    after_close = bool(decision.get("after_close"))
+    block_reason = str(decision.get("reason") or "")
+    try:
+        contract = collector(p, step_id).get("next") or {}
+    except SystemExit as exc:
+        reason = f"постановка {step_id} не заказана: {exc}"
+        write_stop(p, reason, "gate", kind="incident", code="prompt_order_failed")
+        result.update(applied=True, detail=reason)
+        touch("stop:no_contract")
+        say("⛔ " + reason)
+        return
+    data = contract or step
+    key = f"planloop:{plan_id}:{step_id}:prompt"
+    cid = create_card(p, f"[постановка {plan_id} {step_id}] {data.get('title', '')}",
+                      prompt_order_body(p, data), p.cfg.prompter, key,
+                      p.cfg.prompt_skills, max_runtime=p.cfg.prompt_runtime)
+    if trust_stopped():
+        # Постановка не заказана: профиль промптера не доверен, стоп уже стоит (F1).
+        return
+    where = f"карточка {cid}" if cid else "карточку заказа создать не удалось"
+    ordered = f"постановка {step_id} заказана заранее: {where}"
+    result.update(applied=bool(cid),
+                  detail=f"{block_reason}; {ordered}" if after_close else ordered)
+    touch(f"create_prompt:{cid}")
+    # Молчим, если это плановый предзаказ: сообщение — только про гейт закрытия.
+    if after_close:
+        say(f"⛔ {block_reason}. {ordered} — как только постановка появится, шаг закроется сам")
+
+
+def _apply_create_review(p, ctx, decision, result, say, touch, create_card, trust_stopped, plan_id, action):
+    """Применение решения `create_review`: тело ветви, вынесенное из `run_gate`.
+
+    Логика не менялась (19-S13, Д2): те же проверки, те же тексты, тот же порядок.
+    `return` внутри тела значит «тик здесь закончен»; итог несёт `result`,
+    который функция меняет по месту.
+    """
+    step, attempt = decision["data"], decision["attempt"]
+    key = f"planloop:{plan_id}:{step['id']}:review:{attempt}"
+    report_rel = _report_rel(p, step["id"])
+    cid = create_card(p, f"[ревью {plan_id} {step['id']} #{attempt}] {step['title']}",
+                      review_card_body(p, step, attempt, report_rel,
+                                       prompt_rel(p, step["id"]),
+                                       runs=ctx.get("step_runs")),
+                      p.cfg.reviewer, key, p.cfg.review_skills,
+                      parent=decision.get("parent"),
+                      max_runtime=p.cfg.review_runtime)
+    if trust_stopped():
+        # Ревью не заказано: профиль ревьюера не доверен проекту, стоп уже стоит (F1).
+        return
+    result.update(applied=bool(cid), detail=f"карточка ревью: {cid}")
+    touch(f"create_review:{cid}")
+    if cid:
+        say(f"план {plan_id}, шаг {step['id']} исполнен, отправлен на ревью "
+            f"(карточка {cid})")
+        # Строка прогона в том же уведомлении, что и в карточке и в журнале (S2):
+        # владелец без опыта читает её как единственный факт «чего проверили».
+        runs = ctx.get("step_runs")
+        counter = runs_counter(runs)
+        if counter:
+            say(f"  {counter} — доказательство "
+                f"{p.cfg.rel(runs_proof_path(p, step['id'], str(runs.get('sha') or '')))}")
+    else:
+        say(f"не смог поставить ревью шага {step['id']} плана {plan_id}")
+
+
+def _apply_create_prompt_review(p, ctx, decision, result, say, touch, state, create_card, trust_stopped, plan_id, action):
+    """Применение решения `create_prompt_review`: тело ветви, вынесенное из `run_gate`.
+
+    Логика не менялась (19-S13, Д2): те же проверки, те же тексты, тот же порядок.
+    `return` внутри тела значит «тик здесь закончен»; итог несёт `result`,
+    который функция меняет по месту.
+    """
+    step = decision["data"]
+    round_no = int(decision.get("round") or 1)
+    repeat = int(decision.get("repeat") or 0)
+    if repeat > 0:
+        # Повтор ревью редакции: ключ первой ревью занят, идемпотентная карточка вернула бы
+        # закрытую без отчёта (см. `_prompt_review_repeat_key`).
+        key = f"planloop:{plan_id}{_prompt_review_repeat_key(step['id'], round_no, repeat)}"
+    else:
+        key = f"planloop:{plan_id}:{step['id']}:promptreview"
+        if round_no > 1:
+            key += f":{round_no}"
+    report_rel = prompt_review_rel(p, step["id"])
+    cid = create_card(p, f"[ревью постановки {plan_id} {step['id']}] {step['title']}",
+                      prompt_review_card_body(p, step, report_rel,
+                                              ctx.get("prompt") or prompt_rel(p, step["id"]),
+                                              round_no=round_no),
+                      p.cfg.reviewer, key, p.cfg.review_skills,
+                      max_runtime=p.cfg.review_runtime)
+    if trust_stopped():
+        # Ревью постановки не заказано: профиль ревьюера не доверен (F1, 19-S7).
+        return
+    result.update(applied=bool(cid), detail=f"карточка ревью постановки: {cid}")
+    if cid:
+        # Опора отпечатка входа (план 12, S1): «эта редакция уходит ревьюеру». Пишется и
+        # тогда, когда идемпотентный ключ вернул прежнюю карточку: ревью относится именно
+        # к этой редакции, а не к той, что была на момент прошлого заказа.
+        saved = state.get("prompt_input")
+        saved = dict(saved) if isinstance(saved, dict) else {}
+        saved[step["id"]] = {
+            "recon": ctx.get("prompt_recon") or "",
+            "parts": ctx.get("prompt_input_parts") or {},
+            "fp": ctx.get("prompt_input_fp") or "",
+            "at": time.strftime("%d.%m.%Y %H:%M:%S"),
+        }
+        state["prompt_input"] = saved
+    touch(f"create_prompt_review:{cid}")
+    if cid:
+        why = "старше кода" if round_no <= 1 else f"переписана, круг {round_no}"
+        say(f"план {plan_id}: постановка шага {step['id']} {why} — поставил ревью "
+            f"постановки (карточка {cid}), шаг не начинаю")
+    else:
+        say(f"план {plan_id}: не смог поставить ревью постановки шага {step['id']}")
+
+
+def _apply_create_prompt_fix(p, ctx, decision, result, say, touch, state, create_card, trust_stopped, plan_id, action):
+    """Применение решения `create_prompt_fix`: тело ветви, вынесенное из `run_gate`.
+
+    Логика не менялась (19-S13, Д2): те же проверки, те же тексты, тот же порядок.
+    `return` внутри тела значит «тик здесь закончен»; итог несёт `result`,
+    который функция меняет по месту.
+    """
+    step = decision["data"]
+    round_no = int(decision.get("round") or 1)
+    stale = bool(decision.get("stale"))
+    report_rel = prompt_review_rel(p, step["id"])
+    if stale:
+        # Номер пересборки, а не номер круга правок: серии нумеруются отдельно, иначе
+        # пересбор по свежести съедает бюджет кругов (6-S8A: два круга из шести).
+        rebuild = int(decision.get("rebuild") or 1)
+        limit = int(decision.get("limit") or 0)
+        key = f"planloop:{plan_id}:{step['id']}:promptfix-stale:{rebuild}"
+        title = (f"Пересобрать протухшую постановку шага {step['id']} — {step['title']} "
+                 f"(пересборка {rebuild} из {limit})")
+        body = prompt_stale_card_body(p, step, decision, report_rel)
+    else:
+        key = f"planloop:{plan_id}:{step['id']}:promptfix:{round_no}"
+        title = f"[переписать постановку {plan_id} {step['id']}] {step['title']}"
+        # Пункты C7 «спека не готова» (8-S2B): круг открыт риск-гейтом, а не ревью.
+        spec_items = [str(item) for item in (decision.get("spec") or []) if str(item)]
+        if spec_items:
+            title = f"[дописать спеку постановки {plan_id} {step['id']}] {step['title']}"
+        # Открытые ID реестра — в тело карточки (12-S2): реестр решает вердикт, и правка
+        # обязана закрыть именно его строки. Предел кругов — по риску шага (12-S3).
+        body = prompt_fix_card_body(p, step, round_no, report_rel,
+                                    findings=open_prompt_findings_lines(ctx),
+                                    max_rounds=step_fix_limit(ctx, step),
+                                    report_verdict=str(decision.get("report") or ""),
+                                    spec=spec_items)
+    cid = create_card(p, title, body, p.cfg.prompter, key, p.cfg.prompt_skills,
+                      max_runtime=p.cfg.prompt_runtime)
+    if trust_stopped():
+        # Переписывание постановки не заказано: профиль промптера не доверен (F1).
+        return
+    result.update(applied=bool(cid), detail=f"карточка переписывания постановки: {cid}")
+    if cid and not stale and not decision.get("spec"):
+        # База правила «0 закрытых» (12-S2): что было открыто до правки. Пишется только
+        # круг правок — пересборка по свежести находок не закрывает и правило не вооружает.
+        # Круг спеки (8-S2B) тоже не пишет: он открыт формой постановки, а не реестром,
+        # и закрытые находки прошлого круга не должны читаться как «правка ничего не
+        # закрыла».
+        state["prompt_fix_baseline"] = {
+            "step": step["id"],
+            "round": round_no,
+            "open_ids": [str(item.get("id") or "")
+                         for item in (ctx.get("prompt_findings") or [])
+                         if str(item.get("status") or "") == "открыто"],
+            "at": time.strftime("%d.%m.%Y %H:%M:%S"),
+        }
+    if cid and stale:
+        # Зеркало счётчика в состоянии плана: источник истины — карточки, но цифра должна
+        # читаться в `--status` даже без борды.
+        mirrors = state.get("stale_rebuilds")
+        mirrors = dict(mirrors) if isinstance(mirrors, dict) else {}
+        mirrors[step["id"]] = int(decision.get("rebuild") or 1)
+        state["stale_rebuilds"] = mirrors
+    touch(f"create_prompt_fix:{cid}")
+    if cid:
+        if stale:
+            say(f"план {plan_id}: постановка шага {step['id']} протухла — "
+                f"пересобираю автоматически ({decision.get('rebuild')} из "
+                f"{decision.get('limit')}, карточка {cid})")
+        elif decision.get("spec"):
+            say(f"план {plan_id}: спека шага {step['id']} не готова (C7) — "
+                f"переписываю постановку автоматически, круг {round_no} (карточка {cid})")
+        else:
+            say(f"план {plan_id}: реестр постановки шага {step['id']} держит "
+                f"{int(decision.get('open_count') or 0)} открытых находок (отчёт: "
+                f"{decision.get('report') or '—'}) — переписываю постановку автоматически, "
+                f"круг {round_no} (карточка {cid})")
+    else:
+        say(f"план {plan_id}: не смог поставить переписывание постановки шага {step['id']}")
+
+
+def _apply_create_rereview(p, decision, result, say, touch, create_card, trust_stopped, plan_id, action):
+    """Применение решения `create_rereview`: тело ветви, вынесенное из `run_gate`.
+
+    Логика не менялась (19-S13, Д2): те же проверки, те же тексты, тот же порядок.
+    `return` внутри тела значит «тик здесь закончен»; итог несёт `result`,
+    который функция меняет по месту.
+    """
+    prev_id = decision["step"]
+    try:
+        step_data = collector(p, prev_id).get("next") or {}
+    except SystemExit as exc:
+        reason = f"повторное ревью {prev_id} не поставить: {exc}"
+        write_stop(p, reason, "gate", kind="incident", code="review_failed")
+        result.update(applied=True, detail=reason)
+        touch("stop:no_contract")
+        say("⛔ " + reason)
+        return
+    key = f"planloop:{plan_id}:{prev_id}:rereview:1"
+    report_rel = _report_rel(p, prev_id)
+    cid = create_card(p, f"[ревью {plan_id} {prev_id} #2] {step_data.get('title', '')}",
+                      review_card_body(p, step_data, 2, report_rel,
+                                       prompt_rel(p, prev_id)),
+                      p.cfg.reviewer, key, p.cfg.review_skills,
+                      parent=decision.get("parent"), max_runtime=p.cfg.review_runtime)
+    if trust_stopped():
+        # Повторное ревью не заказано: профиль ревьюера не доверен (F1, 19-S7).
+        return
+    result.update(applied=bool(cid), detail=f"повторное ревью {prev_id}: {cid}")
+    touch(f"create_rereview:{cid}")
+    if cid:
+        say(f"план {plan_id}, шаг {prev_id} закрыт в журнале, но ревью было REQUEST_CHANGES — "
+            f"ставлю повторное ревью (карточка {cid})")
+    else:
+        say(f"не смог поставить повторное ревью шага {prev_id}")
+
+
+def _apply_create_fix(p, ctx, decision, result, say, touch, create_card, assignee_or_stop, trust_stopped, plan_id, action):
+    """Применение решения `create_fix`: тело ветви, вынесенное из `run_gate`.
+
+    Логика не менялась (19-S13, Д2): те же проверки, те же тексты, тот же порядок.
+    `return` внутри тела значит «тик здесь закончен»; итог несёт `result`,
+    который функция меняет по месту.
+    """
+    step, round_no = decision["data"], decision["round"]
+    # Красный прогон (план 9, S2, §4 п.7): карточка того же ключа `:fix:<номер>`,
+    # но текст собирает `runs_fix_card_body`, реестр шага НЕ заводится (отчёта ревью
+    # ещё нет), а в уведомление идут числа прогона, а не находки ревьюера.
+    by_runs = bool(decision.get("runs"))
+    assignee, reason = assignee_or_stop(step)
+    if assignee is None:
+        return
+    rows: list[dict] = []
+    if not by_runs:
+        # Реестр шага (13-S2, §4.5): память круга заводится стражем до карточки — у
+        # ревьюера файла ещё нет, а карточка правок обязана назвать открытые строки.
+        # Ошибка реестра — инцидентный стоп: шаг не продолжается без памяти кругов.
+        try:
+            rows = ensure_step_findings(p, step, _report_rel(p, step["id"]))
+        except (GateError, OSError, ValueError) as exc:
+            reason = (f"реестр находок шага {step['id']} не заведён: {exc} — карточки "
+                      f"правок нет, шаг без памяти кругов не продолжается")
+            write_stop(p, reason, "gate", kind="incident", code="findings_registry")
+            result.update(applied=True, detail=reason)
+            touch("stop:step_findings")
+            say("⛔ " + reason)
+            return
+    key = f"planloop:{plan_id}:{step['id']}:fix:{round_no}"
+    report_rel = _report_rel(p, step["id"])
+    max_rounds = step_fix_limit(ctx, step)
+    proof = dict(ctx.get("step_runs") or {}) if by_runs else {}
+    if by_runs:
+        title = f"[прогоны {plan_id} {step['id']} #{round_no}] {step['title']}"
+        body = runs_fix_card_body(p, step, round_no, proof, max_rounds)
+    else:
+        title = f"[правки {plan_id} {step['id']} #{round_no}] {step['title']}"
+        body = fix_card_body(p, step, round_no, report_rel, max_rounds=max_rounds,
+                             report_verdict=str((ctx.get("verdict") or {})
+                                                .get("verdict") or ""))
+    cid = create_card(p, title, body, assignee, key, p.cfg.step_skills,
+                      parent=decision.get("parent"), max_runtime=p.cfg.step_runtime)
+    if trust_stopped():
+        # Правки не заказаны: профиль исполнителя не доверен, стоп уже стоит (F1).
+        return
+    result.update(applied=bool(cid), detail=f"карточка правок: {cid}")
+    touch(f"create_fix:{cid}")
+    if cid and by_runs:
+        # id карточки — в `fix_card` доказательства (F07): без этой записи ветвь
+        # «fix_card заполнен» недостижима, и тик заказал бы второй круг правок на том
+        # же sha вопреки D6. Запись — до конца тика; сбой записи стоп инцидентный.
+        proof["fix_card"] = str(cid)
+        try:
+            save_runs_proof(p, proof)
+        except (GateError, OSError) as exc:
+            reason = (f"карточка правок {cid} создана, но fix_card не записан в "
+                      f"доказательство прогона шага {step['id']}: {exc}")
+            write_stop(p, reason, "gate", kind="incident", code="runs_proof")
+            result.update(applied=True, detail=reason)
+            touch("stop:runs_fix_card")
+            say("⛔ " + reason)
+            return
+        ctx["step_runs"] = proof
+        red = [row for row in proof.get("runs") or []
+               if isinstance(row, dict) and row.get("outcome") != "green"]
+        msg = [f"план {plan_id}, прогоны шага {step['id']}: красных {len(red)} из "
+               f"{int(proof.get('total') or 0)} — карточка правок вместо ревью "
+               f"(круг {round_no} из {max_rounds})",
+               f"  {runs_counter(proof)}"]
+        for row in red:
+            msg.append(f"  {row.get('command')} → {row.get('outcome')}")
+        msg.append(f"  карточка правок {cid}")
+        say("\n".join(msg))
+        # Комментарий карточки — тем же текстом, что тело (§4 п.7): отказ не меняет
+        # result и не рвёт тик.
+        _comment(p, cid, body)
+    elif cid:
+        findings = _review_findings(Path(p.repo) / report_rel, 3)
+        msg = [f"план {plan_id}, ревью {step['id']}: нужны правки, круг {round_no} "
+               f"из {max_rounds}"]
+        if findings:
+            msg.append("  что нашёл ревьюер:")
+            msg += [f"  - {f}" for f in findings]
+        else:
+            msg.append("  замечания в отчёте — разбор ниже")
+        msg.append(f"  подробно: {report_rel}")
+        msg.append(f"  карточка правок {cid}")
+        # Реестр шага — строкой в уведомление: решение по кругу принимается по нему.
+        opened = sum(1 for item in rows if str(item.get("status") or "") == "открыто")
+        msg.append(f"  реестр шага: открытых {opened}, всего {len(rows)}, "
+                   f"файл {step_findings_rel(p, step['id'])}")
+        say("\n".join(msg))
+        # Находки — в саму карточку правок: отказ комментария не меняет result и не
+        # рвёт тик (в `tick` ложный `applied` обрывает цепочку действий).
+        _comment(p, cid, fix_comment_body(p, step, round_no, report_rel,
+                                          decision.get("parent")))
+    elif by_runs:
+        say(f"прогоны {step['id']} красные, но карточку правок создать не удалось")
+    else:
+        say(f"ревью {step['id']}: REQUEST_CHANGES, но карточку правок создать не удалось")
+
+
+def _apply_create_fix_return(p, ctx, decision, result, say, touch, create_card, assignee_or_stop, trust_stopped, plan_id, action):
+    """Применение решения `create_fix_return`: тело ветви, вынесенное из `run_gate`.
+
+    Логика не менялась (19-S13, Д2): те же проверки, те же тексты, тот же порядок.
+    `return` внутри тела значит «тик здесь закончен»; итог несёт `result`,
+    который функция меняет по месту.
+    """
+    # Возврат карточки правок того же круга (13-S4, §4.5): ответ не по форме. Новой
+    # карточки круга нет — ключ с суффиксом `:return`, и `fixes` от неё не растёт.
+    step, round_no = decision["data"], int(decision.get("round") or 1)
+    problems = [str(item) for item in (decision.get("problems") or []) if str(item)]
+    fix_card_id = decision.get("parent")
+    fix_card = next((card for card in (ctx.get("cards") or [])
+                     if str(card.get("id") or "") == str(fix_card_id)), {})
+    assignee = str(fix_card.get("assignee") or "")
+    if not assignee:
+        # Чужой профиль возврату не назначается: пусто в карточке — маршрут шага.
+        assignee, reason = assignee_or_stop(step)
+        if assignee is None:
+            return
+    key = f"planloop:{plan_id}:{step['id']}:fix:{round_no}:return"
+    report_rel = _report_rel(p, step["id"])
+    cid = create_card(
+        p, f"[возврат правок {plan_id} {step['id']} #{round_no}] {step['title']}",
+        fix_return_card_body(p, step, round_no, problems, report_rel),
+        assignee, key, p.cfg.step_skills,
+        parent=fix_card_id, max_runtime=p.cfg.step_runtime)
+    if trust_stopped():
+        # Возврат правок не заказан: профиль не доверен, причина уже в стопе (F1).
+        return
+    ids = ", ".join(problems)
+    result.update(applied=bool(cid), detail=f"возврат карточки правок: {cid}, "
+                                           f"без формы: {ids}")
+    touch(f"create_fix_return:{cid}")
+    if cid:
+        say(f"план {plan_id}, шаг {step['id']}: ответ без формы по пунктам {ids} — "
+            f"вернул карточку, круг {round_no}, возврат 1 из 1")
+        # Комментарий по номерам — уведомление, а не источник факта: отказ не меняет
+        # result и не рвёт тик.
+        _comment(p, str(fix_card_id or ""),
+                 fix_return_comment_body(p, step, round_no, problems, fix_card_id))
+    else:
+        say(f"план {plan_id}, шаг {step['id']}: ответ без формы по пунктам {ids}, "
+            f"но карточку возврата создать не удалось")
+
+
+def _apply_close_step(p, ctx, decision, result, say, touch, state, commit_fn, plan_id, action):
+    """Применение решения `close_step`: тело ветви, вынесенное из `run_gate`.
+
+    Логика не менялась (19-S13, Д2): те же проверки, те же тексты, тот же порядок.
+    `return` внутри тела значит «тик здесь закончен»; итог несёт `result`,
+    который функция меняет по месту.
+    """
+    step, verdict = decision["data"], decision.get("verdict") or {}
+    runs_only = bool(decision.get("runs_only"))
+    risk = str(step.get("risk") or "normal").strip().lower()
+    nxt = ctx.get("next_step")
+    # Защитная проверка гейта (D10): решение такое состояние уже отсекает, но гонка
+    # (постановку убрали между тиками) не должна закрыть шаг без постановки N+1.
+    if (ctx.get("prefetch") and ctx.get("require_prompt") and nxt
+            and ctx.get("next_prompt") is None):
+        result.update(applied=False, detail=close_block_reason(step["id"], nxt["id"]))
+        return
+    # Коммит закрытия (S3, D2): у закрытия по вердикту — из отчёта ревью, у закрытия по
+    # прогонам вердикта нет, и коммит берётся из доказательства прогона (решение несёт
+    # `sha`, на котором прогоны исполнялись).
+    commit = verdict.get("commit") or str(decision.get("commit") or "")
+    if commit:
+        exists = _run(["git", "cat-file", "-e", f"{commit}^{{commit}}"], Path(p.repo))
+        if exists.returncode != 0:
+            source = ("доказательство прогона шага" if runs_only
+                      else f"ревью {step['id']} APPROVE")
+            reason = (f"{source} ссылается на несуществующий коммит "
+                      f"{commit} — конвейер остановлен")
+            write_stop(p, reason, "gate", code="commit_missing")
+            result.update(applied=True, detail=reason)
+            touch("stop:bad_commit")
+            say("⛔ " + reason)
+            return
+    remarks = int(decision.get("remarks") or 0)
+    added = append_journal_row(p, step["id"], step["title"], commit,
+                               f"{_evidence(p, verdict, remarks, step['id'], runs_only=runs_only, risk=risk)}; "
+                               f"{journal_scope_tail(p, step, commit)}")
+    if added and remarks:
+        # Замечания не теряются (13-S1, §4.3): строки реестра — ПОСЛЕ журнала (он —
+        # единственное доказательство закрытия) и ДО коммита (реестр входит в тот же
+        # коммит). Повторный тик не дописывает: `append_journal_row` вернула False.
+        try:
+            _register_remarks(p, step, verdict)
+        except (GateError, OSError, ValueError) as exc:
+            reason = (f"замечания ревью {step['id']} не попали в реестр находок плана "
+                      f"({plan_findings_rel(p)}): {exc} — шаг не закрыт коммитом")
+            write_stop(p, reason, "gate", code="findings_registry")
+            result.update(applied=True, detail=reason)
+            touch("stop:findings")
+            say("⛔ " + reason)
+            return
+    # Отчёт ревью входит в коммит только если он ЕСТЬ (S3, D2): при закрытии по прогонам
+    # отчёта нет, а `git add` на отсутствующий путь возвращает 128 и навсегда вешает
+    # коммит шага в `pending_commit`.
+    files = [p.cfg.rel(Path(p.plan_file))]
+    report_path = Path(verdict["path"]) if verdict.get("path") else None
+    if report_path is not None and report_path.is_file():
+        files.append(p.cfg.rel(report_path))
+    if remarks and plan_findings_path(p).is_file():
+        files.append(plan_findings_rel(p))
+    if runs_only:
+        subject = (f"docs(plan): закрыт шаг {step['id']} плана {plan_id} "
+                   f"(прогоны зелёные, вердикта нет — риск {risk})")
+    elif remarks:
+        subject = (f"docs(plan): закрыт шаг {step['id']} плана {plan_id} "
+                   f"(принято с замечаниями, находок вне блокирующих: {remarks})")
+    else:
+        subject = f"docs(plan): закрыт шаг {step['id']} плана {plan_id} (ревью APPROVE)"
+    ok, detail = commit_fn(p, files, subject)
+    tail = (f"; принято с замечаниями, находок вне блокирующих: {remarks}"
+            if remarks else "")
+    result.update(applied=ok, detail=f"журнал: {'добавлена строка' if added else 'уже был'}; "
+                                     f"коммит/пуш: {'ok ' + detail if ok else detail}{tail}")
+    # sha коммита для истории: свой коммит стража из detail, иначе — коммит из ревью (D5).
+    match = re.match(r"^([0-9a-f]{7,40})(?:\s|$)", detail.strip())
+    result["commit"] = match.group(1) if match else commit
+    touch(f"close_step:{step['id']}")
+    if ok:
+        if runs_only:
+            closing = f"прогоны зелёные, вердикта нет — риск {risk}, коммит {detail}"
+        elif remarks:
+            closing = f"принято с замечаниями, находок вне блокирующих: {remarks}"
+        else:
+            closing = f"ревью APPROVE, коммит {detail}"
+        # Строка прогона (план 9, S2) — та же, что в журнале и в карточке: владелец
+        # читает её в момент закрытия, а не из файла журнала.
+        counter = runs_counter(runs_proof_for(p, step["id"], commit))
+        say(f"✅ план {plan_id}, шаг {step['id']} закрыт ({closing}). "
+            + (f"{counter}. " if counter else "")
+            + "Следующий шаг стартует автоматически")
+    else:
+        state["pending_commit"] = {"files": files, "step": step["id"], "reason": detail,
+                                   "message": subject}
+        save_state(p, state)
+        say(f"шаг {step['id']} принят ревью, но коммит/пуш не выполнен: {detail}. "
+            f"Повторю сам, как только дерево освободится")
+
+
+def _apply_write_retro(p, result, say, touch, action):
+    """Применение решения `write_retro`: тело ветви, вынесенное из `run_gate`.
+
+    Логика не менялась (19-S13, Д2): те же проверки, те же тексты, тот же порядок.
+    `return` внутри тела значит «тик здесь закончен»; итог несёт `result`,
+    который функция меняет по месту.
+    """
+    path = Path(p.cfg.reviews_dir) / f"retro-{p.plan_id}.md"
+    rel = p.cfg.rel(path)
+    if path.exists():                      # идемпотентность: файл уже положен (D8)
+        result.update(applied=False, detail=f"ретроспектива уже есть: {rel}")
+        return
+    try:
+        text = Path(p.plan_file).read_text(encoding="utf-8", errors="replace")
+        # Причины кругов — из истории тиков (§4.3): ретроспектива отвечает на «что мешало»
+        # числами, а не пересказом. Истории нет — счёт нулевой, строка та же: владелец
+        # видит «0 кругов», а не догадывается, считали ли вообще.
+        records, _total, _bad = history_lines(p.cfg)
+        rounds = round_cause_counts(records, p.plan_id)
+        state_io.atomic_write_text(
+            path, analyze.retro_text(text, p.cfg.rel(Path(p.plan_file)), p.plan_id,
+                                     _local_date(_now()), rounds))
+    except OSError as exc:
+        print(f"[retro] черновик не записан: {exc}", file=sys.stderr)
+        result.update(applied=False, detail=f"ретроспектива не записана: {rel}")
+        return
+    result.update(applied=True, detail=f"черновик ретроспективы: {rel}")
+    touch(f"retro:{p.plan_id}")
+    say(f"📝 план {p.plan_id} закрыт — ретроспектива: {rel} (заполняет владелец)")
+
+
+def _apply_note_growth(p, ctx, decision, result, touch, state, action):
+    """Применение решения `note_growth`: тело ветви, вынесенное из `run_gate`.
+
+    Логика не менялась (19-S13, Д2): те же проверки, те же тексты, тот же порядок.
+    `return` внутри тела значит «тик здесь закончен»; итог несёт `result`,
+    который функция меняет по месту.
+    """
+    # Правило понижено до замера (умолчание с 19.11.2026): цифры в состояние, работа
+    # дальше. Состояние сохраняется здесь же: метка версии в базе правки не даёт писать
+    # этот же замер каждый тик — без записи на диск тик повторял бы замер бесконечно.
+    growth = decision.get("growth")
+    detail = str(decision.get("reason") or "замер роста плана")
+    if isinstance(growth, dict) and growth:
+        _record_plan_growth(state, ctx, growth)
+        save_state(p, state)
+        touch(f"growth:{p.plan_id}")
+    result.update(applied=False, detail=detail)
+
+
+def _apply_retry_card(p, decision, result, say, touch, state, action):
+    """Применение решения `retry_card`: тело ветви, вынесенное из `run_gate`.
+
+    Логика не менялась (19-S13, Д2): те же проверки, те же тексты, тот же порядок.
+    `return` внутри тела значит «тик здесь закончен»; итог несёт `result`,
+    который функция меняет по месту.
+    """
+    # Инфраструктурный повтор (план 19, S4): ту же карточку возвращаем в очередь.
+    cid = str(decision.get("card") or "")
+    kind = str(decision.get("kind") or "")
+    reason = str(decision.get("reason") or "инфраструктурный сбой: повтор карточки")
+    res = _run([_hermes(), "kanban", "--board", str(p.cfg.board or ""),
+                "unblock", cid, "--reason", reason], Path(p.repo), timeout=60)
+    if res is None or res.returncode != 0:
+        text = "" if res is None else " ".join(
+            ((res.stderr or res.stdout) or "").split())[:200]
+        fail = (f"карточка {cid} не вернулась в очередь после инфраструктурного сбоя:"
+                f" {text or 'борда не ответила'}")
+        write_stop(p, fail, "gate", kind="incident", code="infra_retry_failed")
+        result.update(applied=True, detail=fail)
+        touch("stop:infra_retry")
+        say("⛔ " + fail)
+        return
+    key = f"{kind}:{cid}"
+    retries = _dict_field(state.get("infra_retries"))
+    retries[key] = int(retries.get(key) or 0) + 1
+    state["infra_retries"] = retries
+    save_state(p, state)
+    result.update(applied=True, detail=reason)
+    touch(f"retry_card:{cid}")
+    print(f"карточка {cid} возвращена в очередь ({kind}): {reason}", file=sys.stderr)
+    # Владелец видит перезаказ каналом уведомления, а не только строкой stderr (Д4):
+    # «молча» в классе сбоя значит «без стопа и без круга правок», а не «без сообщения».
+    # Одно уведомление на один повтор: ветвь отказа `unblock` выше зовёт `say` сама, и
+    # сюда управление не доходит.
+    say(f"🔁 карточка {cid} ({kind}) перезаказана: шлюз перезапускался — это сбой "
+        f"доставки, а не провал работы; круг правок не тратится")
+
+
+def _apply_stop(p, ctx, decision, result, say, touch, state, action):
+    """Применение решения `stop`: тело ветви, вынесенное из `run_gate`.
+
+    Логика не менялась (19-S13, Д2): те же проверки, те же тексты, тот же порядок.
+    `return` внутри тела значит «тик здесь закончен»; итог несёт `result`,
+    который функция меняет по месту.
+    """
+    reason = decision.get("reason", "")
+    # Отчёт о расширении плана (S4) — в состояние плана: цифры переживают тик, а метка
+    # версии плана говорит, что по ней решение уже вынесено (иначе owner-стоп
+    # повторялся бы после каждого `--resume`).
+    growth = decision.get("growth")
+    if isinstance(growth, dict) and growth:
+        _record_plan_growth(state, ctx, growth)
+    # Отметка «доложено» у правила «0 закрытых» (12-S2): owner-стоп ставится один раз,
+    # иначе он повторялся бы каждый тик и после `--resume`. Касается только решения с
+    # `zero_fix`: прочие стопы базу правки не трогают и правило не гасят.
+    zero_fix = decision.get("zero_fix")
+    if zero_fix:
+        fix_baseline = state.get("prompt_fix_baseline")
+        if isinstance(fix_baseline, dict) and fix_baseline:
+            fix_baseline["reported_round"] = int(zero_fix)
+    previous = (ctx.get("stop") or {}).get("reason")
+    # `kind` из решения: эскалация владельцу (`owner`) не должна сниматься тиком сама (D6).
+    write_stop(p, reason, "gate", kind=decision.get("kind") or "incident",
+               code=str(decision.get("code") or "gate_stop"))
+    # Отметка «по этой карточке уже доложено» (план 10, S2A): owner-стоп снимает только
+    # владелец, и без отметки тот же стоп ставился бы после каждого `--resume`. Пишет
+    # применение, а не `decide`: решение остаётся чистым и без записи на диск.
+    marked = decision.get("card_deadline")
+    if marked and str(state.get("card_deadline_reported") or "") != str(marked):
+        state["card_deadline_reported"] = str(marked)
+        save_state(p, state)
+    # Отметка попытки у стопа возраста (19-S3, Д4): маркер `run_id@started_at`, а не
+    # id карточки — та же попытка после `--resume` повторного стопа не даёт, новая
+    # строка `task_runs` (новый маркер) даёт. Поле `card_deadline` не занимается.
+    marked_run = decision.get("run_deadline")
+    if marked_run and str(state.get("run_deadline_reported") or "") != str(marked_run):
+        state["run_deadline_reported"] = str(marked_run)
+        save_state(p, state)
+    result.update(applied=True, detail=reason)
+    touch("stop")
+    # Замер — комментарием в карточку правок: без него лимит выглядел бы молчаливым
+    # запретом (исполнитель не узнал бы, за что получил стоп). Карточка названа в самом
+    # решении: второй раз искать её перебором `ctx` незачем. Отказ `_comment` —
+    # предупреждение, а не тишина: цифры остались в состоянии плана, и владелец узнаёт,
+    # что исполнитель их не увидел.
+    comment = decision.get("comment") or {}
+    if growth and comment.get("card") and comment.get("text"):
+        if _comment(p, str(comment["card"]), str(comment["text"])):
+            say(f"📏 замер расширения плана — комментарием в карточку {comment['card']}")
+        else:
+            say(f"  замер расширения плана не ушёл комментарием "
+                f"(карточка {comment['card']}) — он остался в состоянии плана: "
+                f"plan_growth_report")
+    if previous != reason:
+        extra = decision.get("details") or ""
+        # Owner-стоп тик не снимает сам (`decide`), поэтому не обещаем самовосстановление.
+        owner_stop = (decision.get("kind") or "") == "owner"
+        todo = [line.lstrip("-—•* ").strip() for line in extra.splitlines() if line.strip()]
+        todo = [item for item in todo if item]
+        todo.append("снять стоп, когда причина устранена: python .pipeline/gate.py --resume")
+        attention(p.cfg, attention_text(
+            p.plan_id, reason,
+            evidence=[f"тип остановки: {'решение владельца' if owner_stop else 'инцидент'}",
+                      f"стоп-флаг: {Path(p.stop_file).name}",
+                      "до снятия стопа шаги плана не двигаются"],
+            todo=todo,
+            commands=[f"python .pipeline/gate.py --status --plan {p.plan_id}",
+                      "python .pipeline/gate.py --resume"]),
+            f"stall:{p.plan_id}", say)
+
 
 
 def run_gate(p: Paths, execute: bool = True, create_card=_create_card,
@@ -11456,881 +10060,68 @@ def run_gate(p: Paths, execute: bool = True, create_card=_create_card,
     # применение, а не `decide`; `--status` сюда не доходит (выше `if not execute: return`).
     apply_queue(p, ctx, decision)
     if action == "queue_wait":
-        # Ожидание очереди: карточки нет и уведомления нет (Д8) — видимый след только строка
-        # статуса и запись в `queue.json`, уже записанная `apply_queue`.
-        result.update(applied=False, detail=str(decision.get("reason") or ""))
+        _apply_queue_wait(decision, result, action)
         return result
     if action == "idle":
-        # Простой виден только здесь (и в tick), поэтому и записывается здесь.
-        if decision.get("approval_blocked"):
-            # Сторож простоя для неутверждённого плана не запускается: иначе владелец
-            # получит второе уведомление о том же плане.
-            approval_notice(p, ctx, decision, say)
-            result["watch"] = {"notice": False, "waiting_since": None}
-            return result
-        result["watch"] = watch_idle(p.cfg, p, ctx, decision, say)
+        _apply_idle(p, ctx, decision, result, say, action)
         return result
     # ANCHOR:hold_risk_action — стабильная ссылка для спеки и ревью
     if action == "hold_risk":
-        step = decision["data"]
-        hold = set(_list_field(state.get("hold_steps")))
-        hold.add(str(step["id"]).upper())
-        state["hold_steps"] = sorted(hold)
-        # Это ДЕЙСТВИЕ, а не простой: при нескольких действиях за тик (max_actions > 1)
-        # hold ставится первым и не теряется. `touch` сохраняет ТОТ ЖЕ словарь состояния,
-        # поэтому запись hold_steps уходит на диск вместе с отметкой о тике.
-        touch(f"hold_risk:{step['id']}")
-        reason = decision.get("reason", "")
-        say("⏸ " + reason)
-        result.update(applied=True, detail=reason)
+        _apply_hold_risk(decision, result, say, touch, state, action)
         return result
     if action == "escalate_attempt":
-        # Повтор убитой по лимиту попытки (17-S4, П6): та же карточка вида, но с лимитом
-        # в `factor` раз больше и с меткой эскалации в состоянии. Ключ — вид плюс номер
-        # попытки (Д1): номер в ключе значит попытку, а не круг правок.
-        step = ctx.get("next") or {}
-        step_id = str(step.get("id") or "")
-        kind = str(decision.get("kind") or "")
-        attempt = _as_int(decision.get("attempt"), 2)
-        limit_s = _as_int(decision.get("limit_s"), 0)
-        cards = card_of(ctx.get("cards") or [], kind)
-        killed = cards[-1] if cards else {}
-        killed_id = str(killed.get("id") or decision.get("card") or "")
-        numbers = [str(item) for item in (decision.get("numbers") or [])]
-        # 1) Убитая карточка остаётся blocked; ready/todo блокируем, иначе борда подхватит
-        #    её сама и повтор пойдёт с прежним лимитом — ровно та петля, ради которой правило.
-        if str(killed.get("status") or "") in ("ready", "todo"):
-            block_attempt_card(p, killed_id)
-        key = f"planloop:{plan_id}:{step_id}:{kind}:{attempt}"
-        if kind == "step":
-            assignee, _why = assignee_or_stop(step)
-            if assignee is None:
-                return result
-            title = f"[план {plan_id} {step_id} попытка {attempt}] {step.get('title', '')}"
-            # Повтор шага несёт тот же пакет, что и первая карточка (F04/F6): файл уже лежит
-            # в каталоге состояния, сводка читается из него и не пересобирается.
-            body = step_card_body(p, step, prompt_rel(p, step_id),
-                                  package=package_for_card(p, step))
-            skills = p.cfg.step_skills
-        else:
-            assignee = p.cfg.prompter
-            title = (f"[постановка {plan_id} {step_id} попытка {attempt}] "
-                     f"{step.get('title', '')}")
-            body = prompt_order_body(p, step)
-            skills = p.cfg.prompt_skills
-        cid = create_card(p, title, body, assignee, key, skills,
-                          max_runtime=f"{limit_s // 60}m" if limit_s else None)
-        if trust_stopped():
-            # Заказ остановлен правилом доверия (19-S7): свой стоп «повтор не заказан» здесь
-            # перебил бы причину доверия и увёл владельца не к той команде.
-            return result
-        if reused_card(cid, key, f"повтор {step_id}"):
-            return result
-        if not cid:
-            reason = (f"повтор шага {step_id} не заказан: карточку {key} создать не удалось, "
-                      f"карточка убитой попытки {killed_id} осталась blocked")
-            write_stop(p, reason, "gate", kind="incident", code="retry_failed")
-            result.update(applied=True, detail=reason)
-            touch("stop:escalate")
-            say("⛔ " + reason)
-            return result
-        # 2) Числа — комментарием в убитую карточку ПОСЛЕ успешного заказа: без них
-        #    исполнитель повтора не узнает, за что получил повышенный лимит, а до заказа
-        #    они повторялись бы на каждом тике, пока карточку не удаётся создать. Отказ
-        #    комментария — предупреждение (`[comment]` в stderr), не остановка тика.
-        if killed_id and numbers:
-            _comment(p, killed_id, escalate_comment(decision))
-        # 3) Метка эскалации — после заказа: `step_metrics.record` помечает `escalated`
-        #    именно эту карточку, и до её появления метке нечего означать (Д7).
-        write_runtime_guard(p, {
-            "step": step_id, "card": cid, "limit_s": limit_s,
-            "prev_limit_s": _as_int((ctx.get("attempts") or [{}])[-1].get("limit_s"), 0),
-            "escalations": max(attempt - 2, 0),
-            "at": time.strftime("%d.%m.%Y %H:%M:%S")})
-        result.update(applied=True,
-                      detail=f"повтор {step_id} ({kind}): карточка {cid}, лимит {limit_s} с")
-        touch(f"escalate_attempt:{cid}")
-        say(f"🔁 шаг {step_id}: попытка {attempt} после убийства по лимиту — "
-            f"карточка {cid}, лимит {limit_s} с")
+        _apply_escalate_attempt(p, ctx, decision, result, say, touch, create_card, assignee_or_stop, reused_card, trust_stopped, plan_id, action)
         return result
     if action == "create_step":
-        step = decision["data"]
-        prompt = prompt_rel(p, step["id"])
-        if prompt is None and p.cfg.require_prompt:
-            # Шаг без постановки не начинается: заказ промптеру + инцидентный стоп,
-            # который снимется сам, как только файл постановки появится.
-            order_key = f"planloop:{plan_id}:{step['id']}:prompt"
-            order_id = create_card(p, f"[постановка {plan_id} {step['id']}] {step['title']}",
-                                   prompt_order_body(p, step), p.cfg.prompter, order_key,
-                                   p.cfg.prompt_skills, max_runtime=p.cfg.prompt_runtime)
-            if trust_stopped():
-                # Постановщик не доверен проекту: стоп `trust_untrusted` уже стоит, и текст
-                # про «заказана роли … (карточку создать не удалось)» был бы ложью (19-S7, F1).
-                return result
-            where = f"карточка {order_id}" if order_id else "карточку заказа создать не удалось"
-            reason = (f"нет постановки шага {step['id']}: заказана роли {p.cfg.prompter} ({where}); "
-                      f"ожидается {p.cfg.rel(Path(p.cfg.prompts_dir))}/<дата>_{plan_id}-{step['id']}"
-                      f"_prompt.md — шаг не начинаю")
-            current = load_stop(p) or {}
-            if current.get("reason") == reason:
-                result.update(applied=False, detail=reason)
-                return result
-            write_stop(p, reason, "gate", kind="incident", code="prompt_missing")
-            result.update(applied=True, detail=reason)
-            touch("stop:no_prompt")
-            say("⛔ " + reason)
-            return result
-        key = f"planloop:{plan_id}:{step['id']}:step"
-        # Страховка: при текущем порядке решений тот же шаг уже остановлен в `_decide_base`
-        # (`assignee_error`), поэтому здесь проверка срабатывает только для правок.
-        assignee, reason = assignee_or_stop(step)
-        if assignee is None:
-            return result
-        # Пакет шага собирается здесь ОДИН раз: тело карточки и комментарий несут один и тот же
-        # путь и одни числа (план 9, S5). Файл остаётся входом ревьюера — тот же, без пересборки.
-        package = package_for_card(p, step)
-        cid = create_card(p, f"[план {plan_id} {step['id']}] {step['title']}",
-                          step_card_body(p, step, prompt, package=package), assignee, key,
-                          p.cfg.step_skills, max_runtime=p.cfg.step_runtime)
-        if trust_stopped():
-            # Профиль-исполнитель не доверен проекту: причина и стоп уже от `trust_gate`,
-            # карточки нет — «не смог создать» и `create_step:None` были бы ложью (F1).
-            return result
-        if reused_card(cid, key, f"шаг {step['id']}"):
-            return result
-        result.update(applied=bool(cid), detail=f"карточка шага: {cid}")
-        touch(f"create_step:{cid}")
-        if cid:
-            package_note = package_comment(package)
-            if package_note:
-                _comment(p, cid, package_note)
-            summary = _step_summary(step)
-            lines = [f"план {plan_id}, шаг {step['id']} взят в работу — {step['title']}",
-                     f"  что делаем: {summary}"]
-            # Разведка закрылась исходом «готового нет»: владелец должен видеть, что план
-            # идёт своим решением, а не по найденному готовому (D7).
-            if ctx.get("scout_note"):
-                lines.insert(0, ctx["scout_note"])
-            dod = " ".join(str(step.get("dod") or "").split())
-            if dod and dod[:60] != summary[:60]:
-                lines.append(f"  готово, когда: {dod[:240]}")
-            lines.append(f"  карточка {cid}")
-            say("\n".join(lines))
-            # Расхождение «отчёт говорит одно, реестр другое» уходит в карточку ревью: именно она
-            # вела реестр. Шаг пишется комментарием только пока журнал открыт — после первой
-            # строки журнала план уже не плановый, и ревью задним числом не догоняем.
-            note = verdict_discrepancy_text(ctx)
-            review_cards = ctx.get("plan_review_cards") or []
-            if note and review_cards and not ctx.get("plan_started_journal"):
-                if _comment(p, str(review_cards[-1]["id"]),
-                            "ЗАМЕЧАНИЕ СТРАЖА\n" + note):
-                    say("  замечание о расхождении вердикта — комментарием в карточку ревью "
-                        f"{review_cards[-1]['id']}")
-        else:
-            say(f"не смог создать карточку шага {step['id']} — проверь `hermes kanban ls`")
+        _apply_create_step(p, ctx, decision, result, say, touch, create_card, assignee_or_stop, reused_card, trust_stopped, plan_id, action)
         return result
     if action == "create_scout":
-        # Разведка планового уровня: ключ без шага, `--parent` не ставится. Форма ключа та же,
-        # что у соседей: `planloop:<план>:scout` (C4, C5).
-        key = f"planloop:{plan_id}:{SCOUT_KEY}"
-        profile = scout_profile(p.cfg)
-        cid = create_card(p, f"[разведка {plan_id}] Разведка плана: готовые решения",
-                          scout_card_body(p, ctx.get("steps") or []), profile, key,
-                          scout_skills(p.cfg), max_runtime=scout_runtime(p.cfg))
-        if trust_stopped():
-            # Профиль разведки не доверен: стоп `trust_untrusted` уже стоит (F1, 19-S7).
-            return result
-        if reused_card(cid, key, "разведка плана"):
-            return result
-        result.update(applied=bool(cid),
-                      detail=(f"карточка разведки: {cid} (профиль {profile})" if cid
-                              else "карточку разведки создать не удалось"))
-        touch(f"create_scout:{cid}")
-        if cid:
-            say(f"план {plan_id}: разведка готовых решений — карточка {cid} "
-                f"(профиль {profile}), план ждёт её результата")
-        else:
-            say("карточку разведки создать не удалось, проверь `hermes kanban ls`")
+        _apply_create_scout(p, ctx, result, say, touch, create_card, reused_card, trust_stopped, plan_id, action)
         return result
     if action == "create_plan_review":
-        # Ревью плана — карточка планового уровня: ключ без шага, `--parent` не ставится.
-        # Номер круга живёт отдельным сегментом ключа: первый круг — как у соседей.
-        round_no = int(decision.get("round") or 1)
-        key = f"planloop:{plan_id}:{PLAN_REVIEW_KEY}"
-        if round_no > 1:
-            key += f":{round_no}"
-        profile = plan_review_profile(p.cfg)
-        report_rel = plan_review_rel(p)
-        cid = create_card(p, f"[ревью плана {plan_id}] Ревью плана: замысел до кода",
-                          plan_review_card_body(p, p.cfg.rel(Path(p.plan_file)), report_rel,
-                                                profile, round_no=round_no),
-                          profile, key, plan_review_skills(p.cfg),
-                          max_runtime=plan_review_runtime(p.cfg))
-        if trust_stopped():
-            # Ревьюер плана не доверен: стоп с командой доверия уже записан (F1, 19-S7).
-            return result
-        if reused_card(cid, key, "ревью плана"):
-            return result
-        result.update(applied=bool(cid), detail=f"карточка ревью плана: {cid}")
-        if cid:
-            # Сбой создания карточки состояние НЕ пишет: `touch` перевёл бы план в
-            # «идущие» (`registry.plan_started`) и открыл бы шаги без вердикта
-            # (находка 1 ревью 5-S5). Без отметки следующий тик честно повторит заказ.
-            touch(f"create_plan_review:{cid}")
-        if cid:
-            say(f"план {plan_id}: ревью плана как отдельный шаг — карточка {cid} "
-                f"(профиль {profile}, круг {round_no}); шаги не начинаются без APPROVE")
-        else:
-            say(f"план {plan_id}: не смог поставить ревью плана — проверь `hermes kanban ls`")
+        _apply_create_plan_review(p, decision, result, say, touch, create_card, reused_card, trust_stopped, plan_id, action)
         return result
     if action == "create_plan_fix":
-        # Один круг правок плана (D7): ключ с маркером круга ревью, дальше — повторное
-        # ревью. Маркер — номер круга ревью, по которому пришёл отказ (T3e), он же делит
-        # бюджет отказов; тело карточки по-прежнему говорит «круг 1» правок.
-        review_round = int(decision.get("review_round") or 1)
-        # Номер в ключе — по числу уже созданных правок, а не по кругу ревью: после
-        # переутверждения план получает свежий круг ревью (`review_round` снова 1), а
-        # ключ `planfix:1` занят выполненной карточкой прошлой версии. `hermes kanban
-        # create` идемпотентен по ключу и вернул бы её — новых правок не появилось бы.
-        key_round = next_fix_round(ctx.get("plan_fix_cards") or [], review_round)
-        key = f"planloop:{plan_id}:{PLAN_FIX_KEY}:{key_round}"
-        # Номер в заголовке и теле — круг эпохи (столько правок уже было при этой метке
-        # переутверждения), а не `key_round`: ключ нумеруется по всем правкам за жизнь
-        # плана, и заголовок читался как «круг 5 из 4» при бюджете в четыре круга.
-        display_round = int(decision.get("round") or key_round)
-        profile = plan_fix_profile(p.cfg)
-        report_rel = plan_review_rel(p)
-        # Открытые ID реестра — первыми: ими и продиктован вердикт, когда реестр сильнее отчёта.
-        # Отчёт остаётся запасным путём для планов без реестра (и для шагов до 7-S1).
-        findings = (open_findings_lines(ctx)
-                    or _blocking_findings(plan_review_path(p), FINDINGS_LIMIT)
-                    or _review_findings(plan_review_path(p), FINDINGS_LIMIT))
-        cid = create_card(p, f"[правки плана {plan_id}] Правки плана по ревью (круг {display_round})",
-                          plan_fix_card_body(p, p.cfg.rel(Path(p.plan_file)), report_rel,
-                                             findings, round_no=display_round,
-                                             max_rounds=plan_fix_budget(ctx)),
-                          profile, key, plan_fix_skills(p.cfg),
-                          max_runtime=plan_fix_runtime(p.cfg))
-        if trust_stopped():
-            # Правка плана не заказана: профиль не доверен, стоп уже с командой (F1, 19-S7).
-            return result
-        if reused_card(cid, key, "правка плана по ревью"):
-            return result
-        result.update(applied=bool(cid), detail=f"карточка правок плана: {cid}")
-        if cid:
-            # Базовая версия плана ДО правки (S4): иначе расширение сравнивать не с чем.
-            state["plan_fix_baseline"] = plan_fix_snapshot(p, key_round, ctx, findings)
-            touch(f"create_plan_fix:{cid}")
-            # Правит план не тот, кто пишет отчёт: расхождение вердикта адресуется автору отчёта.
-            note = verdict_discrepancy_text(ctx)
-            review_cards = ctx.get("plan_review_cards") or []
-            if note and review_cards:
-                if _comment(p, str(review_cards[-1]["id"]),
-                            "ЗАМЕЧАНИЕ СТРАЖА\n" + note):
-                    say("  замечание о расхождении вердикта — комментарием в карточку ревью "
-                        f"{review_cards[-1]['id']}")
-        if cid:
-            # Находки — в сообщение, не только счётом: владелец должен видеть, что править,
-            # не открывая панель (0.34.0). Порядок строк — как в реестре.
-            say(plan_fix_notice(plan_id, cid, profile, key_round,
-                                ctx.get("plan_findings") or []))
-        else:
-            say(f"план {plan_id}: не смог поставить правку плана — проверь `hermes kanban ls`")
+        _apply_create_plan_fix(p, ctx, decision, result, say, touch, state, create_card, reused_card, trust_stopped, plan_id, action)
         return result
     if action == "create_scout_fix":
-        # Правка плана по разведке (0.20.0): ключ планового уровня с номером круга, как у
-        # ревью плана; `--parent` не ставится. Роль та же, что у правки по ревью (D3):
-        # профиль, скиллы и лимит читаются теми же владельческими ключами конфига.
-        round_no = int(decision.get("round") or 1)
-        key = f"planloop:{plan_id}:{PLAN_SCOUTFIX_KEY}:{round_no}"
-        profile = plan_fix_profile(p.cfg)
-        cid = create_card(
-            p, f"[правка по разведке {plan_id}] Правка плана по разведке (круг {round_no})",
-            scout_fix_card_body(p, ctx, round_no), profile, key, plan_fix_skills(p.cfg),
-            max_runtime=plan_fix_runtime(p.cfg))
-        if trust_stopped():
-            # Правка по разведке не заказана: профиль не доверен, причина уже в стопе (F1).
-            return result
-        if reused_card(cid, key, "правка плана по разведке"):
-            return result
-        result.update(applied=bool(cid), detail=f"карточка правки плана по разведке: {cid}")
-        if cid:
-            # Сбой создания состояние не пишет (как у ревью плана): без отметки следующий
-            # тик честно повторит заказ, а план не «станет идущим» из-за промаха борды.
-            touch(f"create_scout_fix:{cid}")
-            say(f"план {plan_id}: разведка не учтена в плане — правку заказываю карточкой "
-                f"{cid} (профиль {profile}, круг {round_no}); после правки план надо "
-                f"переутвердить")
-        else:
-            say(f"план {plan_id}: не смог поставить правку плана по разведке — "
-                f"проверь `hermes kanban ls`")
+        _apply_create_scout_fix(p, ctx, decision, result, say, touch, create_card, reused_card, trust_stopped, plan_id, action)
         return result
     if action == "create_prompt":
-        # Постановка N+1: заказ заранее (правило 2) и заказ вместо закрытия (правило 1).
-        step = decision["data"]
-        step_id = step["id"]
-        after_close = bool(decision.get("after_close"))
-        block_reason = str(decision.get("reason") or "")
-        try:
-            contract = collector(p, step_id).get("next") or {}
-        except SystemExit as exc:
-            reason = f"постановка {step_id} не заказана: {exc}"
-            write_stop(p, reason, "gate", kind="incident", code="prompt_order_failed")
-            result.update(applied=True, detail=reason)
-            touch("stop:no_contract")
-            say("⛔ " + reason)
-            return result
-        data = contract or step
-        key = f"planloop:{plan_id}:{step_id}:prompt"
-        cid = create_card(p, f"[постановка {plan_id} {step_id}] {data.get('title', '')}",
-                          prompt_order_body(p, data), p.cfg.prompter, key,
-                          p.cfg.prompt_skills, max_runtime=p.cfg.prompt_runtime)
-        if trust_stopped():
-            # Постановка не заказана: профиль промптера не доверен, стоп уже стоит (F1).
-            return result
-        where = f"карточка {cid}" if cid else "карточку заказа создать не удалось"
-        ordered = f"постановка {step_id} заказана заранее: {where}"
-        result.update(applied=bool(cid),
-                      detail=f"{block_reason}; {ordered}" if after_close else ordered)
-        touch(f"create_prompt:{cid}")
-        # Молчим, если это плановый предзаказ: сообщение — только про гейт закрытия.
-        if after_close:
-            say(f"⛔ {block_reason}. {ordered} — как только постановка появится, шаг закроется сам")
+        _apply_create_prompt(p, decision, result, say, touch, create_card, trust_stopped, plan_id, action)
         return result
     if action == "create_review":
-        step, attempt = decision["data"], decision["attempt"]
-        key = f"planloop:{plan_id}:{step['id']}:review:{attempt}"
-        report_rel = _report_rel(p, step["id"])
-        cid = create_card(p, f"[ревью {plan_id} {step['id']} #{attempt}] {step['title']}",
-                          review_card_body(p, step, attempt, report_rel,
-                                           prompt_rel(p, step["id"]),
-                                           runs=ctx.get("step_runs")),
-                          p.cfg.reviewer, key, p.cfg.review_skills,
-                          parent=decision.get("parent"),
-                          max_runtime=p.cfg.review_runtime)
-        if trust_stopped():
-            # Ревью не заказано: профиль ревьюера не доверен проекту, стоп уже стоит (F1).
-            return result
-        result.update(applied=bool(cid), detail=f"карточка ревью: {cid}")
-        touch(f"create_review:{cid}")
-        if cid:
-            say(f"план {plan_id}, шаг {step['id']} исполнен, отправлен на ревью "
-                f"(карточка {cid})")
-            # Строка прогона в том же уведомлении, что и в карточке и в журнале (S2):
-            # владелец без опыта читает её как единственный факт «чего проверили».
-            runs = ctx.get("step_runs")
-            counter = runs_counter(runs)
-            if counter:
-                say(f"  {counter} — доказательство "
-                    f"{p.cfg.rel(runs_proof_path(p, step['id'], str(runs.get('sha') or '')))}")
-        else:
-            say(f"не смог поставить ревью шага {step['id']} плана {plan_id}")
+        _apply_create_review(p, ctx, decision, result, say, touch, create_card, trust_stopped, plan_id, action)
         return result
     if action == "create_prompt_review":
-        step = decision["data"]
-        round_no = int(decision.get("round") or 1)
-        repeat = int(decision.get("repeat") or 0)
-        if repeat > 0:
-            # Повтор ревью редакции: ключ первой ревью занят, идемпотентная карточка вернула бы
-            # закрытую без отчёта (см. `_prompt_review_repeat_key`).
-            key = f"planloop:{plan_id}{_prompt_review_repeat_key(step['id'], round_no, repeat)}"
-        else:
-            key = f"planloop:{plan_id}:{step['id']}:promptreview"
-            if round_no > 1:
-                key += f":{round_no}"
-        report_rel = prompt_review_rel(p, step["id"])
-        cid = create_card(p, f"[ревью постановки {plan_id} {step['id']}] {step['title']}",
-                          prompt_review_card_body(p, step, report_rel,
-                                                  ctx.get("prompt") or prompt_rel(p, step["id"]),
-                                                  round_no=round_no),
-                          p.cfg.reviewer, key, p.cfg.review_skills,
-                          max_runtime=p.cfg.review_runtime)
-        if trust_stopped():
-            # Ревью постановки не заказано: профиль ревьюера не доверен (F1, 19-S7).
-            return result
-        result.update(applied=bool(cid), detail=f"карточка ревью постановки: {cid}")
-        if cid:
-            # Опора отпечатка входа (план 12, S1): «эта редакция уходит ревьюеру». Пишется и
-            # тогда, когда идемпотентный ключ вернул прежнюю карточку: ревью относится именно
-            # к этой редакции, а не к той, что была на момент прошлого заказа.
-            saved = state.get("prompt_input")
-            saved = dict(saved) if isinstance(saved, dict) else {}
-            saved[step["id"]] = {
-                "recon": ctx.get("prompt_recon") or "",
-                "parts": ctx.get("prompt_input_parts") or {},
-                "fp": ctx.get("prompt_input_fp") or "",
-                "at": time.strftime("%d.%m.%Y %H:%M:%S"),
-            }
-            state["prompt_input"] = saved
-        touch(f"create_prompt_review:{cid}")
-        if cid:
-            why = "старше кода" if round_no <= 1 else f"переписана, круг {round_no}"
-            say(f"план {plan_id}: постановка шага {step['id']} {why} — поставил ревью "
-                f"постановки (карточка {cid}), шаг не начинаю")
-        else:
-            say(f"план {plan_id}: не смог поставить ревью постановки шага {step['id']}")
+        _apply_create_prompt_review(p, ctx, decision, result, say, touch, state, create_card, trust_stopped, plan_id, action)
         return result
     if action == "create_prompt_fix":
-        step = decision["data"]
-        round_no = int(decision.get("round") or 1)
-        stale = bool(decision.get("stale"))
-        report_rel = prompt_review_rel(p, step["id"])
-        if stale:
-            # Номер пересборки, а не номер круга правок: серии нумеруются отдельно, иначе
-            # пересбор по свежести съедает бюджет кругов (6-S8A: два круга из шести).
-            rebuild = int(decision.get("rebuild") or 1)
-            limit = int(decision.get("limit") or 0)
-            key = f"planloop:{plan_id}:{step['id']}:promptfix-stale:{rebuild}"
-            title = (f"Пересобрать протухшую постановку шага {step['id']} — {step['title']} "
-                     f"(пересборка {rebuild} из {limit})")
-            body = prompt_stale_card_body(p, step, decision, report_rel)
-        else:
-            key = f"planloop:{plan_id}:{step['id']}:promptfix:{round_no}"
-            title = f"[переписать постановку {plan_id} {step['id']}] {step['title']}"
-            # Пункты C7 «спека не готова» (8-S2B): круг открыт риск-гейтом, а не ревью.
-            spec_items = [str(item) for item in (decision.get("spec") or []) if str(item)]
-            if spec_items:
-                title = f"[дописать спеку постановки {plan_id} {step['id']}] {step['title']}"
-            # Открытые ID реестра — в тело карточки (12-S2): реестр решает вердикт, и правка
-            # обязана закрыть именно его строки. Предел кругов — по риску шага (12-S3).
-            body = prompt_fix_card_body(p, step, round_no, report_rel,
-                                        findings=open_prompt_findings_lines(ctx),
-                                        max_rounds=step_fix_limit(ctx, step),
-                                        report_verdict=str(decision.get("report") or ""),
-                                        spec=spec_items)
-        cid = create_card(p, title, body, p.cfg.prompter, key, p.cfg.prompt_skills,
-                          max_runtime=p.cfg.prompt_runtime)
-        if trust_stopped():
-            # Переписывание постановки не заказано: профиль промптера не доверен (F1).
-            return result
-        result.update(applied=bool(cid), detail=f"карточка переписывания постановки: {cid}")
-        if cid and not stale and not decision.get("spec"):
-            # База правила «0 закрытых» (12-S2): что было открыто до правки. Пишется только
-            # круг правок — пересборка по свежести находок не закрывает и правило не вооружает.
-            # Круг спеки (8-S2B) тоже не пишет: он открыт формой постановки, а не реестром,
-            # и закрытые находки прошлого круга не должны читаться как «правка ничего не
-            # закрыла».
-            state["prompt_fix_baseline"] = {
-                "step": step["id"],
-                "round": round_no,
-                "open_ids": [str(item.get("id") or "")
-                             for item in (ctx.get("prompt_findings") or [])
-                             if str(item.get("status") or "") == "открыто"],
-                "at": time.strftime("%d.%m.%Y %H:%M:%S"),
-            }
-        if cid and stale:
-            # Зеркало счётчика в состоянии плана: источник истины — карточки, но цифра должна
-            # читаться в `--status` даже без борды.
-            mirrors = state.get("stale_rebuilds")
-            mirrors = dict(mirrors) if isinstance(mirrors, dict) else {}
-            mirrors[step["id"]] = int(decision.get("rebuild") or 1)
-            state["stale_rebuilds"] = mirrors
-        touch(f"create_prompt_fix:{cid}")
-        if cid:
-            if stale:
-                say(f"план {plan_id}: постановка шага {step['id']} протухла — "
-                    f"пересобираю автоматически ({decision.get('rebuild')} из "
-                    f"{decision.get('limit')}, карточка {cid})")
-            elif decision.get("spec"):
-                say(f"план {plan_id}: спека шага {step['id']} не готова (C7) — "
-                    f"переписываю постановку автоматически, круг {round_no} (карточка {cid})")
-            else:
-                say(f"план {plan_id}: реестр постановки шага {step['id']} держит "
-                    f"{int(decision.get('open_count') or 0)} открытых находок (отчёт: "
-                    f"{decision.get('report') or '—'}) — переписываю постановку автоматически, "
-                    f"круг {round_no} (карточка {cid})")
-        else:
-            say(f"план {plan_id}: не смог поставить переписывание постановки шага {step['id']}")
+        _apply_create_prompt_fix(p, ctx, decision, result, say, touch, state, create_card, trust_stopped, plan_id, action)
         return result
     if action == "create_rereview":
-        prev_id = decision["step"]
-        try:
-            step_data = collector(p, prev_id).get("next") or {}
-        except SystemExit as exc:
-            reason = f"повторное ревью {prev_id} не поставить: {exc}"
-            write_stop(p, reason, "gate", kind="incident", code="review_failed")
-            result.update(applied=True, detail=reason)
-            touch("stop:no_contract")
-            say("⛔ " + reason)
-            return result
-        key = f"planloop:{plan_id}:{prev_id}:rereview:1"
-        report_rel = _report_rel(p, prev_id)
-        cid = create_card(p, f"[ревью {plan_id} {prev_id} #2] {step_data.get('title', '')}",
-                          review_card_body(p, step_data, 2, report_rel,
-                                           prompt_rel(p, prev_id)),
-                          p.cfg.reviewer, key, p.cfg.review_skills,
-                          parent=decision.get("parent"), max_runtime=p.cfg.review_runtime)
-        if trust_stopped():
-            # Повторное ревью не заказано: профиль ревьюера не доверен (F1, 19-S7).
-            return result
-        result.update(applied=bool(cid), detail=f"повторное ревью {prev_id}: {cid}")
-        touch(f"create_rereview:{cid}")
-        if cid:
-            say(f"план {plan_id}, шаг {prev_id} закрыт в журнале, но ревью было REQUEST_CHANGES — "
-                f"ставлю повторное ревью (карточка {cid})")
-        else:
-            say(f"не смог поставить повторное ревью шага {prev_id}")
+        _apply_create_rereview(p, decision, result, say, touch, create_card, trust_stopped, plan_id, action)
         return result
     if action == "create_fix":
-        step, round_no = decision["data"], decision["round"]
-        # Красный прогон (план 9, S2, §4 п.7): карточка того же ключа `:fix:<номер>`,
-        # но текст собирает `runs_fix_card_body`, реестр шага НЕ заводится (отчёта ревью
-        # ещё нет), а в уведомление идут числа прогона, а не находки ревьюера.
-        by_runs = bool(decision.get("runs"))
-        assignee, reason = assignee_or_stop(step)
-        if assignee is None:
-            return result
-        rows: list[dict] = []
-        if not by_runs:
-            # Реестр шага (13-S2, §4.5): память круга заводится стражем до карточки — у
-            # ревьюера файла ещё нет, а карточка правок обязана назвать открытые строки.
-            # Ошибка реестра — инцидентный стоп: шаг не продолжается без памяти кругов.
-            try:
-                rows = ensure_step_findings(p, step, _report_rel(p, step["id"]))
-            except (GateError, OSError, ValueError) as exc:
-                reason = (f"реестр находок шага {step['id']} не заведён: {exc} — карточки "
-                          f"правок нет, шаг без памяти кругов не продолжается")
-                write_stop(p, reason, "gate", kind="incident", code="findings_registry")
-                result.update(applied=True, detail=reason)
-                touch("stop:step_findings")
-                say("⛔ " + reason)
-                return result
-        key = f"planloop:{plan_id}:{step['id']}:fix:{round_no}"
-        report_rel = _report_rel(p, step["id"])
-        max_rounds = step_fix_limit(ctx, step)
-        proof = dict(ctx.get("step_runs") or {}) if by_runs else {}
-        if by_runs:
-            title = f"[прогоны {plan_id} {step['id']} #{round_no}] {step['title']}"
-            body = runs_fix_card_body(p, step, round_no, proof, max_rounds)
-        else:
-            title = f"[правки {plan_id} {step['id']} #{round_no}] {step['title']}"
-            body = fix_card_body(p, step, round_no, report_rel, max_rounds=max_rounds,
-                                 report_verdict=str((ctx.get("verdict") or {})
-                                                    .get("verdict") or ""))
-        cid = create_card(p, title, body, assignee, key, p.cfg.step_skills,
-                          parent=decision.get("parent"), max_runtime=p.cfg.step_runtime)
-        if trust_stopped():
-            # Правки не заказаны: профиль исполнителя не доверен, стоп уже стоит (F1).
-            return result
-        result.update(applied=bool(cid), detail=f"карточка правок: {cid}")
-        touch(f"create_fix:{cid}")
-        if cid and by_runs:
-            # id карточки — в `fix_card` доказательства (F07): без этой записи ветвь
-            # «fix_card заполнен» недостижима, и тик заказал бы второй круг правок на том
-            # же sha вопреки D6. Запись — до конца тика; сбой записи стоп инцидентный.
-            proof["fix_card"] = str(cid)
-            try:
-                save_runs_proof(p, proof)
-            except (GateError, OSError) as exc:
-                reason = (f"карточка правок {cid} создана, но fix_card не записан в "
-                          f"доказательство прогона шага {step['id']}: {exc}")
-                write_stop(p, reason, "gate", kind="incident", code="runs_proof")
-                result.update(applied=True, detail=reason)
-                touch("stop:runs_fix_card")
-                say("⛔ " + reason)
-                return result
-            ctx["step_runs"] = proof
-            red = [row for row in proof.get("runs") or []
-                   if isinstance(row, dict) and row.get("outcome") != "green"]
-            msg = [f"план {plan_id}, прогоны шага {step['id']}: красных {len(red)} из "
-                   f"{int(proof.get('total') or 0)} — карточка правок вместо ревью "
-                   f"(круг {round_no} из {max_rounds})",
-                   f"  {runs_counter(proof)}"]
-            for row in red:
-                msg.append(f"  {row.get('command')} → {row.get('outcome')}")
-            msg.append(f"  карточка правок {cid}")
-            say("\n".join(msg))
-            # Комментарий карточки — тем же текстом, что тело (§4 п.7): отказ не меняет
-            # result и не рвёт тик.
-            _comment(p, cid, body)
-        elif cid:
-            findings = _review_findings(Path(p.repo) / report_rel, 3)
-            msg = [f"план {plan_id}, ревью {step['id']}: нужны правки, круг {round_no} "
-                   f"из {max_rounds}"]
-            if findings:
-                msg.append("  что нашёл ревьюер:")
-                msg += [f"  - {f}" for f in findings]
-            else:
-                msg.append("  замечания в отчёте — разбор ниже")
-            msg.append(f"  подробно: {report_rel}")
-            msg.append(f"  карточка правок {cid}")
-            # Реестр шага — строкой в уведомление: решение по кругу принимается по нему.
-            opened = sum(1 for item in rows if str(item.get("status") or "") == "открыто")
-            msg.append(f"  реестр шага: открытых {opened}, всего {len(rows)}, "
-                       f"файл {step_findings_rel(p, step['id'])}")
-            say("\n".join(msg))
-            # Находки — в саму карточку правок: отказ комментария не меняет result и не
-            # рвёт тик (в `tick` ложный `applied` обрывает цепочку действий).
-            _comment(p, cid, fix_comment_body(p, step, round_no, report_rel,
-                                              decision.get("parent")))
-        elif by_runs:
-            say(f"прогоны {step['id']} красные, но карточку правок создать не удалось")
-        else:
-            say(f"ревью {step['id']}: REQUEST_CHANGES, но карточку правок создать не удалось")
+        _apply_create_fix(p, ctx, decision, result, say, touch, create_card, assignee_or_stop, trust_stopped, plan_id, action)
         return result
     if action == "create_fix_return":
-        # Возврат карточки правок того же круга (13-S4, §4.5): ответ не по форме. Новой
-        # карточки круга нет — ключ с суффиксом `:return`, и `fixes` от неё не растёт.
-        step, round_no = decision["data"], int(decision.get("round") or 1)
-        problems = [str(item) for item in (decision.get("problems") or []) if str(item)]
-        fix_card_id = decision.get("parent")
-        fix_card = next((card for card in (ctx.get("cards") or [])
-                         if str(card.get("id") or "") == str(fix_card_id)), {})
-        assignee = str(fix_card.get("assignee") or "")
-        if not assignee:
-            # Чужой профиль возврату не назначается: пусто в карточке — маршрут шага.
-            assignee, reason = assignee_or_stop(step)
-            if assignee is None:
-                return result
-        key = f"planloop:{plan_id}:{step['id']}:fix:{round_no}:return"
-        report_rel = _report_rel(p, step["id"])
-        cid = create_card(
-            p, f"[возврат правок {plan_id} {step['id']} #{round_no}] {step['title']}",
-            fix_return_card_body(p, step, round_no, problems, report_rel),
-            assignee, key, p.cfg.step_skills,
-            parent=fix_card_id, max_runtime=p.cfg.step_runtime)
-        if trust_stopped():
-            # Возврат правок не заказан: профиль не доверен, причина уже в стопе (F1).
-            return result
-        ids = ", ".join(problems)
-        result.update(applied=bool(cid), detail=f"возврат карточки правок: {cid}, "
-                                               f"без формы: {ids}")
-        touch(f"create_fix_return:{cid}")
-        if cid:
-            say(f"план {plan_id}, шаг {step['id']}: ответ без формы по пунктам {ids} — "
-                f"вернул карточку, круг {round_no}, возврат 1 из 1")
-            # Комментарий по номерам — уведомление, а не источник факта: отказ не меняет
-            # result и не рвёт тик.
-            _comment(p, str(fix_card_id or ""),
-                     fix_return_comment_body(p, step, round_no, problems, fix_card_id))
-        else:
-            say(f"план {plan_id}, шаг {step['id']}: ответ без формы по пунктам {ids}, "
-                f"но карточку возврата создать не удалось")
+        _apply_create_fix_return(p, ctx, decision, result, say, touch, create_card, assignee_or_stop, trust_stopped, plan_id, action)
         return result
     if action == "close_step":
-        step, verdict = decision["data"], decision.get("verdict") or {}
-        runs_only = bool(decision.get("runs_only"))
-        risk = str(step.get("risk") or "normal").strip().lower()
-        nxt = ctx.get("next_step")
-        # Защитная проверка гейта (D10): решение такое состояние уже отсекает, но гонка
-        # (постановку убрали между тиками) не должна закрыть шаг без постановки N+1.
-        if (ctx.get("prefetch") and ctx.get("require_prompt") and nxt
-                and ctx.get("next_prompt") is None):
-            result.update(applied=False, detail=close_block_reason(step["id"], nxt["id"]))
-            return result
-        # Коммит закрытия (S3, D2): у закрытия по вердикту — из отчёта ревью, у закрытия по
-        # прогонам вердикта нет, и коммит берётся из доказательства прогона (решение несёт
-        # `sha`, на котором прогоны исполнялись).
-        commit = verdict.get("commit") or str(decision.get("commit") or "")
-        if commit:
-            exists = _run(["git", "cat-file", "-e", f"{commit}^{{commit}}"], Path(p.repo))
-            if exists.returncode != 0:
-                source = ("доказательство прогона шага" if runs_only
-                          else f"ревью {step['id']} APPROVE")
-                reason = (f"{source} ссылается на несуществующий коммит "
-                          f"{commit} — конвейер остановлен")
-                write_stop(p, reason, "gate", code="commit_missing")
-                result.update(applied=True, detail=reason)
-                touch("stop:bad_commit")
-                say("⛔ " + reason)
-                return result
-        remarks = int(decision.get("remarks") or 0)
-        added = append_journal_row(p, step["id"], step["title"], commit,
-                                   f"{_evidence(p, verdict, remarks, step['id'], runs_only=runs_only, risk=risk)}; "
-                                   f"{journal_scope_tail(p, step, commit)}")
-        if added and remarks:
-            # Замечания не теряются (13-S1, §4.3): строки реестра — ПОСЛЕ журнала (он —
-            # единственное доказательство закрытия) и ДО коммита (реестр входит в тот же
-            # коммит). Повторный тик не дописывает: `append_journal_row` вернула False.
-            try:
-                _register_remarks(p, step, verdict)
-            except (GateError, OSError, ValueError) as exc:
-                reason = (f"замечания ревью {step['id']} не попали в реестр находок плана "
-                          f"({plan_findings_rel(p)}): {exc} — шаг не закрыт коммитом")
-                write_stop(p, reason, "gate", code="findings_registry")
-                result.update(applied=True, detail=reason)
-                touch("stop:findings")
-                say("⛔ " + reason)
-                return result
-        # Отчёт ревью входит в коммит только если он ЕСТЬ (S3, D2): при закрытии по прогонам
-        # отчёта нет, а `git add` на отсутствующий путь возвращает 128 и навсегда вешает
-        # коммит шага в `pending_commit`.
-        files = [p.cfg.rel(Path(p.plan_file))]
-        report_path = Path(verdict["path"]) if verdict.get("path") else None
-        if report_path is not None and report_path.is_file():
-            files.append(p.cfg.rel(report_path))
-        if remarks and plan_findings_path(p).is_file():
-            files.append(plan_findings_rel(p))
-        if runs_only:
-            subject = (f"docs(plan): закрыт шаг {step['id']} плана {plan_id} "
-                       f"(прогоны зелёные, вердикта нет — риск {risk})")
-        elif remarks:
-            subject = (f"docs(plan): закрыт шаг {step['id']} плана {plan_id} "
-                       f"(принято с замечаниями, находок вне блокирующих: {remarks})")
-        else:
-            subject = f"docs(plan): закрыт шаг {step['id']} плана {plan_id} (ревью APPROVE)"
-        ok, detail = commit_fn(p, files, subject)
-        tail = (f"; принято с замечаниями, находок вне блокирующих: {remarks}"
-                if remarks else "")
-        result.update(applied=ok, detail=f"журнал: {'добавлена строка' if added else 'уже был'}; "
-                                         f"коммит/пуш: {'ok ' + detail if ok else detail}{tail}")
-        # sha коммита для истории: свой коммит стража из detail, иначе — коммит из ревью (D5).
-        match = re.match(r"^([0-9a-f]{7,40})(?:\s|$)", detail.strip())
-        result["commit"] = match.group(1) if match else commit
-        touch(f"close_step:{step['id']}")
-        if ok:
-            if runs_only:
-                closing = f"прогоны зелёные, вердикта нет — риск {risk}, коммит {detail}"
-            elif remarks:
-                closing = f"принято с замечаниями, находок вне блокирующих: {remarks}"
-            else:
-                closing = f"ревью APPROVE, коммит {detail}"
-            # Строка прогона (план 9, S2) — та же, что в журнале и в карточке: владелец
-            # читает её в момент закрытия, а не из файла журнала.
-            counter = runs_counter(runs_proof_for(p, step["id"], commit))
-            say(f"✅ план {plan_id}, шаг {step['id']} закрыт ({closing}). "
-                + (f"{counter}. " if counter else "")
-                + "Следующий шаг стартует автоматически")
-        else:
-            state["pending_commit"] = {"files": files, "step": step["id"], "reason": detail,
-                                       "message": subject}
-            save_state(p, state)
-            say(f"шаг {step['id']} принят ревью, но коммит/пуш не выполнен: {detail}. "
-                f"Повторю сам, как только дерево освободится")
+        _apply_close_step(p, ctx, decision, result, say, touch, state, commit_fn, plan_id, action)
         return result
     if action == "write_retro":
-        path = Path(p.cfg.reviews_dir) / f"retro-{p.plan_id}.md"
-        rel = p.cfg.rel(path)
-        if path.exists():                      # идемпотентность: файл уже положен (D8)
-            result.update(applied=False, detail=f"ретроспектива уже есть: {rel}")
-            return result
-        try:
-            text = Path(p.plan_file).read_text(encoding="utf-8", errors="replace")
-            # Причины кругов — из истории тиков (§4.3): ретроспектива отвечает на «что мешало»
-            # числами, а не пересказом. Истории нет — счёт нулевой, строка та же: владелец
-            # видит «0 кругов», а не догадывается, считали ли вообще.
-            records, _total, _bad = history_lines(p.cfg)
-            rounds = round_cause_counts(records, p.plan_id)
-            state_io.atomic_write_text(
-                path, analyze.retro_text(text, p.cfg.rel(Path(p.plan_file)), p.plan_id,
-                                         _local_date(_now()), rounds))
-        except OSError as exc:
-            print(f"[retro] черновик не записан: {exc}", file=sys.stderr)
-            result.update(applied=False, detail=f"ретроспектива не записана: {rel}")
-            return result
-        result.update(applied=True, detail=f"черновик ретроспективы: {rel}")
-        touch(f"retro:{p.plan_id}")
-        say(f"📝 план {p.plan_id} закрыт — ретроспектива: {rel} (заполняет владелец)")
+        _apply_write_retro(p, result, say, touch, action)
         return result
     if action == "note_growth":
-        # Правило понижено до замера (умолчание с 19.11.2026): цифры в состояние, работа
-        # дальше. Состояние сохраняется здесь же: метка версии в базе правки не даёт писать
-        # этот же замер каждый тик — без записи на диск тик повторял бы замер бесконечно.
-        growth = decision.get("growth")
-        detail = str(decision.get("reason") or "замер роста плана")
-        if isinstance(growth, dict) and growth:
-            _record_plan_growth(state, ctx, growth)
-            save_state(p, state)
-            touch(f"growth:{p.plan_id}")
-        result.update(applied=False, detail=detail)
+        _apply_note_growth(p, ctx, decision, result, touch, state, action)
         return result
     if action == "retry_card":
-        # Инфраструктурный повтор (план 19, S4): ту же карточку возвращаем в очередь.
-        cid = str(decision.get("card") or "")
-        kind = str(decision.get("kind") or "")
-        reason = str(decision.get("reason") or "инфраструктурный сбой: повтор карточки")
-        res = _run([_hermes(), "kanban", "--board", str(p.cfg.board or ""),
-                    "unblock", cid, "--reason", reason], Path(p.repo), timeout=60)
-        if res is None or res.returncode != 0:
-            text = "" if res is None else " ".join(
-                ((res.stderr or res.stdout) or "").split())[:200]
-            fail = (f"карточка {cid} не вернулась в очередь после инфраструктурного сбоя:"
-                    f" {text or 'борда не ответила'}")
-            write_stop(p, fail, "gate", kind="incident", code="infra_retry_failed")
-            result.update(applied=True, detail=fail)
-            touch("stop:infra_retry")
-            say("⛔ " + fail)
-            return result
-        key = f"{kind}:{cid}"
-        retries = _dict_field(state.get("infra_retries"))
-        retries[key] = int(retries.get(key) or 0) + 1
-        state["infra_retries"] = retries
-        save_state(p, state)
-        result.update(applied=True, detail=reason)
-        touch(f"retry_card:{cid}")
-        print(f"карточка {cid} возвращена в очередь ({kind}): {reason}", file=sys.stderr)
-        # Владелец видит перезаказ каналом уведомления, а не только строкой stderr (Д4):
-        # «молча» в классе сбоя значит «без стопа и без круга правок», а не «без сообщения».
-        # Одно уведомление на один повтор: ветвь отказа `unblock` выше зовёт `say` сама, и
-        # сюда управление не доходит.
-        say(f"🔁 карточка {cid} ({kind}) перезаказана: шлюз перезапускался — это сбой "
-            f"доставки, а не провал работы; круг правок не тратится")
+        _apply_retry_card(p, decision, result, say, touch, state, action)
         return result
     if action == "stop":
-        reason = decision.get("reason", "")
-        # Отчёт о расширении плана (S4) — в состояние плана: цифры переживают тик, а метка
-        # версии плана говорит, что по ней решение уже вынесено (иначе owner-стоп
-        # повторялся бы после каждого `--resume`).
-        growth = decision.get("growth")
-        if isinstance(growth, dict) and growth:
-            _record_plan_growth(state, ctx, growth)
-        # Отметка «доложено» у правила «0 закрытых» (12-S2): owner-стоп ставится один раз,
-        # иначе он повторялся бы каждый тик и после `--resume`. Касается только решения с
-        # `zero_fix`: прочие стопы базу правки не трогают и правило не гасят.
-        zero_fix = decision.get("zero_fix")
-        if zero_fix:
-            fix_baseline = state.get("prompt_fix_baseline")
-            if isinstance(fix_baseline, dict) and fix_baseline:
-                fix_baseline["reported_round"] = int(zero_fix)
-        previous = (ctx.get("stop") or {}).get("reason")
-        # `kind` из решения: эскалация владельцу (`owner`) не должна сниматься тиком сама (D6).
-        write_stop(p, reason, "gate", kind=decision.get("kind") or "incident",
-                   code=str(decision.get("code") or "gate_stop"))
-        # Отметка «по этой карточке уже доложено» (план 10, S2A): owner-стоп снимает только
-        # владелец, и без отметки тот же стоп ставился бы после каждого `--resume`. Пишет
-        # применение, а не `decide`: решение остаётся чистым и без записи на диск.
-        marked = decision.get("card_deadline")
-        if marked and str(state.get("card_deadline_reported") or "") != str(marked):
-            state["card_deadline_reported"] = str(marked)
-            save_state(p, state)
-        # Отметка попытки у стопа возраста (19-S3, Д4): маркер `run_id@started_at`, а не
-        # id карточки — та же попытка после `--resume` повторного стопа не даёт, новая
-        # строка `task_runs` (новый маркер) даёт. Поле `card_deadline` не занимается.
-        marked_run = decision.get("run_deadline")
-        if marked_run and str(state.get("run_deadline_reported") or "") != str(marked_run):
-            state["run_deadline_reported"] = str(marked_run)
-            save_state(p, state)
-        result.update(applied=True, detail=reason)
-        touch("stop")
-        # Замер — комментарием в карточку правок: без него лимит выглядел бы молчаливым
-        # запретом (исполнитель не узнал бы, за что получил стоп). Карточка названа в самом
-        # решении: второй раз искать её перебором `ctx` незачем. Отказ `_comment` —
-        # предупреждение, а не тишина: цифры остались в состоянии плана, и владелец узнаёт,
-        # что исполнитель их не увидел.
-        comment = decision.get("comment") or {}
-        if growth and comment.get("card") and comment.get("text"):
-            if _comment(p, str(comment["card"]), str(comment["text"])):
-                say(f"📏 замер расширения плана — комментарием в карточку {comment['card']}")
-            else:
-                say(f"  замер расширения плана не ушёл комментарием "
-                    f"(карточка {comment['card']}) — он остался в состоянии плана: "
-                    f"plan_growth_report")
-        if previous != reason:
-            extra = decision.get("details") or ""
-            # Owner-стоп тик не снимает сам (`decide`), поэтому не обещаем самовосстановление.
-            owner_stop = (decision.get("kind") or "") == "owner"
-            todo = [line.lstrip("-—•* ").strip() for line in extra.splitlines() if line.strip()]
-            todo = [item for item in todo if item]
-            todo.append("снять стоп, когда причина устранена: python .pipeline/gate.py --resume")
-            attention(p.cfg, attention_text(
-                p.plan_id, reason,
-                evidence=[f"тип остановки: {'решение владельца' if owner_stop else 'инцидент'}",
-                          f"стоп-флаг: {Path(p.stop_file).name}",
-                          "до снятия стопа шаги плана не двигаются"],
-                todo=todo,
-                commands=[f"python .pipeline/gate.py --status --plan {p.plan_id}",
-                          "python .pipeline/gate.py --resume"]),
-                f"stall:{p.plan_id}", say)
+        _apply_stop(p, ctx, decision, result, say, touch, state, action)
         return result
     return result
 
@@ -12954,7 +10745,6 @@ def remember_action(p: Paths, plan_id: str, decision: dict, detail: str,
                            "detail": text, "commit": str(commit or ""),
                            "stale": bool(decision.get("stale")),
                            "cause": str(decision.get("cause") or "")})
-
 
 
 def note_action_streak(p: Paths, entry: dict) -> int:
@@ -13608,6 +11398,40 @@ def repo_root() -> str:
         return str(Path(env).resolve())
     return str(Path(__file__).resolve().parents[1])
 
+
+# ──────────────── перенесённые имена остаются именами gate ────────────────
+# Тексты карточек и вопросы шага живут в своих модулях (`card_texts`, `questions`),
+# но снаружи они по-прежнему `gate.X`: так их зовут `step_card.py` и тесты.
+# Импорт стоит в конце файла, после проводки (`Paths`, `GateError`, `_now`, `notify`,
+# `load_state`, `save_state`, `write_stop`): модули берут проводку у `gate` в момент
+# вызова, поэтому импорт наверху создал бы цикл.
+sys.modules.setdefault("gate", sys.modules[__name__])
+from card_texts import (  # noqa: E402, F401 - имена отдаются как свои
+    step_card_body, scout_card_body, plan_review_card_body, plan_fix_card_body,
+    scout_fix_card_body, review_card_body, prompt_review_card_body, prompt_fix_card_body,
+    prompt_stale_card_body, fix_card_body, fix_return_card_body, runs_fix_card_body,
+    fix_comment_body, fix_return_comment_body, package_for_card, package_counts,
+    package_mode, package_block_lines, package_comment, continuation_block_lines,
+    artifact_first_lines, execution_check_lines, method_rule_lines, step_registry_lines,
+    step_findings_block, open_step_findings_lines, machine_code_block, fix_answer_block,
+    findings_table, prompt_order_body, plan_review_freeze_lines, fix_return_problem_lines,
+    _step_registry_line, _step_fix_verdict_line, _prompt_fix_verdict_line, _prompt_spec_section,
+    _prompt_gate_cmd, _short_hash, _notice_part, round_cause_of,
+    open_step_findings, closed_step_finding_codes, fix_answer_text, fix_answer_problems,
+    fix_return_cards, plan_fix_notice, _answer_line_ok,
+)
+from questions import (  # noqa: E402, F401 - имена отдаются как свои
+    plan_questions_path, plan_questions_rel, _question_rules, load_questions,
+    write_questions, question_id_of, question_options, parse_question_line,
+    question_blocks, parse_question_lines, parse_question_blocks, question_measure_argv,
+    measure_question, question_measure, question_measure_key, questions_enforce,
+    step_questions, question_view, questions_view, _question_minutes,
+    question_notice_text, question_hold_reason, step_report_texts, register_questions,
+    _question_truncated_prefix, _question_pair_key, answer_timeout_seconds, _open_questions_text,
+    find_question_plan, answer_question, _question_alarm_due, question_idle_text,
+    sweep_questions, announce_questions, _card_deadline_stop, _run_deadline_stop,
+    _legit_idle_wait, _stall_stop, _ago,
+)
 
 if __name__ == "__main__":
     raise SystemExit(main())
