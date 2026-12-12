@@ -214,18 +214,62 @@ DEFAULTS: dict = {
 }
 
 
+#: Маркер целостности движка и перечень установленных файлов — два имени рядом с
+#: `config.py`. Оба пишет мастер установки в каталог движка проекта, а читает их
+#: `_engine_files_here` при импорте (план 19, S12).
+ENGINE_MARKER = "ENGINE.sha256"
+ENGINE_LIST = "ENGINE.files"
+
+#: Прежний список файлов движка — запасное чтение для копий, где перечня ещё нет
+#: (план 19, S12). Раньше он был единственным источником и требовал правки руками:
+#: модуль, положенный в каталог без записи в кортеж, не доезжал до проекта, а страж
+#: в cron падал на импорте уже после установки. Оставлен ровно для легаси-копий —
+#: перечня нет, **маркер есть** (все установки до S12 и копия этого репозитория):
+#: `glob` по такому каталогу втянул бы сторонние `.py` проекта в хеш и вернул
+#: прецедент раскатки 07.11.2026 (три скрипта проверок роняли doctor и маркер).
+#: Порядок — по имени: и копирование, и хеш идут по сортированным именам.
+ENGINE_FILES_LEGACY = ("__init__.py", "analyze.py", "approval.py", "check_task_prompt.py",
+                       "config.py", "gate.py", "keeper_heal.py", "keeper_scan.py", "next_step.py",
+                       "observer.py", "plan_cycle.py",
+                       "plan_lint.py", "registry.py", "scout_report.py", "state_io.py",
+                       "step_card.py", "step_metrics.py", "tick.py")
+
+
+def _engine_files_here(base: Path | None = None) -> tuple[str, ...]:
+    """Файлы движка для каталога, где лежит этот `config.py` (план 19, S12).
+
+    Список вычисляется, а не берётся из литерального кортежа: новый модуль движка
+    обязан доехать до проекта установкой, без правки каких-либо списков. Случаев
+    четыре, и различает их наличие маркера, а не только перечня (Д2 постановки S12):
+
+    1) перечень `ENGINE.files` есть → имена из перечня (поставленный проект);
+    2) перечня нет и маркера нет → `*.py` этого же каталога (стенды без установки,
+       сам пакет плагина в `step_pipeline/engine/`);
+    3) перечня нет, **маркер есть** → запасной кортеж: легаси-копия, поставленная до
+       S12; `glob` здесь вернул бы регресс 07.11.2026;
+    4) каталог пуст (ни перечня, ни маркера, ни `*.py`) → тоже запасной кортеж.
+    """
+    folder = Path(__file__).resolve().parent if base is None else Path(base)
+    try:
+        listed = (folder / ENGINE_LIST).read_text(encoding="utf-8")
+    except OSError:
+        listed = ""
+    names = tuple(line.strip() for line in listed.splitlines() if line.strip())
+    if names:
+        return names
+    if (folder / ENGINE_MARKER).is_file():
+        return ENGINE_FILES_LEGACY
+    found = tuple(sorted(path.name for path in folder.glob("*.py") if path.is_file()))
+    return found or ENGINE_FILES_LEGACY
+
+
 #: Файлы движка — единственный источник списка (план 7, S7). По нему мастер установки
 #: копирует движок в проект, по нему же считаются хеш, маркер `ENGINE.sha256` и дрейф
 #: копии. Список живёт в движке, а не в `setup_flow`: движок копируется в проект и обязан
 #: работать без плагина, а вспомогательный `.py` в `.pipeline/` (скрипт проекта) не должен
 #: считаться ни файлом движка, ни дрейфом (прецедент раскатки 07.11.2026 — три таких файла
-#: в DoorSystem роняли doctor и маркер). Порядок внутри кортежа произвольный: и копирование,
-#: и хеш идут по сортированным именам.
-ENGINE_FILES = ("__init__.py", "analyze.py", "approval.py", "check_task_prompt.py",
-                "config.py", "gate.py", "keeper_heal.py", "keeper_scan.py", "next_step.py",
-                "observer.py", "plan_cycle.py",
-                "plan_lint.py", "registry.py", "scout_report.py", "state_io.py",
-                "step_card.py", "step_metrics.py", "tick.py")
+#: в DoorSystem роняли doctor и маркер).
+ENGINE_FILES = _engine_files_here()
 
 # Режимы ревью постановки: иное значение в pipeline.json — ошибка конфигурации, а не
 # молчаливое «auto»: владелец должен узнать, что его настройка не подействовала.

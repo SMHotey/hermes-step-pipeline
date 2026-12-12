@@ -42,13 +42,37 @@ ENGINE_FILES = engine_config.ENGINE_FILES
 #: Без него копия в проекте может молча разойтись с плагином при равном VERSION
 #: (прецедент 02.11.2026: 527 строк разницы в gate.py при 0.2.0 у обоих).
 ENGINE_MARKER = "ENGINE.sha256"
+#: Перечень установленных файлов движка рядом с маркером (план 19, S12): по нему копия в
+#: проекте знает, что именно в неё поставлено. Имя живёт в движке — читает его `config.py`
+#: того же каталога (`engine_config.ENGINE_LIST`).
+ENGINE_LIST = engine_config.ENGINE_LIST
 #: Куда `setup --upgrade` складывает прежнюю копию роли перед перезаписью.
 ROLES_BACKUP = ".pipeline/roles-backup"
 
 
-def engine_digest(base) -> str:
-    """sha256 по файлам движка из `ENGINE_FILES`: имя + байты, стабильный порядок.
+def engine_source_files() -> tuple[str, ...]:
+    """Файлы движка плагина на момент вызова: отсортированные `*.py` каталога `ENGINE_SRC`.
 
+    Список вычисляется, а не берётся из литерального кортежа (план 19, S12): модуль,
+    положенный в `step_pipeline/engine/`, обязан доехать до проекта без правки списков —
+    иначе страж в проекте падает на импорте уже после установки, и не в её момент.
+    Каталог читается атрибутом `proj.ENGINE_SRC` при КАЖДОМ вызове: иначе подмена
+    источника в тестах и смена каталога установки проходили бы мимо.
+
+    Копируются только файлы `*.py`: подкаталоги и `__pycache__` не входят.
+    """
+    base = Path(proj.ENGINE_SRC)
+    if not base.is_dir():
+        raise FileNotFoundError(f"нет каталога движка: {base}")
+    return tuple(sorted(path.name for path in base.glob("*.py") if path.is_file()))
+
+
+
+def engine_digest(base) -> str:
+    """sha256 по файлам движка: имя + байты, стабильный порядок.
+
+    Имена — набор источника на момент вызова (`engine_source_files`), тот же, что
+    скопирован и записан в перечень установленного: маркер и перечень не расходятся (Д4).
     Ровно файлы движка, а не все `*.py` каталога: вспомогательный скрипт проекта в
     `.pipeline/` (прецедент DoorSystem, раскатка 07.11.2026) не должен менять маркер.
     Семантика обязана совпадать со `gate.engine_digest` — согласие стережёт тест.
@@ -57,7 +81,7 @@ def engine_digest(base) -> str:
     from pathlib import Path as _Path
 
     digest = _hashlib.sha256()
-    for name in sorted(ENGINE_FILES):
+    for name in engine_source_files():
         path = _Path(base) / name
         if not path.is_file():
             continue
@@ -69,12 +93,20 @@ def engine_digest(base) -> str:
 
 
 def write_engine_marker(project) -> str:
-    """Записать маркер целостности движка в `<проект>/.pipeline/ENGINE.sha256`."""
+    """Записать маркер целостности и перечень установленных файлов в `.pipeline/`.
+
+    Оба файла пишутся одним вызовом и по одному набору имён — тому, что установлен
+    сейчас (`engine_source_files`): разойтись они не могут (Д4). Пропавший файл остаётся
+    в перечне и называется проверкой маркера по имени. Перечень — только имена, по
+    одному на строку, без заголовков (Д7), поэтому читается `splitlines()`.
+    """
     from pathlib import Path as _Path
 
     base = _Path(project) / ".pipeline"
+    names = engine_source_files()
     digest = engine_digest(base)
     (base / ENGINE_MARKER).write_text("sha256:" + digest, encoding="utf-8")
+    (base / ENGINE_LIST).write_text("\n".join(names) + "\n", encoding="utf-8")
     return digest
 SKILL_CATEGORIES = {
     "pipeline-next-step": "software-development",
@@ -320,11 +352,15 @@ def write_env(profile: str, values: dict[str, str]) -> Path:
 
 
 def copy_engine(project: Path, force: bool) -> list[str]:
-    """Движок в `<проект>/.pipeline/` (существующие файлы обновляются)."""
+    """Движок в `<проект>/.pipeline/` (существующие файлы обновляются).
+
+    Копируется весь каталог `engine/*.py` плагина на момент вызова, а не литеральный
+    список имён (план 19, S12): новый модуль доезжает установкой без правки списков.
+    """
     dest_dir = project / ".pipeline"
     dest_dir.mkdir(parents=True, exist_ok=True)
     copied: list[str] = []
-    for name in ENGINE_FILES:
+    for name in engine_source_files():
         src = proj.ENGINE_SRC / name
         if not src.is_file():
             raise FileNotFoundError(f"в плагине нет движка: {src}")
@@ -387,7 +423,7 @@ def engine_marker_problem(project: Path) -> str:
     expected = text.split()[0].removeprefix("sha256:") if text else ""
     if not expected:
         return "маркер целостности пуст"
-    missing = [name for name in sorted(ENGINE_FILES) if not (base / name).is_file()]
+    missing = [name for name in engine_source_files() if not (base / name).is_file()]
     if missing:
         return f"в копии нет файла движка: {missing[0]}"
     actual = engine_digest(base)
@@ -402,14 +438,15 @@ def engine_drift(project: Path) -> list[str]:
     Нужен doctor'у: прецедент 02.11.2026 — копия и плагин с одинаковым VERSION несли
     разную логику. Сверка по байтам ловит это без запуска тика, ещё до стопа стража.
 
-    Сверяются только имена `ENGINE_FILES`: вспомогательные `.py` проекта в `.pipeline/`
-    (скрипты проверок) — не дрейф движка, о них отдельно говорит `engine_extra`.
+    Сверяются только имена файлов движка (`engine_source_files`): вспомогательные `.py`
+    проекта в `.pipeline/` (скрипты проверок) — не дрейф движка, о них отдельно говорит
+    `engine_extra`.
     """
     base = Path(project) / ".pipeline"
     if not base.is_dir():
         return []
     drift = []
-    for name in sorted(ENGINE_FILES):
+    for name in engine_source_files():
         mine = proj.ENGINE_SRC / name
         theirs = base / name
         if not mine.is_file() or not theirs.is_file():
@@ -426,11 +463,19 @@ def engine_extra(project: Path) -> list[str]:
     в дрейф не входит — иначе doctor вечно красный, а upgrade его удаление не лечит.
     Называем список отдельным предупреждением: мусор в каталоге движка виден, но тик
     из-за него не встаёт.
+
+    Известные имена — файлы движка плагина плюс записанный при установке перечень
+    `ENGINE.files` (план 19, S12): файл, который копия получила от мастера, — файл
+    движка, даже если плагин его уже не содержит.
     """
     base = Path(project) / ".pipeline"
     if not base.is_dir():
         return []
-    known = set(ENGINE_FILES)
+    known = set(engine_source_files())
+    try:
+        known |= set((base / ENGINE_LIST).read_text(encoding="utf-8").split())
+    except OSError:
+        pass
     return sorted(path.name for path in base.glob("*.py")
                   if path.name not in known and path.is_file())
 
@@ -659,6 +704,12 @@ def upgrade(project: Path, log: Log, *, trust: bool = True) -> int:
     roles = copy_roles(project, refresh=True)
     now = write_engine_version(project)
     write_engine_marker(project)
+    extra = engine_extra(project)
+    if extra:
+        # Лишние `.py` не удаляем (Д5): это скрипты проекта, а не мусор движка. Но и
+        # молчать о них нельзя — до S12 имя называл только `doctor`, а обновление нет.
+        log.warn("в каталоге движка лежат файлы не из движка (не удаляю): "
+                 + ", ".join(f".pipeline/{name}" for name in extra))
     for item in changed:
         log.ok(f"обновлён {item}")
     for item in roles.added:
@@ -2577,7 +2628,7 @@ def _perform_step(project: Path, step: str, cfg: dict[str, Any], given: dict[str
         # D8: только предмет шага. Уведомления не выключаем, борду не создаём,
         # профили не трогаем — у них свои шаги и свои отказы.
         copied = copy_engine(project, False)
-        log.ok(f"движок: файлов {len(ENGINE_FILES)}, версия {write_engine_version(project)}"
+        log.ok(f"движок: файлов {len(engine_source_files())}, версия {write_engine_version(project)}"
                + (f" (обновлено {len(copied)})" if copied else " — уже на месте"))
         log.ok(f"маркер целостности: {write_engine_marker(project)[:12]}")
         sync = copy_roles(project)
