@@ -102,6 +102,15 @@ def build_parser(sp: argparse.ArgumentParser) -> None:
     keeper.add_argument("--json", action="store_true", help="машинный вывод")
     keeper.set_defaults(handler=cmd_keeper)
 
+    health = sub.add_parser("health", help="витрина состояния: планы, стопы, карточки, доставка, смотритель")
+    health.add_argument("--project", default="")
+    health.add_argument("--json", action="store_true", help="машинный вывод")
+    health.add_argument("--brief", action="store_true", help="одна строка для владельца")
+    health.add_argument("--escalate", action="store_true",
+                        help="пробный разбор докладов о стопах (правило срока — шаг S2 плана 24)")
+    health.add_argument("--dry-run", action="store_true", help="ничего не отправлять")
+    health.set_defaults(handler=cmd_health)
+
     audit = sub.add_parser("audit", help="внешний разбор: карточка аудитору на сегодня")
     audit.add_argument("--project", default="")
     audit.add_argument("--profile", default="", help="профиль аудитора (иначе из конфига)")
@@ -382,6 +391,31 @@ def cmd_keeper(args) -> int:
         extra.append("--dry-run")
     name = "keeper_scan.py" if not (heal or observe) else "keeper_heal.py"
     res = proj.run_engine(project, name, *extra, timeout=180)
+    print((res.stdout or "").strip())
+    if res.returncode != 0:
+        print((res.stderr or "").strip(), file=sys.stderr)
+    return res.returncode
+
+
+def cmd_health(args) -> int:
+    """Витрина состояния: запускает витрину движка проекта, а не собирает её сам.
+
+    Образец — `cmd_keeper`: движок проекта (`gate.py --health`) читает свои файлы и борду,
+    CLI только несёт флаги и печатает ответ. `--escalate` без `--dry-run` ничего не
+    отправляет: правила срока ещё нет (шаг S2 плана 24), поэтому движок печатает ту же
+    строку с припиской «нужен --dry-run» — флаг без пары честен, а не опасен.
+    """
+    project = _project(args.project)
+    extra = ["--health"]
+    if getattr(args, "json", False):
+        extra.append("--json")
+    if getattr(args, "brief", False):
+        extra.append("--brief")
+    if getattr(args, "escalate", False):
+        extra.append("--escalate")
+        if getattr(args, "dry_run", False):
+            extra.append("--dry-run")
+    res = proj.run_engine(project, "gate.py", *extra, timeout=120)
     print((res.stdout or "").strip())
     if res.returncode != 0:
         print((res.stderr or "").strip(), file=sys.stderr)

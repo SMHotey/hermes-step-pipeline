@@ -210,6 +210,12 @@ DEFAULTS: dict = {
             "tokens_per_char": 0.34,
             "toolsets": "web,file,skills,todo,memory,session_search",
         },
+        # Витрина и доклад о стопах (план 24, S1): с какого возраста стоп считается
+        # старым и как часто повторять доклад о нём. Разбираются терпимо, как `watchdog`:
+        # мусор даёт умолчание и одну строку WARNING, а не `ConfigError` — опечатка
+        # владельца не должна останавливать тик.
+        "stop_age_minutes": 30,
+        "repeat_minutes": 60,
     },
 }
 
@@ -229,8 +235,8 @@ ENGINE_LIST = "ENGINE.files"
 #: прецедент раскатки 07.11.2026 (три скрипта проверок роняли doctor и маркер).
 #: Порядок — по имени: и копирование, и хеш идут по сортированным именам.
 ENGINE_FILES_LEGACY = ("__init__.py", "analyze.py", "approval.py", "check_task_prompt.py",
-                       "config.py", "gate.py", "keeper_heal.py", "keeper_scan.py", "next_step.py",
-                       "observer.py", "plan_cycle.py",
+                       "config.py", "gate.py", "health.py", "keeper_heal.py", "keeper_scan.py",
+                       "next_step.py", "observer.py", "plan_cycle.py",
                        "plan_lint.py", "registry.py", "scout_report.py", "state_io.py",
                        "step_card.py", "step_metrics.py", "tick.py")
 
@@ -742,6 +748,28 @@ def _watchdog_number(value: object, default: int) -> int | None:
     return None
 
 
+def _notify_limits(notify: dict) -> dict:
+    """Пределы доклада о стопах (план 24, S1): `stop_age_minutes` и `repeat_minutes`.
+
+    Разбор терпимый, как у `watchdog`: это предел, а не гейт, поэтому опечатка владельца
+    не роняет загрузку. Мусор, ноль, отрицательное и `bool` дают умолчание и одну строку
+    WARNING в stderr — молча подменять порог владельца тоже нельзя. Остальные ключи
+    `notify` не трогаются: их разбирают свои потребители.
+    """
+    default = {"stop_age_minutes": DEFAULTS["notify"]["stop_age_minutes"],
+               "repeat_minutes": DEFAULTS["notify"]["repeat_minutes"]}
+    out = dict(notify)
+    for key, fallback in default.items():
+        raw = out.get(key, fallback)
+        number = _watchdog_number(raw, fallback)
+        if not number:
+            print(f"WARNING: notify.{key}={raw!r} — беру {fallback}", file=sys.stderr)
+            out[key] = fallback
+            continue
+        out[key] = number
+    return out
+
+
 def _watchdog(value: object) -> dict:
     """Пороги смотрителя и стража (план 10, S2): терпимый разбор, а не `ConfigError`.
 
@@ -1115,7 +1143,7 @@ def load(repo: Path | str | None = None) -> Config:
     skills = raw.get("skills") or {}
     paths = raw.get("paths") or {}
     runtimes = raw.get("runtimes") or {}
-    notify = dict(raw.get("notify") or {})
+    notify = _notify_limits(dict(raw.get("notify") or {}))
 
     board = os.environ.get("PIPELINE_BOARD") or str(raw.get("board") or "").strip()
     if not board:

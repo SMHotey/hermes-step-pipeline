@@ -113,6 +113,7 @@ import step_metrics  # noqa: E402 - метрика попытки шага: вр
 # Своей третьей копии правил разрешения пути не заводим — `install_home` уже зеркалит мастер
 # установки, и паритет стережёт `test_keeper_dispatcher.py`.
 import keeper_scan  # noqa: E402 - корень установки для чтения доверия профиля
+import health  # noqa: E402 - витрина состояния конвейера (план 24, S1); gate импортирует её, не наоборот
 
 # ──────────────────── целостность движка ────────────────────
 # Проект работает на КОПИИ движка в `.pipeline/`. Если движок правили в плагине,
@@ -13240,6 +13241,23 @@ def incident(cfg: config_mod.Config, args: argparse.Namespace, exc: BaseExceptio
     return 1
 
 
+def write_health(cfg: config_mod.Config) -> None:
+    """Записать витрину `.pipeline/state/health.json` — единственный писатель (Д2).
+
+    Зовётся из `main` сразу после `tick(...)`, а не из конца самой `tick`: у тика есть
+    ранние `return` (ветка отложенного коммита), и витрина оставалась бы несвежей ровно
+    в этом случае. Адресный тик (`--plan N --run`) файл не пишет — иначе появился бы
+    второй писатель и гонка с общим тиком. Запись атомарная (`state_io.save_json`:
+    временный файл рядом, `fsync`, `os.replace`), а любой сбой сборки гасится строкой в
+    stderr: витрина не повод валить тик.
+    """
+    try:
+        data = health.collect(Path(cfg.repo), cfg, now=_now())
+        state_io.save_json(Path(cfg.state_dir) / health.HEALTH_FILE, data)
+    except Exception as exc:  # noqa: BLE001 - витрина не повод останавливать конвейер
+        print(f"[health] витрина не записана: {exc}", file=sys.stderr)
+
+
 def main(argv: list[str] | None = None) -> int:
     config_mod.setup_stdio()
     ap = argparse.ArgumentParser(description="Страж шага: шаг → ревью → следующий шаг")
@@ -13254,6 +13272,14 @@ def main(argv: list[str] | None = None) -> int:
                     help="сколько действий за тик (по умолчанию — из pipeline.json)")
     ap.add_argument("--status", action="store_true", help="только показать состояние и решение")
     ap.add_argument("--json", action="store_true", help="машинный вывод")
+    ap.add_argument("--health", action="store_true",
+                    help="витрина состояния: планы, стопы с возрастом, карточки, доставка, смотритель")
+    ap.add_argument("--brief", action="store_true",
+                    help="одна строка витрины для владельца")
+    ap.add_argument("--escalate", action="store_true",
+                    help="пробный разбор докладов о стопах (правило срока — шаг S2 плана 24)")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="ничего не отправлять (вместе с --escalate)")
     ap.add_argument("--plan-version-sha", metavar="ФАЙЛ",
                     help="напечатать sha256 версии плана (файл без содержимого журнала)")
     ap.add_argument("--stop", metavar="ПРИЧИНА", help="остановиться после текущего шага")
@@ -13350,6 +13376,22 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
     try:
+        if args.health or args.brief:
+            # Витрина не адресует шаг и не берёт блокировку тика: она только читает
+            # файлы и борду (mode=ro). Порог «стоп старый» берётся из настроек, а не из
+            # константы: `notify.stop_age_minutes` — единственный его потребитель в S1.
+            data = health.collect(Path(cfg.repo), cfg, now=_now())
+            if args.brief:
+                print(health.render_brief(data, cfg.notify.get("stop_age_minutes") or 30))
+            elif args.json:
+                print(json.dumps(data, ensure_ascii=False, indent=2))
+            else:
+                print(health.render_text(data))
+            if args.escalate:
+                # Правило срока доклада — шаг S2: в S1 строка честно пуста (Д6).
+                print(health.due_line(dry_run=args.dry_run))
+            return 0
+
         if args.plans:
             if args.json:
                 print(json.dumps(plans_rows(cfg), ensure_ascii=False, indent=2))
@@ -13498,6 +13540,9 @@ def main(argv: list[str] | None = None) -> int:
                 apply_stop_requests(cfg, only=(p.plan_id if args.plan is not None else None))
                 if args.plan is None:
                     result = tick(cfg, max_actions=limit)
+                    # Витрина пишется общим тиком сразу после решения (Д2): у tick есть
+                    # ранние return, и запись в конце самой функции оставила бы её несвежей.
+                    write_health(cfg)
                     if args.json:
                         print(json.dumps(result, ensure_ascii=False, indent=2))
                         return 0
