@@ -109,7 +109,8 @@
   `agent.log`; владелец спросил «какая ситуация» в 21:31, и на ответ ушло семь вызовов
   инструментов. Одна из четырёх причин (блок карточки 19-S11) не видна ни в `--plans`, ни в
   стоп-файлах.
-- Файлы: `step_pipeline/engine/health.py` (новый), `step_pipeline/cli.py` (подкоманда `health`,
+- Файлы: `step_pipeline/engine/health.py` (новый), `step_pipeline/engine/gate.py` (тик пишет
+  витрину для панели), `step_pipeline/cli.py` (подкоманда `health`,
   флаги `--json`, `--brief`, `--escalate --dry-run`), `step_pipeline/engine/config.py` (пределы
   `notify.stop_age_minutes`, `notify.repeat_minutes`), `docs/CONTEXT.md` (§13 — витрина),
   `tests/engine/test_health.py` (новый), `CHANGELOG.md`, `step_pipeline/plugin.yaml`.
@@ -121,7 +122,12 @@
     возраст, ok), `proposal` у каждого стопа;
   - источник планов — уже существующая сборка (`--plans`), источник карточек — `kanban.db`
     только на чтение (`uri=file:…?mode=ro`), источник доставки — `.pipeline/state/notify.jsonl`
-    (появится в S3; до тех пор ключ `null` и строка «доставка: нет журнала»);
+    (появится в S3; до тех пор ключ `null` и строка «доставка: нет журнала»); `keeper` — по
+    `.pipeline/state/keeper_last_scan.json` (появится в S4; до тех пор `null` и строка «нет
+    отметки обхода», `keeper.jsonl` не используется — он пишется только при починке);
+  - тик стража (`gate.py`) после решения пишет `.pipeline/state/health.json` из
+    `health.collect` атомарно (временный файл и `replace`) — единственный писатель файла;
+    панель S5 читает его, а не собирает витрину;
   - предложение правки собирается по таблице `PROPOSALS` (код или подстрока → шаблон):
     «находка с кодом» → «строку <код> закрыть фактом или `--status принято`»; «предел
     автоматических кругов» → «поднять `max_fix_rounds` или закрыть шаг по факту»; «правка вне
@@ -132,10 +138,11 @@
     получаса и самый старый, кто в работе;
   - сборка не дольше 2 секунд на этом проекте (`--plans` кэш 19-S1 переиспользуется), сеть не
     используется.
-- Тесты/гейты: `python -m pytest tests/engine/test_health.py -q` → 0 failed (пять случаев:
+- Тесты/гейты: `python -m pytest tests/engine/test_health.py -q` → 0 failed (шесть случаев:
   пустой проект даёт нули и «доставка: нет журнала»; стоп-файл 40 минут назад → `age_minutes`
   в пределах 39–41 и предложение по коду; owner-стоп виден, но помечен «решение владельца»;
-  карточка `blocked` попадает в `cards.blocked` с возрастом; `--brief` печатает одну строку и
+  карточка `blocked` попадает в `cards.blocked` с возрастом; после тика файл
+  `.pipeline/state/health.json` появился и читается как JSON; `--brief` печатает одну строку и
   exit 0); `python -m pytest tests/engine/test_gate_decide.py -q` → 0 failed; `ruff check
   step_pipeline` → clean; `hermes plugins validate step_pipeline` → passed.
 - Прогон: `hermes pipeline health --json` в этом проекте → exit 0, вывод содержит "stops" и
@@ -146,7 +153,7 @@
 - Стоп, если витрина начнёт ходить в сеть или за карточками всей доски: тогда это второй
   диспетчер, а не витрина; в отчёт шага идёт замер времени сборки.
 
-### S2. Стоп или блокировка с живой причиной старше получаса докладывается владельцу с готовым предложением (1.5 дн) `pipeline`
+### S2. Стоп с живой причиной старше получаса докладывается владельцу с готовым предложением (1.5 дн) `pipeline`
 
 - Цель: владелец узнаёт о стопе, который требует его решения, без того чтобы спрашивать
   «какая ситуация», и получает не «стоит шаг 17-S10», а «что именно поменять».
@@ -154,13 +161,16 @@
   22-S4 — 7 часов; `keeper_scan.KIND_RULES` знает `stop_stale` (починка `stop_clear`), но
   живая причина даёт отказ `reason_alive`, а вида «доложить владельцу» нет; блок 19-S11 в 21:52
   по правилу `card_blocked_owner` дошёл бы только 12.12 в 21:52.
-- Файлы: `step_pipeline/engine/health.py` (`due_reports`, `report_text`), `step_pipeline/engine/
-  gate.py` (вызов из тика), `step_pipeline/engine/keeper_heal.py` (доклад из часового обхода),
+- Файлы: `step_pipeline/engine/health.py` (`due_reports`, `report_text`),
+  `step_pipeline/engine/gate.py` (вызов из тика), `step_pipeline/engine/keeper_heal.py`
+  (доклад из часового обхода),
   `step_pipeline/engine/config.py` (ключи из S1), `tests/engine/test_health_reports.py`
   (новый), `docs/CONTEXT.md` (§13 — правило срока), `CHANGELOG.md`.
 - Что сделать:
-  - правило: стоп (`code` ∈ `tick_stuck`, `gate_stop`, `needs_input`) и карточка `blocked`
-    старше `notify.stop_age_minutes` (30) → доклад, если причина живая и `kind` ≠ `owner`;
+  - правило: стоп (`code` ∈ `tick_stuck`, `gate_stop`, `needs_input`) старше
+    `notify.stop_age_minutes` (30) → доклад, если причина живая и `kind` ≠ `owner`; карточки
+    `blocked` правило не берёт — их единственный докладчик `keeper_scan.card_blocked_owner`,
+    порог `notify.blocked_age_minutes` (S5), метки в `notified.json`;
   - адрес доклада — `(план, шаг, код)`; отметка об отправке — `.pipeline/state/notify_marks.json`
     (`{адрес: {at, code, age_minutes}}`), повтор не раньше `notify.repeat_minutes` (60) и только
     при смене кода/шага или приросте возраста больше часа;
@@ -191,15 +201,16 @@
 ### S3. Доставка — проверяемый контур: журнал, код `notify_unreachable` и проверка канала без отправки (1 дн) `pipeline`
 
 - Цель: «доложил» перестаёт быть словом на веру: у каждой отправки есть исход, а недоступный
-  канал виден в витрине и в панели.
+  канал виден в витрине (`health.notify`).
 - Замер основания: 11.12 отказы канала печатались строкой `[notify] нет токена/чата` в stderr
   воркера и в отчётах не сохранялись; `doctor` проверяет только наличие переменных в `.env`
   (они есть), а `gate.notify` (строка 9800) возвращает `bool`, который никто не читает. Итог:
   сутки работы с мёртвой доставкой не отличались от суток с живой.
-- Файлы: `step_pipeline/engine/gate.py` (`notify` — запись исхода), `step_pipeline/engine/
-  health.py` (ключ `notify`, код `notify_unreachable`), `step_pipeline/cli.py` (`health
+- Файлы: `step_pipeline/engine/gate.py` (`notify` — запись исхода),
+  `step_pipeline/engine/health.py` (ключ `notify`, код `notify_unreachable`),
+  `step_pipeline/cli.py` (`health
   --notify` — проверка канала без сообщения; `notify-test` остаётся отправкой),
-  `step_pipeline/doctor.py` (строка «доставка: жива/нет»), `tests/engine/test_notify_journal.py`
+  `tests/engine/test_notify_journal.py`
   (новый), `docs/CONTEXT.md`, `CHANGELOG.md`.
 - Что сделать:
   - `gate.notify` после вызова Telegram пишет строку в `.pipeline/state/notify.jsonl`:
@@ -211,19 +222,18 @@
     `unreachable_since` (непрерывная серия отказов), `sent_24h`, `failed_24h`;
   - `health --notify` вызывает `getMe` (без сообщения) с кэшем 10 минут в
     `.pipeline/state/notify_check.json`; результат — в `health.notify.check`;
-  - `doctor` печатает одну строку: «доставка: жива (последняя отправка N минут назад)» или
-    замечание с кодом `notify_unreachable`;
-  - в панели — блок «Доставка» из того же JSON (план 19 S11 читает `health.json`).
+  - строку `doctor` «доставка: жива/нет (код)» и блок «Доставка» в панели делает S5 из ключа
+    `notify` и `health.json` — S3 даёт только данные.
 - Тесты/гейты: `python -m pytest tests/engine/test_notify_journal.py -q` → 0 failed (пять
   случаев: успешная отправка → `ok: true`, код пустой; нет токена → строка с
   `notify_unreachable` и текст ошибки не содержит значения токена; HTTP 401 → `notify_rejected`
   и тело обрезано; три отказа подряд → `unreachable_since` равен времени первого; `health
   --notify` при выключенном кэше не отправляет сообщение — только `getMe`);
-  `python -m pytest tests/test_doctor_notify.py -q` → 0 failed; `ruff check step_pipeline` → clean.
+  `python -m pytest tests/engine/test_health.py -q` → 0 failed; `ruff check step_pipeline` → clean.
 - Прогон: `hermes pipeline health --json` → exit 0, вывод содержит "notify" и "last_ok_at";
   `hermes pipeline health --notify` → exit 0, вывод содержит "check".
-- Готово = у каждой отправки есть исход в журнале, недоступный канал виден в витрине, панели и
-  `doctor`, а проверка канала не отправляет сообщение.
+- Готово = у каждой отправки есть исход в журнале, недоступный канал виден в витрине, а проверка
+  канала не отправляет сообщение.
 - Риск: normal
 - Стоп, если в журнал попадёт значение токена или текст сообщения целиком: тогда журнал сам
   становится утечкой, и в отчёт шага идёт пример строки с вычищенными полями.
@@ -274,8 +284,9 @@
   говорит ничего, панель показывает планы и карточки без блока здоровья.
 - Файлы: `step_pipeline/engine/config.py` (`notify.blocked_age_minutes`, умолчание 60),
   `step_pipeline/engine/keeper_scan.py` (порог из конфига вместо суток),
-  `step_pipeline/doctor.py` (две строки), `step_pipeline/ui/index.html` и `step_pipeline/
-  ui_server.py` (блок «Здоровье» из `health.json`), `docs/CONTEXT.md`, `docs/ARCHITECTURE.md`
+  `step_pipeline/doctor.py` (две строки), `step_pipeline/ui/index.html`,
+  `step_pipeline/ui_server.py` (блок «Здоровье» из `health.json`), `docs/CONTEXT.md`,
+  `docs/ARCHITECTURE.md`
   (строка о контуре самоконтроля), `CHANGELOG.md`, `step_pipeline/plugin.yaml`.
 - Что сделать:
   - `card_blocked_owner` берёт порог из `notify.blocked_age_minutes` (60), а не из суток;
