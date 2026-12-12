@@ -17,6 +17,7 @@
 """
 from __future__ import annotations
 
+import getpass
 import hashlib
 import json
 import os
@@ -943,8 +944,25 @@ def list_step_findings(project, address: str, as_json: bool = False) -> int:
     return 0
 
 
-def close_step_finding(project, address: str, finding_id, fact) -> int:
-    """`--finding ПЛАН-ШАГ ID --fact «…»`: статус `закрыто` и факт в одну строку (Д3/Д4).
+def finding_author() -> str:
+    """Кто принимает находку: имя пользователя системы, иначе «владелец» (Д3).
+
+    Зовётся В МОМЕНТ записи, а не константой модуля: строку пишет тот, кто её пишет, —
+    хелпер подменяется тестом и не зависит от имени пользователя машины.
+    """
+    try:
+        return getpass.getuser() or "владелец"
+    except OSError:  # в контейнере без переменных окружения подпись остаётся без имени
+        return "владелец"
+
+
+def close_step_finding(project, address: str, finding_id, fact, status: str = "закрыто") -> int:
+    """`--finding ПЛАН-ШАГ ID --fact «…» [--status принято]`: решение и факт в одну строку.
+
+    Два статуса (план 23, S2, Д2/Д3): `закрыто` — правка сделана, как было до шага;
+    `принято` — находка сознательно оставлена. У принятия причина, автор и дата живут в
+    ячейке «Что сделать» (`Принято (кто, дата): причина`), а колонка статуса — слово словаря:
+    машинное слово читают `_status_of` и `--list-findings`.
 
     Меняется ровно одна строка файла: преамбула, шапка, разделитель и соседние строки
     остаются байт в байт, иначе ручные факты владельца в ячейке статуса (`закрыто (решение
@@ -952,13 +970,20 @@ def close_step_finding(project, address: str, finding_id, fact) -> int:
     """
     text = " ".join(str(fact or "").split())
     if not text:
-        print("ошибка: закрытие без факта запрещено: правило ревьюера `закрыто` только "
-              "с фактом", file=sys.stderr)
+        print("ошибка: закрытие без факта запрещено (fact_required): правило ревьюера "
+              "`закрыто`/`принято` только с фактом", file=sys.stderr)
         return 2
     try:
         engine_gate, path = _findings_target(project, address)
     except ValueError as exc:
         print(f"ошибка: {exc}", file=sys.stderr)
+        return 2
+    chosen = " ".join(str(status or "").split()).casefold() or "закрыто"
+    releasing = tuple(engine_gate.registry.FINDING_RELEASING_STATUSES)
+    if chosen not in releasing:
+        # Проверка здесь, а не только в argparse: обработчик зовут и напрямую.
+        print(f"ошибка: статус {status!r} вне словаря ({' | '.join(releasing)}): "
+              "закрывают фактом правки, принимают с причиной", file=sys.stderr)
         return 2
     shown = _shown(path, project)
     match = engine_gate.FINDING_ID_RE.fullmatch(str(finding_id or "").strip())
@@ -980,9 +1005,18 @@ def close_step_finding(project, address: str, finding_id, fact) -> int:
     if row is None:
         print(f"ошибка: в реестре {shown} нет находки {wanted}", file=sys.stderr)
         return 2
-    if row.get("status") == "закрыто":
+    current = str(row.get("status") or "")
+    if current in releasing:
         # Реестр — память кругов, а не черновик: второй запуск стёр бы первое решение.
-        print(f"ошибка: находка {wanted} уже закрыто и повторно не переписывается", file=sys.stderr)
+        print(f"ошибка: находка {wanted} уже {current} и повторно не переписывается",
+              file=sys.stderr)
+        return 2
+    if chosen != releasing[0] and str(row.get("kind") or "") == engine_gate.STEP_FINDING_KINDS[0]:
+        # Блокирующую не принимают (допущение 3 плана 23): движок код такой строки тоже
+        # не снимает, а команда объясняет почему — иначе ручная правка обошла бы правило.
+        print(f"ошибка: находка {wanted} класса `{engine_gate.STEP_FINDING_KINDS[0]}` не "
+              "принимается (blocking_waived): её снимает только правка и `закрыто` с фактом",
+              file=sys.stderr)
         return 2
 
     lines = _read_text_exact(path).splitlines(keepends=True)
@@ -1018,13 +1052,16 @@ def close_step_finding(project, address: str, finding_id, fact) -> int:
             return 2
         cells = engine_gate._merge_extra_cells(cells, engine_gate.STEP_FINDINGS_HEADER,
                                                engine_gate.FINDING_STATUSES)
-    action, status = keys.index("action"), keys.index("status")
+    action_cell, status_cell = keys.index("action"), keys.index("status")
     fact_cell = text.replace("|", "\\|")         # `|` в факте развалил бы таблицу
-    cells[action] = (f"{cells[action]} — закрыто: {fact_cell}" if cells[action]
-                     else f"закрыто: {fact_cell}")
-    cells[status] = "закрыто"
+    if chosen == releasing[0]:
+        note = f"закрыто: {fact_cell}"
+    else:
+        note = f"Принято ({finding_author()}, {time.strftime('%d.%m.%Y')}): {fact_cell}"
+    cells[action_cell] = f"{cells[action_cell]} — {note}" if cells[action_cell] else note
+    cells[status_cell] = chosen
     lines[target] = "| " + " | ".join(cells) + " |" + ending
     _atomic_write_text(path, "".join(lines), newline="")
-    print(f"Находка {wanted}: закрыто — {shown}")
+    print(f"Находка {wanted}: {chosen} — {shown}")
     print("Держание шага снимается на следующем обходе стража; тик командой не запускается.")
     return 0

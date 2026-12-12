@@ -243,7 +243,9 @@ def test_registry_header_and_parse_errors(project):
         gate.load_findings(path, gate.PROMPT_FINDINGS_HEADER, gate.PROMPT_FINDINGS_KEYS)
     assert "F1" in str(exc.value), "дубль ID обязан называться в ошибке"
 
-    write_findings(project, [("F1", "замысел", "т", "д", "принято")])
+    # Слово вне словаря статусов — ошибка чтения. `принято` таким словом больше не является
+    # (план 23, S2): словарь общий, и реестр постановки читает четыре слова.
+    write_findings(project, [("F1", "замысел", "т", "д", "решено")])
     with pytest.raises(gate.GateError) as exc:
         gate.load_findings(path, gate.PROMPT_FINDINGS_HEADER, gate.PROMPT_FINDINGS_KEYS)
     assert "статус" in str(exc.value)

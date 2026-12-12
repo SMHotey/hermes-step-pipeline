@@ -158,6 +158,8 @@ def build_parser(sp: argparse.ArgumentParser) -> None:
                       help="закрыть находку шага фактом: --finding 19-S1 F1 --fact \"…\"")
     plan.add_argument("--fact", default="", metavar="ТЕКСТ",
                       help="факт закрытия: без него --finding отказывает")
+    plan.add_argument("--status", default="", metavar="СЛОВО",
+                      help="статус строки при --finding: закрыто (умолчание) | принято")
     plan.add_argument("--json", action="store_true", help="машинный вывод для --list-findings")
     plan.set_defaults(handler=cmd_plan)
 
@@ -521,6 +523,7 @@ def cmd_plan(args) -> int:
     list_findings = getattr(args, "list_findings", "") or ""
     finding = tuple(getattr(args, "finding", None) or ())
     fact = getattr(args, "fact", "") or ""
+    status = getattr(args, "status", "") or ""
     as_json = bool(getattr(args, "json", False))
     chosen = sum(1 for value in (getattr(args, "list", False), getattr(args, "check", ""),
                                 getattr(args, "accept", ""), list_findings, finding) if value)
@@ -535,6 +538,9 @@ def cmd_plan(args) -> int:
     if fact and not finding:
         print("ошибка: --fact относится только к --finding", file=sys.stderr)
         return 2
+    if status and not finding:
+        print("ошибка: --status относится только к --finding", file=sys.stderr)
+        return 2
     if finding and len(finding) != 2:
         print(PLAN_USAGE, file=sys.stderr)
         return 2
@@ -543,7 +549,8 @@ def cmd_plan(args) -> int:
     if list_findings:
         return plan_accept.list_step_findings(project, list_findings, as_json=as_json)
     if finding:
-        return plan_accept.close_step_finding(project, finding[0], finding[1], fact)
+        return plan_accept.close_step_finding(project, finding[0], finding[1], fact,
+                                              status=status or "закрыто")
     if getattr(args, "list", False):
         _print_plan_list(project)
         return 0
