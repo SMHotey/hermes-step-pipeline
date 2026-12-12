@@ -11048,6 +11048,23 @@ def write_health(cfg: config_mod.Config) -> None:
         print(f"[health] витрина не записана: {exc}", file=sys.stderr)
 
 
+def report_health(cfg: config_mod.Config) -> dict:
+    """Доложить владельцу о стопах с живой причиной — из общего тика (Д7).
+
+    Сбой канала и любое исключение гасятся строкой в stderr: доклад не повод валить
+    тик. Метки не дадут повтора чаще `notify.repeat_minutes`.
+    """
+    try:
+        pause = config_mod.pause_state(cfg, _now())
+        return health.report(cfg, Path(cfg.repo), now=_now(),
+                             paused=bool(pause.get("paused")),
+                             send=lambda text: notify(cfg, text))
+    except Exception as exc:  # noqa: BLE001 - доклад не повод останавливать конвейер
+        print(f"[health] доклад не отправлен: {exc}", file=sys.stderr)
+        return {"rule": health.REPORT_RULE, "due": [], "sent": [], "failed": [],
+                "skipped": "error", "ok": False, "dry_run": False}
+
+
 def main(argv: list[str] | None = None) -> int:
     config_mod.setup_stdio()
     ap = argparse.ArgumentParser(description="Страж шага: шаг → ревью → следующий шаг")
@@ -11166,10 +11183,12 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
     try:
-        if args.health or args.brief:
+        if args.health or args.brief or args.escalate:
             # Витрина не адресует шаг и не берёт блокировку тика: она только читает
             # файлы и борду (mode=ro). Порог «стоп старый» берётся из настроек, а не из
-            # константы: `notify.stop_age_minutes` — единственный его потребитель в S1.
+            # константы: `notify.stop_age_minutes` — единственный его потребитель.
+            # `--escalate` — своя ветвь (Д8): без `--health` флаг больше не проваливается
+            # в адресацию плана, а порядок вывода у `--health --escalate` прежний.
             data = health.collect(Path(cfg.repo), cfg, now=_now())
             if args.brief:
                 print(health.render_brief(data, cfg.notify.get("stop_age_minutes") or 30))
@@ -11178,11 +11197,15 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(health.render_text(data))
             if args.escalate and not (args.json or args.brief):
-                # Правило срока доклада — шаг S2: в S1 строка честно пуста (Д6).
-                # В машинном режиме её не печатаем: `due` уже внутри JSON, иначе после
-                # JSON уезжает текст и `json.loads` даёт «Extra data» (§5, п. 7).
+                # В машинном режиме строку не печатаем: `due` уже внутри JSON, иначе
+                # после JSON уезжает текст и `json.loads` даёт «Extra data».
                 # `--brief` — тоже одна строка: её контракт не дополняется.
-                print(health.due_line(dry_run=args.dry_run))
+                sent = None
+                if not args.dry_run:
+                    # Без `--dry-run` флаг означает «доложи сейчас»: та же отправка, что
+                    # у тика, и те же метки — второй раз за час ручная команда не шлёт.
+                    sent = report_health(cfg)
+                print(health.due_line(data, cfg, dry_run=args.dry_run, sent=sent))
             return 0
 
         if args.plans:
@@ -11333,6 +11356,12 @@ def main(argv: list[str] | None = None) -> int:
                 apply_stop_requests(cfg, only=(p.plan_id if args.plan is not None else None))
                 if args.plan is None:
                     result = tick(cfg, max_actions=limit)
+                    # Доклад о стопах с живой причиной — ДО витрины (Д7): health.json
+                    # показывает остаток к докладу, а не отправленное; история — S3.
+                    reported = report_health(cfg)
+                    if reported.get("sent") or reported.get("failed"):
+                        print(f"[health] докладов: отправлено {len(reported['sent'] or [])},"
+                              f" сбоев {len(reported['failed'] or [])}", file=sys.stderr)
                     # Витрина пишется общим тиком сразу после решения (Д2): у tick есть
                     # ранние return, и запись в конце самой функции оставила бы её несвежей.
                     write_health(cfg)

@@ -24,12 +24,14 @@ import json
 import os
 import re
 import sqlite3
+import sys
 import time
 from pathlib import Path
 
 import config as config_mod
 import next_step
 import registry
+import state_io
 
 #: Имя файла витрины в каталоге состояния (единственный писатель — `gate.tick`).
 HEALTH_FILE = "health.json"
@@ -43,6 +45,17 @@ HISTORY_FILE = "history.jsonl"
 STAMP = "%d.%m.%Y %H:%M:%S"
 #: Свежесть последнего тика: старше — витрина говорит «тик молчит» (Д7).
 TICK_STALE_MINUTES = 60
+
+#: Имя правила срока: им начинается первая строка разбора `--escalate` (Д8).
+REPORT_RULE = "stop_owner_action"
+#: Коды стопа, о которых доклада нет никогда: владельческое решение — не инцидент (Д1).
+REPORT_SILENT_CODES: tuple[str, ...] = ("owner",)
+#: Метки отправки: один адрес — не чаще `notify.repeat_minutes` (Д3).
+MARK_NAME = "notify_marks.json"
+#: Сколько живут метки: старые выкидываются при записи, файл не растёт (Д5).
+MARK_KEEP_HOURS = 24
+#: Лимит текста доклада при отсутствии ключа `notify.text_limit` (Д6).
+TEXT_LIMIT = 300
 
 #: Таблица предложений: подстрока кода или причины → что делать (план §5, п. 4).
 #: Подстановки: `{code}` — код находки из причины, `{plan}`/`{step}` — адрес шага,
@@ -457,6 +470,223 @@ def _tick(cfg: config_mod.Config, now: float) -> dict:
     return out
 
 
+# ─────────────────────────── правило срока доклада ───────────────────────────
+
+
+def reportable(stop: dict, cfg: config_mod.Config) -> bool:
+    """Доклад о стопе положен, если он не владельческий (Д1).
+
+    Владельческий — и по виду (`kind`), и по коду: стоп, снятый человеком, ждёт не
+    доклада, а его команды. Закрытый список кодов не берётся: `gate_stop` — код по
+    умолчанию у любого инцидентного стопа, и список из двух кодов молча выкинул бы
+    `findings_limit`, `runs_red`, `card_deadline`, `prompt_missing`.
+    """
+    if stop.get("owner"):
+        return False
+    return str(stop.get("code") or "") not in REPORT_SILENT_CODES
+
+
+def mark_address(stop: dict) -> str:
+    """Адрес доклада `plan:step:code`; пустой шаг пишется знаком `-` (Д3)."""
+    plan = str(stop.get("plan") or "")
+    step = str(stop.get("step") or "") or "-"
+    code = str(stop.get("code") or "") or "-"
+    return f"{plan}:{step}:{code}"
+
+
+def marks_path(cfg: config_mod.Config) -> Path:
+    """Путь файла меток отправки в каталоге состояния проекта."""
+    return Path(cfg.state_dir) / MARK_NAME
+
+
+def load_marks(cfg: config_mod.Config) -> dict:
+    """Прочитать метки отправки терпимо: нет файла, битый файл — пустая карта (Д3).
+
+    Исключения здесь не летят: правило срока читается на каждом тике, и испорченный
+    файл меток не повод его прерывать — в худшем случае доклад уйдёт повторно.
+    """
+    data = _read_json(marks_path(cfg))
+    return data if isinstance(data, dict) else {}
+
+
+def save_marks(cfg: config_mod.Config, marks: dict) -> None:
+    """Записать метки атомарно, выкинув записи старше `MARK_KEEP_HOURS` (Д5, F14)."""
+    moment = time.time()
+    keep: dict = {}
+    for address, mark in dict(marks or {}).items():
+        ts = mark.get("ts") if isinstance(mark, dict) else None
+        if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+            continue
+        if moment - float(ts) > MARK_KEEP_HOURS * 3600:
+            continue
+        keep[str(address)] = mark
+    state_io.save_json(marks_path(cfg), keep)
+
+
+def mark_holds(mark: object, stop: dict, *, now: float,
+               repeat_minutes: int) -> bool:
+    """Держит ли метка повтор этого стопа (Д3).
+
+    Метка другого кода или шага — это метка другого адреса: при смене кода доклад идёт
+    сразу («нет метки»), а не через час.
+    """
+    if not isinstance(mark, dict):
+        return False
+    ts = mark.get("ts")
+    if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+        return False
+    if str(mark.get("code") or "") != str(stop.get("code") or ""):
+        return False
+    if str(mark.get("step") or "") != str(stop.get("step") or ""):
+        return False
+    return float(now) - float(ts) < float(repeat_minutes) * 60.0
+
+
+def report_text(stop: dict, cfg: config_mod.Config, *, plan_file: str = "") -> str:
+    """Текст доклада: три строки — стоп с возрастом, предложение, где смотреть (Д6).
+
+    Предложение берётся из `propose` (S1) и не сочиняется здесь; лимит — ключ
+    `notify.text_limit` или `TEXT_LIMIT`. Обрезка снимает ПОСЛЕДНЮЮ строку целиком и
+    только если не влезает и первая — режет её по символам.
+    """
+    plan = str(stop.get("plan") or "")
+    step = str(stop.get("step") or "")
+    code = str(stop.get("code") or "без кода")
+    age = stop.get("age_minutes")
+    age_text = f"{age} мин" if isinstance(age, int) else "возраст неизвестен"
+    address = f"стоп {plan}-{step}" if step else f"стоп {plan}"
+    lines = [
+        f"конвейер {cfg.project}: {address} {code}, {age_text}",
+        f"предложение: {stop.get('proposal') or NO_PROPOSAL}",
+        "файл: " + str(stop.get("file") or "—")
+        + (f"; план: {plan_file}" if plan_file else ""),
+    ]
+    limit = cfg.notify.get("text_limit") or TEXT_LIMIT
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        limit = TEXT_LIMIT
+    text = "\n".join(lines)
+    while len(text) > limit and len(lines) > 1:
+        lines.pop()
+        text = "\n".join(lines)
+    if len(text) > limit:
+        text = text[:limit]
+    return text
+
+
+def _plan_files(cfg: config_mod.Config) -> dict[str, str]:
+    """Карта `номер плана → путь файла плана` для третьей строки текста (Д6)."""
+    files: dict[str, str] = {}
+    try:
+        for spec in registry.specs(cfg):
+            files[str(spec.id)] = cfg.rel(Path(spec.file))
+    except Exception as exc:  # noqa: BLE001 - конфиг уже читается витриной
+        print(f"[health] карта планов не собрана: {exc}", file=sys.stderr)
+    return files
+
+
+def due_reports(stops: list[dict], cfg: config_mod.Config, *, now: float,
+                marks: dict | None = None,
+                plan_files: dict | None = None) -> list[dict]:
+    """Кто попадает в доклад: живая причина, возраст не меньше порога, метка не держит.
+
+    Чистая функция: не шлёт, не пишет и не читает диск, если `marks` переданы. Порог и
+    частота повтора — из `cfg.notify`, а не из константы; порядок — по номеру плана,
+    затем по коду, чтобы вывод был детерминирован.
+    """
+    moment = float(now)
+    if marks is None:
+        marks = load_marks(cfg)
+    files = dict(plan_files or {})
+    threshold = int(cfg.notify.get("stop_age_minutes") or 30)
+    repeat = int(cfg.notify.get("repeat_minutes") or 60)
+    out: list[dict] = []
+    for stop in stops or []:
+        if not reportable(stop, cfg):
+            continue
+        age = stop.get("age_minutes")
+        if not isinstance(age, int) or age < threshold:
+            continue
+        address = mark_address(stop)
+        mark = marks.get(address) if isinstance(marks, dict) else None
+        if mark_holds(mark, stop, now=moment, repeat_minutes=repeat):
+            continue
+        why = "нет метки" if not isinstance(mark, dict) else f"повтор: метка старше {repeat} мин"
+        plan_file = files.get(str(stop.get("plan") or ""), "")
+        out.append({
+            "address": address,
+            "plan": str(stop.get("plan") or ""),
+            "step": str(stop.get("step") or ""),
+            "code": str(stop.get("code") or ""),
+            "kind": str(stop.get("kind") or ""),
+            "age_minutes": age,
+            "file": str(stop.get("file") or ""),
+            "reason": str(stop.get("reason") or ""),
+            "proposal": str(stop.get("proposal") or ""),
+            "text": report_text(stop, cfg, plan_file=plan_file),
+            "why": why,
+        })
+    out.sort(key=lambda row: (int(row["plan"]) if row["plan"].isdigit() else 0,
+                              row["code"]))
+    return out
+
+
+def report(cfg: config_mod.Config, project: Path | str | None = None, *,
+           now: float | None = None, dry_run: bool = False, paused: bool = False,
+           send=None) -> dict:
+    """Отправить доклады и поставить метки — единственное место отправки (Д4, Д7).
+
+    `dry_run` — только расчёт: ни отправки, ни меток. Пауза («не будить») — то же, но
+    с причиной `quiet`. `send is None` — канала нет, доклады не уходят. Метка пишется
+    только за настоящую доставку: `send` вернул истину И доставка включена в конфиге,
+    иначе выключенный канал съел бы доклад навсегда.
+    """
+    moment = time.time() if now is None else float(now)
+    _ = project  # проект нужен только адресации текста: `cfg` его уже несёт
+    stops = _stops(cfg, moment)
+    due = due_reports(stops, cfg, now=moment, marks=load_marks(cfg),
+                      plan_files=_plan_files(cfg))
+    result: dict = {"rule": REPORT_RULE, "due": due, "sent": [], "failed": [],
+                    "skipped": "", "ok": True, "dry_run": bool(dry_run)}
+    if dry_run:
+        result["skipped"] = "dry_run"
+        return result
+    if paused:
+        result["skipped"] = "quiet"
+        return result
+    if send is None:
+        result["skipped"] = "нет канала"
+        return result
+    if not due:
+        return result
+
+    delivered = bool(cfg.notify.get("enabled"))
+    marks = load_marks(cfg)
+    recorded = False
+    for item in due:
+        try:
+            ok = bool(send(item["text"]))
+        except Exception as exc:  # noqa: BLE001 - канал не повод ронять тик
+            ok = False
+            print(f"[health] доклад не отправлен: {type(exc).__name__}: {exc}",
+                  file=sys.stderr)
+        if not ok:
+            result["failed"].append(item["address"])
+            continue
+        result["sent"].append(item["address"])
+        if delivered:
+            marks[item["address"]] = {
+                "at": stamp(moment), "ts": int(moment), "code": item["code"],
+                "step": item["step"], "age_minutes": item["age_minutes"],
+            }
+            recorded = True
+    if recorded:
+        save_marks(cfg, marks)
+    result["ok"] = not result["failed"]
+    return result
+
+
 # ─────────────────────────── сборка и вывод ───────────────────────────
 
 
@@ -483,17 +713,35 @@ def collect(project: Path | str | None, cfg: config_mod.Config,
         "notify": _notify(cfg),
         "keeper": _keeper(cfg, moment),
         "tick": _tick(cfg, moment),
-        # Правило срока доклада — шаг S2; в S1 ключ есть и честно пуст (Д6).
-        "due": [],
+        # Остаток докладов: кого правило срока ещё не доложило (Д3). Витрина только
+        # считает; отправка — `health.report` из тика и обхода (граница 1).
+        "due": due_reports(stops, cfg, now=moment, marks=load_marks(cfg),
+                           plan_files=_plan_files(cfg)),
     }
 
 
-def due_line(dry_run: bool = True) -> str:
-    """Строка разбора докладов: в S1 пусто и с причиной, а не тишиной (Д6)."""
-    line = f"к докладу: {0} (правило срока — шаг S2 плана 24)"
-    if not dry_run:
-        line += " — нужен --dry-run: без него доклады не отправляются"
-    return line
+def due_line(data: dict, cfg: config_mod.Config, *, dry_run: bool = True,
+             sent: dict | None = None) -> str:
+    """Строки разбора флага `--escalate`: правило, остаток докладов, итог отправки (Д8).
+
+    Слово «к докладу» стоит ровно в одной строке — этого требует S1-тест четырёх форм.
+    """
+    due = (data or {}).get("due") or []
+    threshold = cfg.notify.get("stop_age_minutes") or 30
+    repeat = cfg.notify.get("repeat_minutes") or 60
+    head = (f"{REPORT_RULE}: правило срока доклада (порог {threshold} мин,"
+            f" повтор {repeat} мин")
+    head += ", только расчёт --dry-run)" if dry_run else ", отправка включена)"
+    lines = [head, f"к докладу: {len(due)}"]
+    for item in due:
+        step = item.get("step") or "-"
+        lines.append(f"  план {item.get('plan')} шаг {step} {item.get('code')}:"
+                     f" {item.get('age_minutes')} мин ({item.get('why')}) —"
+                     f" {item.get('proposal')}")
+    if sent is not None:
+        lines.append(f"отправлено: {len(sent.get('sent') or [])}")
+        lines.append(f"сбоев: {len(sent.get('failed') or [])}")
+    return "\n".join(lines)
 
 
 def render_brief(data: dict, stop_age_minutes: int = 30) -> str:

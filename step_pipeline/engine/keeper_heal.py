@@ -66,6 +66,7 @@ from pathlib import Path
 # рядом с остальными файлами движка в копии проекта.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import config as config_mod  # noqa: E402 - модуль рядом
+import health  # noqa: E402 - модуль рядом: правило срока доклада (план 24, S2)
 import keeper_scan  # noqa: E402 - модуль рядом: симптомы, живость pid, внешние вызовы
 import observer  # noqa: E402 - модуль рядом: режим наблюдения (план 17, S9)
 import registry  # noqa: E402 - модуль рядом: единственное место имени стоп-файла
@@ -1772,6 +1773,9 @@ def _result_stub(cfg: config_mod.Config, moment: float) -> dict:
         "cron_notify": [],
         # План 17, S9: режим наблюдения за прогон — свой ключ, схема починок не меняется.
         "observe": {},
+        # План 24, S2: доклад о стопах с живой причиной из этого обхода. Ключ есть
+        # всегда, чтобы форма ответа не зависела от случая (`{}` — докладов не было).
+        "reports": {},
         # Расширение схемы: готовая строка итога для истории cron (одна строка).
         "line": "",
         "detail": "",
@@ -1807,6 +1811,25 @@ def _observe(cfg: config_mod.Config, moment: float, hermes: str | None, run) -> 
         print(f"[observe] режим упал: {type(exc).__name__}: {exc}", file=sys.stderr)
         return {"status": "error", "reason": f"{type(exc).__name__}: {exc}",
                 "line": f"наблюдение {cfg.project}: сбой — {type(exc).__name__}"}
+
+
+def _health_reports(cfg: config_mod.Config, moment: float) -> dict:
+    """Доклад владельцу о стопах с живой причиной из часового обхода (план 24, S2).
+
+    Режим смотрителя на сообщения не влияет: `keeper.on`/`keeper.off` и `dry_run`
+    управляют починками, а не уведомлениями, поэтому `dry_run` сюда не передаётся.
+    Пауза соблюдается: в окне «не будить» доклада нет и метки нет (Д9). Сбой канала и
+    исключение гасятся строкой в stderr — обход из-за доклада не падает (Д7).
+    """
+    pause = config_mod.pause_state(cfg, moment)
+    try:
+        return health.report(cfg, Path(cfg.repo), now=moment,
+                             paused=bool(pause.get("paused")),
+                             send=lambda text: notify_owner(cfg, text))
+    except Exception as exc:  # noqa: BLE001 - доклад не повод ронять обход
+        print(f"[health] доклад не отправлен: {exc}", file=sys.stderr)
+        return {"rule": health.REPORT_RULE, "due": [], "sent": [], "failed": [],
+                "skipped": "error", "ok": False, "dry_run": False}
 
 
 def hourly(cfg: config_mod.Config | None = None, *, symptoms: list[dict] | None = None,
@@ -1854,6 +1877,9 @@ def hourly(cfg: config_mod.Config | None = None, *, symptoms: list[dict] | None 
         busy, who = conveyor_busy(cfg, moment)
         if busy:
             return _skip(result, REASON_CONVEYOR_BUSY, f"идёт карточка конвейера {who}")
+        # Доклад о стопах — после предохранителей и ДО раннего возврата «симптомов 0»
+        # (Д7, F11): стоп 40 минут ещё не симптом смотрителя, а владельцу он уже нужен.
+        result["reports"] = _health_reports(cfg, moment)
         result["profile"] = keeper_profile(cfg)
         state = HealState(cfg=cfg, state_dir=state_dir, plugin_dir=package, now=moment,
                           mode=mode_of(state_dir, dry_run), hermes=found or "hermes",
