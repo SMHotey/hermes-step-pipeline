@@ -13387,8 +13387,11 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(data, ensure_ascii=False, indent=2))
             else:
                 print(health.render_text(data))
-            if args.escalate:
+            if args.escalate and not (args.json or args.brief):
                 # Правило срока доклада — шаг S2: в S1 строка честно пуста (Д6).
+                # В машинном режиме её не печатаем: `due` уже внутри JSON, иначе после
+                # JSON уезжает текст и `json.loads` даёт «Extra data» (§5, п. 7).
+                # `--brief` — тоже одна строка: её контракт не дополняется.
                 print(health.due_line(dry_run=args.dry_run))
             return 0
 

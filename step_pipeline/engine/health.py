@@ -63,8 +63,14 @@ NO_PROPOSAL = "предложение не задано, нужен челове
 #: Стоп владельца: предложения не строятся, докладывать не о чем.
 OWNER_PROPOSAL = "решение владельца: докладывать не о чем"
 
-#: Код находки в тексте причины (`F08`, `F1`, `T10`) — для подстановки в предложение.
-_FINDING_CODE_RE = re.compile(r"\b([A-ZА-Я]{1,3}\d{1,3})\b")
+#: Код находки в тексте причины — `F08`, `F8`, `F12`: буква `F` и номер (план 24, S1,
+#: круг правок 1, F3). Номер шага (`S4`) и номер плана (`24`) кодом находки не считаются:
+#: прежний шаблон `[A-ZА-Я]{1,3}\d{1,3}` брал первый такой токен и подставлял в рецепт шаг.
+#: Номер приводится к двузначной форме словаря `registry.FINDING_CODES` (`F8` → `F08`).
+_FINDING_CODE_RE = re.compile(r"\bF(\d{1,3})\b", re.IGNORECASE)
+#: Оборот, после которого код находки назван явно: «находка с кодом шага S4 (F08)».
+FINDING_TURN = "находка с кодом"
+
 #: Номер плана в заголовке файла: «1. Демо-план» → «Демо-план».
 _PLAN_NUM_RE = re.compile(r"^\d+[.)]\s*")
 
@@ -128,6 +134,22 @@ def _tail_lines(path: Path, limit: int) -> list[str]:
 # ─────────────────────────── предложения ───────────────────────────
 
 
+def _finding_code(reason_text: str) -> str:
+    """Код находки из причины: сначала после оборота «находка с кодом», потом по всему тексту.
+
+    Живая форма причины — «4 тика подряд … находка с кодом шага S4 (F08) …»: код стоит
+    после оборота, а шаг назван раньше него, поэтому поиск начинается с оборота. Номер
+    приводится к двузначной форме словаря кодов (`F8` → `F08`).
+    """
+    turn = reason_text.lower().find(FINDING_TURN)
+    match = _FINDING_CODE_RE.search(reason_text, turn if turn >= 0 else 0)
+    if match is None and turn >= 0:
+        match = _FINDING_CODE_RE.search(reason_text)
+    if match is None:
+        return ""
+    return f"F{int(match.group(1)):02d}"
+
+
 def propose(code: object, reason: object, *, plan: str = "", step: str = "",
             board: str = "", card_id: str = "") -> str:
     """Предложение правки по коду стопа или подстроке причины (§5, п. 4).
@@ -139,9 +161,8 @@ def propose(code: object, reason: object, *, plan: str = "", step: str = "",
     reason_text = str(reason or "")
     code_text = str(code or "")
     haystack = f"{code_text} {reason_text}"
-    finding = _FINDING_CODE_RE.search(reason_text)
     values = {
-        "code": finding.group(1) if finding else code_text,
+        "code": _finding_code(reason_text) or code_text,
         "plan": plan or "N",
         "step": step or "S",
         "board": board or "<борда>",
@@ -242,6 +263,19 @@ def _stops(cfg: config_mod.Config, now: float) -> list[dict]:
     return out
 
 
+def _reason_text(*sources: object) -> str:
+    """Первый непустой текст причины из колонок борды (образец — `gate.card_failure_detail`).
+
+    Порядок источников задаёт вызывающий: `last_failure_error`, затем `result`. Пусто во
+    всех — пустая строка: витрина не выдумывает причину, а пишет, что борда её не записала.
+    """
+    for source in sources:
+        text = " ".join(str(source or "").split())
+        if text:
+            return text[:300]
+    return ""
+
+
 def _cards(cfg: config_mod.Config, now: float) -> dict:
     """Карточки конвейера: счётчики по статусам, `blocked` и `running` с возрастом (Д4).
 
@@ -264,9 +298,14 @@ def _cards(cfg: config_mod.Config, now: float) -> dict:
                        if "created_at" in have else "0 AS created_at")
             block = ("COALESCE(block_kind, '') AS block_kind"
                      if "block_kind" in have else "'' AS block_kind")
+            failure = ("COALESCE(last_failure_error, '') AS last_failure_error"
+                       if "last_failure_error" in have else "'' AS last_failure_error")
+            result = ("COALESCE(result, '') AS result"
+                      if "result" in have else "'' AS result")
             rows = con.execute(
                 "SELECT id, COALESCE(title, '') AS title, COALESCE(status, '') AS status,"
-                f" COALESCE(assignee, '') AS assignee, {created}, {block}"
+                f" COALESCE(assignee, '') AS assignee, {created}, {block},"
+                f" {failure}, {result}"
                 " FROM tasks WHERE idempotency_key LIKE 'planloop:%'"
                 " AND status <> 'archived'").fetchall()
         finally:
@@ -279,7 +318,7 @@ def _cards(cfg: config_mod.Config, now: float) -> dict:
     by_status: dict[str, int] = {}
     blocked: list[dict] = []
     running: list[dict] = []
-    for card_id, title, status, assignee, created_ts, block_kind in rows:
+    for card_id, title, status, assignee, created_ts, block_kind, failure, result in rows:
         by_status[status] = by_status.get(status, 0) + 1
         age = _age_minutes(created_ts, now) if created_ts else None
         if status == "blocked":
@@ -289,6 +328,9 @@ def _cards(cfg: config_mod.Config, now: float) -> dict:
                 "block_kind": block_kind,
                 "age_minutes": age,
                 "stuck": block_kind,
+                # Причина блока — то, ради чего заведена витрина (§5, п. 5): первый
+                # непустой из `last_failure_error` и `result`, как `gate.card_failure_detail`.
+                "reason": _reason_text(failure, result),
                 "proposal": propose(block_kind, block_kind, board=cfg.board,
                                     card_id=card_id),
             })
@@ -516,9 +558,11 @@ def render_text(data: dict) -> str:
     lines.append(f"карточки: всего {cards.get('total') or 0}"
                  + (f" ({by_status})" if by_status else ""))
     for card in cards.get("blocked") or []:
-        stuck = card.get("stuck") or "вид не назван"
+        stuck = card.get("block_kind") or "вид не назван"
         lines.append(f"  blocked: {card.get('id')} {card.get('age_minutes')} мин"
                      f" ({stuck}) — {card.get('title')}")
+        # Причина — рядом с карточкой: без неё «блок виден, а почему — нет» (§5, п. 5).
+        lines.append(f"    причина: {card.get('reason') or 'борда причину не записала'}")
         if card.get("proposal"):
             lines.append(f"    предложение: {card['proposal']}")
     for card in cards.get("running") or []:
@@ -545,5 +589,6 @@ def render_text(data: dict) -> str:
                  + f" план {tick.get('plan') or '—'} шаг {tick.get('step') or '—'}"
                  f" — {tick.get('action') or '—'}"
                  + (f"; {tick['note']}" if tick.get("note") else ""))
-    lines.append(due_line())
+    # Строка «к докладу» здесь не печатается: её заказывает флаг `--escalate` (§5 п. 7),
+    # иначе в тексте она стоит дважды — из витрины и из ветви `main`.
     return "\n".join(lines)

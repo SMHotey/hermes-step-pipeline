@@ -89,16 +89,22 @@ def write_stop(root: Path, plan: str = "1", *, code: str = "card_failed",
 
 def add_card(db: Path, card_id: str = "t_blocked", *, status: str = "blocked",
              key: str = "planloop:1:S1:step", age_minutes: float = 40.0,
-             block_kind: str = "needs_input", title: str = "шаг S1") -> None:
-    """Карточка конвейера в борде стенда; возраст — от `created_at`."""
+             block_kind: str = "needs_input", title: str = "шаг S1",
+             last_failure_error: str | None = None, result: str | None = None) -> None:
+    """Карточка конвейера в борде стенда; возраст — от `created_at`.
+
+    `last_failure_error` и `result` — источники причины блока (план 24, S1, §5 п. 5):
+    витрина берёт первый непустой, как `gate.card_failure_detail`.
+    """
     con = sqlite3.connect(db)
     try:
         con.executescript(BOARD_SCHEMA)
         con.execute("INSERT OR REPLACE INTO tasks (id, title, status, assignee,"
-                    " idempotency_key, created_at, block_kind)"
-                    " VALUES (?,?,?,?,?,?,?)",
+                    " idempotency_key, created_at, block_kind, last_failure_error, result)"
+                    " VALUES (?,?,?,?,?,?,?,?,?)",
                     (card_id, title, status, "pipeline", key,
-                     int(time.time() - age_minutes * 60), block_kind))
+                     int(time.time() - age_minutes * 60), block_kind,
+                     last_failure_error, result))
         con.commit()
     finally:
         con.close()
@@ -140,8 +146,13 @@ def test_empty_project_gives_zeros_and_no_journal(project: Path, no_board: Path)
 
 
 def test_stop_forty_minutes_old_has_age_and_proposal(project: Path, no_board: Path) -> None:
-    """T2: возраст — по полю `at`, предложение — по коду находки из причины."""
-    write_stop(project, "1", code="card_failed", age_minutes=40)
+    """T2: возраст — по полю `at`, предложение — по коду находки из причины.
+
+    Причина взята в живой форме со стопа плана 22: шаг (`S4`) в ней назван раньше кода
+    находки (`F08`), и подставлять в рецепт нужно именно код (план 24, S1, круг 1, F3).
+    """
+    write_stop(project, "1", code="card_failed", age_minutes=40,
+               reason="4 тика подряд без действия: находка с кодом шага S4 (F08) не закрыта")
     cfg = config_mod.load(project)
     data = health.collect(project, cfg)
 
@@ -153,6 +164,8 @@ def test_stop_forty_minutes_old_has_age_and_proposal(project: Path, no_board: Pa
     assert stop["owner"] is False
     assert 39 <= stop["age_minutes"] <= 41, stop["age_minutes"]
     assert "F08" in stop["proposal"]
+    assert "строку F08" in stop["proposal"], stop["proposal"]
+    assert "S4" not in stop["proposal"], "шаг не код находки"
     assert "--status принято" in stop["proposal"]
 
 
@@ -171,8 +184,13 @@ def test_owner_stop_visible_and_marked(project: Path, no_board: Path) -> None:
 
 
 def test_blocked_card_in_cards_with_age(project: Path, hermes_stub: Path) -> None:
-    """T4: карточка `blocked` конвейера попадает в `cards.blocked` с возрастом."""
-    add_card(hermes_stub, "t_blocked", age_minutes=40)
+    """T4: карточка `blocked` попадает в `cards.blocked` с возрастом, причиной и командой.
+
+    Постановка §6 T4 требует от строки `proposal` готовой команды разблокировки с настоящим
+    id карточки, а §5 п. 5 — причины блока: без неё «блок виден, а почему — нет».
+    """
+    cause = "нужен ответ владельца: в очереди карточка чужого плана"
+    add_card(hermes_stub, "t_blocked", age_minutes=40, last_failure_error=cause)
     cfg = config_mod.load(project)
     data = health.collect(project, cfg)
 
@@ -183,6 +201,31 @@ def test_blocked_card_in_cards_with_age(project: Path, hermes_stub: Path) -> Non
     assert blocked[0]["id"] == "t_blocked"
     assert 39 <= blocked[0]["age_minutes"] <= 41
     assert blocked[0]["stuck"] == "needs_input"
+    assert blocked[0]["reason"] == cause
+    assert "unblock" in blocked[0]["proposal"], blocked[0]["proposal"]
+    assert "t_blocked" in blocked[0]["proposal"], blocked[0]["proposal"]
+    text = health.render_text(data)
+    assert f"причина: {cause}" in text
+
+
+def test_blocked_card_reason_falls_back_to_result(project: Path, hermes_stub: Path) -> None:
+    """T4b: `last_failure_error` пуст — причина берётся из `result` (порядок как в gate)."""
+    cause = "правка не влезла в объявленные файлы шага"
+    add_card(hermes_stub, "t_no_error", result=cause)
+    cfg = config_mod.load(project)
+    data = health.collect(project, cfg)
+
+    assert data["cards"]["blocked"][0]["reason"] == cause
+
+
+def test_blocked_card_without_reason_says_so(project: Path, hermes_stub: Path) -> None:
+    """T4c: обе колонки пусты — пустая причина и честная строка в тексте, без выдумки."""
+    add_card(hermes_stub, "t_empty")
+    cfg = config_mod.load(project)
+    data = health.collect(project, cfg)
+
+    assert data["cards"]["blocked"][0]["reason"] == ""
+    assert "борда причину не записала" in health.render_text(data)
 
 
 def test_tick_writes_health_json(project: Path, hermes_stub: Path) -> None:
@@ -205,6 +248,33 @@ def test_brief_prints_one_line(project: Path, no_board: Path) -> None:
     assert len(lines) == 1, lines
     assert "смотритель" in lines[0]
     assert "стопов" in lines[0]
+
+
+def test_health_json_with_escalate_stays_json(project: Path, no_board: Path) -> None:
+    """T12: машинный вывод остаётся JSON, строка «к докладу» его не ломает (§5 п. 7).
+
+    Живой случай круга 1: `--health --json --escalate --dry-run` печатал после JSON
+    текстовую строку, и `json.loads` падал с «Extra data». `due` в S1 честно пуст, но
+    ключ обязан быть, а stdout — один JSON-документ; `--brief` остаётся одной строкой.
+    """
+    res = gate(project, "--health", "--json", "--escalate", "--dry-run")
+    assert res.returncode == 0, res.stderr
+    data = json.loads(res.stdout)
+    assert data["due"] == []
+
+    brief = gate(project, "--health", "--brief", "--escalate", "--dry-run")
+    assert brief.returncode == 0, brief.stderr
+    lines = [line for line in (brief.stdout or "").splitlines() if line.strip()]
+    assert len(lines) == 1, lines
+
+    human = gate(project, "--health", "--escalate", "--dry-run")
+    assert human.returncode == 0, human.stderr
+    due = [line for line in (human.stdout or "").splitlines() if "к докладу" in line]
+    assert len(due) == 1, due
+
+    plain = gate(project, "--health")
+    assert plain.returncode == 0, plain.stderr
+    assert "к докладу" not in (plain.stdout or ""), "строку заказывает --escalate, не витрина"
 
 
 def test_notify_limits_defaults_and_garbage(tmp_path: Path, capsys) -> None:
