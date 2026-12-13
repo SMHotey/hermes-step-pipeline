@@ -216,6 +216,11 @@ DEFAULTS: dict = {
         # владельца не должна останавливать тик.
         "stop_age_minutes": 30,
         "repeat_minutes": 60,
+        # С какого возраста блокировка карточки докладывается владельцу (план 24, S5).
+        # Было константой суток в `keeper_scan`: ответ владельцу мог понадобиться в ту же
+        # минуту, а доклад приходил на следующий день. Ноль здесь не выключатель —
+        # выключение смотрителя живёт в `keeper.silence_minutes`/`keeper.off`.
+        "blocked_age_minutes": 60,
     },
     # Живость смотрителя (план 24, S4): сколько минут тишины скана — пропуск обхода.
     # `0` — законное значение: вид `keeper_silent` выключен (второй способ выключить
@@ -760,7 +765,7 @@ def _watchdog_number(value: object, default: int) -> int | None:
 
 
 def _notify_limits(notify: dict) -> dict:
-    """Пределы доклада о стопах (план 24, S1): `stop_age_minutes` и `repeat_minutes`.
+    """Пределы доклада (план 24): `stop_age_minutes`, `repeat_minutes`, `blocked_age_minutes`.
 
     Разбор терпимый, как у `watchdog`: это предел, а не гейт, поэтому опечатка владельца
     не роняет загрузку. Мусор, ноль, отрицательное и `bool` дают умолчание и одну строку
@@ -768,7 +773,10 @@ def _notify_limits(notify: dict) -> dict:
     `notify` не трогаются: их разбирают свои потребители.
     """
     default = {"stop_age_minutes": DEFAULTS["notify"]["stop_age_minutes"],
-               "repeat_minutes": DEFAULTS["notify"]["repeat_minutes"]}
+               "repeat_minutes": DEFAULTS["notify"]["repeat_minutes"],
+               # Возраст блокировки карточки (план 24, S5): ниже — владелец ждёт ответа
+               # молча, выше — сообщение с командой `unblock`.
+               "blocked_age_minutes": DEFAULTS["notify"]["blocked_age_minutes"]}
     out = dict(notify)
     for key, fallback in default.items():
         raw = out.get(key, fallback)

@@ -4550,3 +4550,58 @@ def test_load_page_has_section_and_render():
     assert "function renderLoad" in html
     body = html[html.index("function render(data)"):]
     assert "renderLoad(data)" in body
+
+
+def test_snapshot_health_block_reads_vitrine(server):
+    """Блок «Здоровье» — из health.json, файла нет — «нет данных» (24-S5, P1).
+
+    Два запроса в одном тесте: отпечаток снимка включает `stat` файлов состояния,
+    поэтому удаление файла пересобирает снимок, а не отдаёт кэш.
+    """
+    root = server["root"]
+    state = root / ".pipeline" / "state"
+    state.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "collected_at": "13.12.2026 13:00:00",
+        "collected_ts": int(time.time()) - 120,
+        "keeper": {"last_scan_at": "13.12.2026 12:50:00", "silent_minutes": 10,
+                   "symptoms_last_run": 3, "note": "отметка обхода есть"},
+        "notify": {"journal": True, "last_ok_at": "13.12.2026 12:59:00", "code": "",
+                   "unreachable_since": None, "sent_24h": 1, "failed_24h": 0,
+                   "note": "доставка: жива"},
+        "tick": {"at": "13.12.2026 12:59:30", "age_minutes": 0, "plan": "24",
+                 "step": "S5", "action": "create_step", "ok": True},
+        "stops": [{"plan": "1", "code": "owner", "age_minutes": 45}],
+    }
+    path = state / "health.json"
+    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+    status, data = get(server["url"] + "/api/snapshot")
+
+    assert status == 200
+    health = data["health"]
+    assert health["available"] is True
+    assert [tile["label"] for tile in health["tiles"]] == [
+        "Тик", "Самый старый стоп", "Доставка", "Смотритель"]
+    assert "0 мин назад" in health["tiles"][0]["value"]
+    assert "45 мин" in health["tiles"][1]["value"]
+    assert health["tiles"][2]["value"] == "жива"
+    assert "10 мин назад" in health["tiles"][3]["value"]
+    assert "данные витрины" in health["note"]
+
+    path.unlink()
+    status, data = get(server["url"] + "/api/snapshot")
+
+    assert status == 200
+    assert data["health"]["available"] is False
+    assert data["health"]["tiles"] == []
+    assert "нет данных" in data["health"]["note"]
+
+
+def test_health_page_has_section_and_render():
+    """«Обзор» содержит секцию «Здоровье» и её отрисовку из снимка (24-S5)."""
+    html = (PLUGIN / "step_pipeline" / "ui" / "index.html").read_text(encoding="utf-8")
+    assert 'id="health-grid"' in html
+    assert "function renderHealth" in html
+    body = html[html.index("function render(data)"):]
+    assert "renderHealth(data)" in body

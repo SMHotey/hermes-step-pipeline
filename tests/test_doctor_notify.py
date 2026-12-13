@@ -12,8 +12,10 @@
 """
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -195,3 +197,134 @@ class TestCollectWiring:
         assert any("шаг Telegram в установке не закрыт" in note for note in report.notes)
         assert "Telegram: не настроен" not in text
         assert not any(problem.startswith("Telegram:") for problem in report.problems)
+
+
+def write_health(project: Path, **sections: Any) -> Path:
+    """Витрина здоровья в каталоге состояния фикстурного проекта.
+
+    Форма — живой `health.json` из `.pipeline/state` (ключи `collected_at`,
+    `collected_ts`, `keeper`, `notify`, `tick`, `stops`): строки `doctor` и плитки
+    панели под другую форму не подстраиваются.
+    """
+    state = proj.state_dir(project)
+    state.mkdir(parents=True, exist_ok=True)
+    payload: dict[str, Any] = {"collected_at": "13.12.2026 13:00:00",
+                               "collected_ts": 1797156000}
+    payload.update(sections)
+    path = state / doctor.HEALTH_FILE
+    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    return path
+
+
+def collect_report(project: Path, monkeypatch, tmp_path: Path):
+    """`doctor.collect` фикстурного проекта с погашенными внешними источниками."""
+    db = tmp_path / "kanban.db"
+    db.write_text("", encoding="utf-8")
+    monkeypatch.setenv("PIPELINE_KANBAN_DB", str(db))
+    monkeypatch.setattr(snap, "snapshot", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(proj, "run_hermes",
+                        lambda *_args, **_kwargs: SimpleNamespace(returncode=0, stdout="",
+                                                                  stderr=""))
+    return doctor.collect(project, with_lint=False)
+
+
+class TestVitrineRows:
+    """Две строки диагностики из `health.json`: смотритель и доставка (шаг 24-S5).
+
+    Стенд — фикстура `project`: витрину пишем сами, сеть и борда не нужны вовсе.
+    """
+
+    def test_silent_keeper_is_a_warning_with_both_numbers(self, project: Path):
+        """V1: обход 130 мин при пороге 120 — замечание с возрастом и порогом."""
+        write_health(project, keeper={"silent_minutes": 130,
+                                      "note": "отметка обхода есть"},
+                     notify={"journal": True, "last_ok_at": "13.12.2026 13:00:00",
+                             "code": "", "unreachable_since": None})
+        cfg = proj.read_config(project)
+        cfg["keeper"] = {"silence_minutes": 120}
+
+        notes, warnings = doctor.vitrine_rows(project, cfg)
+
+        assert len(warnings) == 1, warnings
+        line = warnings[0]
+        assert line.startswith("смотритель:")
+        assert "130" in line and "120" in line
+        assert "hermes pipeline keeper --scan --now" in line
+        assert not any(note.startswith("смотритель:") for note in notes)
+        assert any(note.startswith("доставка:") for note in notes)
+
+    def test_failed_delivery_is_a_warning_with_code(self, project: Path):
+        """V2: журнал доставки с отказом — замечание с кодом отказа."""
+        write_health(project, keeper={"silent_minutes": 5},
+                     notify={"journal": True, "last_ok_at": None,
+                             "code": "notify_unreachable",
+                             "unreachable_since": "13.12.2026 12:00:00"})
+        cfg = proj.read_config(project)
+
+        notes, warnings = doctor.vitrine_rows(project, cfg)
+
+        assert len(warnings) == 1, warnings
+        assert warnings[0].startswith("доставка:")
+        assert "notify_unreachable" in warnings[0]
+        assert any(note.startswith("смотритель:") for note in notes)
+
+    def test_all_alive_has_no_warnings(self, project: Path):
+        """V3: свежая отметка и живая доставка — обе строки в notes, замечаний нет."""
+        write_health(project, keeper={"silent_minutes": 5},
+                     notify={"journal": True, "last_ok_at": "13.12.2026 13:00:00",
+                             "code": "", "unreachable_since": None})
+        cfg = proj.read_config(project)
+
+        notes, warnings = doctor.vitrine_rows(project, cfg)
+
+        assert warnings == []
+        assert any(note.startswith("смотритель:") for note in notes)
+        assert any(note.startswith("доставка: жива") for note in notes)
+
+    def test_disabled_keeper_is_a_note_not_a_problem(self, project: Path):
+        """V4: `keeper.silence_minutes: 0` — выключено владельцем, замечания нет."""
+        write_health(project, keeper={"silent_minutes": 5},
+                     notify={"journal": True, "last_ok_at": "13.12.2026 13:00:00"})
+        cfg = proj.read_config(project)
+        cfg["keeper"] = {"silence_minutes": 0}
+
+        notes, warnings = doctor.vitrine_rows(project, cfg)
+
+        assert warnings == []
+        keeper_lines = [note for note in notes if note.startswith("смотритель:")]
+        assert len(keeper_lines) == 1
+        assert "выключен" in keeper_lines[0]
+
+    def test_keeper_off_file_disables_the_check(self, project: Path):
+        """V4: файл-выключатель `.pipeline/state/keeper.off` — то же «выключен»."""
+        write_health(project, keeper={"silent_minutes": 5},
+                     notify={"journal": True, "last_ok_at": "13.12.2026 13:00:00"})
+        cfg = proj.read_config(project)
+        (proj.state_dir(project) / doctor.OFF_MARKER).write_text("", encoding="utf-8")
+
+        notes, warnings = doctor.vitrine_rows(project, cfg)
+
+        assert warnings == []
+        assert any("выключен" in note for note in notes if note.startswith("смотритель:"))
+
+    def test_collect_carries_both_lines(self, project: Path, monkeypatch, tmp_path: Path):
+        """V5: строки доезжают до отчёта `collect`, а не остаются в функции."""
+        write_health(project, keeper={"silent_minutes": 5},
+                     notify={"journal": True, "last_ok_at": "13.12.2026 13:00:00"})
+
+        report = collect_report(project, monkeypatch, tmp_path)
+
+        assert any(note.startswith("смотритель:") for note in report.notes)
+        assert any(note.startswith("доставка:") for note in report.notes)
+
+    def test_collect_says_no_data_without_vitrine(self, project: Path, monkeypatch,
+                                                  tmp_path: Path):
+        """V5: витрины нет — честное «нет данных» вместо догадки, и это не проблема."""
+        report = collect_report(project, monkeypatch, tmp_path)
+
+        assert any("нет данных" in note for note in report.notes
+                   if note.startswith("смотритель:"))
+        assert any("нет данных" in note for note in report.notes
+                   if note.startswith("доставка:"))
+        assert not any(problem.startswith(("смотритель:", "доставка:"))
+                       for problem in report.problems)

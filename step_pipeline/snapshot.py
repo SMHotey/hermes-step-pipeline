@@ -74,6 +74,7 @@ ACTION_LABELS = {"create_step": "шаг", "create_prompt": "постановка
 # ─── лента действий (план 3 S9): история тиков из `state/history.jsonl` ───
 HISTORY_FILE = "history.jsonl"      # файл истории пишет страж, панель только читает
 METRICS_FILE = "metrics.jsonl"      # журнал попыток шага пишет страж (17-S1), панель читает
+HEALTH_FILE = "health.json"         # витрину здоровья пишет тик стража (24-S1), панель читает
 EVENTS_LIMIT = 200                  # строк ленты в снимке: свежие сверху
 CARD_ID_RE = re.compile(r"t_[0-9a-f]{6,}")     # карточка в тексте действия
 EVENT_FLAGS = {"stop": "bad", "create_fix": "warn"}   # подсветка строки ленты (D4)
@@ -2209,6 +2210,87 @@ def _load_block(root: Path, cfg: dict, build_ms: int, engine_calls: int) -> dict
     }
 
 
+def _health_block(root: Path, cfg: dict) -> dict:
+    """Блок «Здоровье» панели из витрины `health.json` (план 24, S5).
+
+    Витрину собирает тик стража (`gate.write_health`), панель её только читает: сборка в
+    запросе панели стоила бы секунды, а панель обязана отвечать быстро. Файла нет — блок
+    честно говорит «нет данных»: догадку вместо состояния никто не увидит как догадку.
+
+    Четыре плитки — тик, самый старый стоп, доставка, смотритель. Возраст данных витрины
+    подписан в `note`: блок «Нагрузка» уже показывает время тика из `history.jsonl`, и
+    второе значение без подписи возраста читалось бы как «сейчас» (F-10 плана 24).
+    """
+    empty = {"available": False, "collected_at": "", "age_minutes": None,
+             "tiles": [], "note": "нет данных: health.json не собран"}
+    try:
+        data = json.loads((proj.state_dir(root) / HEALTH_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return dict(empty)
+    if not isinstance(data, dict):
+        return dict(empty)
+    collected_at = str(data.get("collected_at") or "")
+    age: int | None = None
+    try:
+        age = int(max(0.0, time.time() - float(str(data.get("collected_ts")))))
+    except (TypeError, ValueError):
+        age = None
+
+    def section(name: str) -> dict:
+        value = data.get(name)
+        return value if isinstance(value, dict) else {}
+
+    def minutes(value: object) -> int | None:
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+        return None
+
+    tick = section("tick")
+    tick_age = minutes(tick.get("age_minutes"))
+    stops_raw = data.get("stops")
+    stops: list = stops_raw if isinstance(stops_raw, list) else []
+    oldest: dict = {}
+    for row in stops:
+        if not isinstance(row, dict):
+            continue
+        row_age = minutes(row.get("age_minutes"))
+        prev = minutes(oldest.get("age_minutes"))
+        if row_age is not None and (prev is None or row_age >= prev):
+            oldest = row
+    notify = section("notify")
+    if not notify.get("journal"):
+        delivery, delivery_hint = "нет данных", "журнала доставки нет"
+    elif notify.get("code") or notify.get("unreachable_since"):
+        delivery = "нет"
+        delivery_hint = str(notify.get("note") or "доставка недоступна")
+    else:
+        delivery, delivery_hint = "жива", str(notify.get("note") or "")
+    keeper = section("keeper")
+    keeper_age = minutes(keeper.get("silent_minutes"))
+
+    clock = collected_at.split(" ")[-1] if collected_at else "—"
+    note = f"данные витрины на {clock}" + (f", {age} мин назад" if age is not None else "")
+    return {
+        "available": True,
+        "collected_at": collected_at,
+        "age_minutes": age,
+        "tiles": [
+            {"label": "Тик", "value": f"{tick_age} мин назад" if tick_age is not None else "нет данных",
+             "hint": (f"шаг {tick.get('step') or '—'} плана {tick.get('plan') or '—'}; "
+                      f"действие {tick.get('action') or '—'}")},
+            {"label": "Самый старый стоп", "value": f"{minutes(oldest.get('age_minutes'))} мин"
+             if oldest else "нет",
+             "hint": (f"план {oldest.get('plan') or '—'}, код {oldest.get('code') or '—'}"
+                      if oldest else "стопов нет")},
+            {"label": "Доставка", "value": delivery, "hint": delivery_hint},
+            {"label": "Смотритель",
+             "value": f"{keeper_age} мин назад" if keeper_age is not None else "нет данных",
+             "hint": str(keeper.get("note") or "")},
+        ],
+        "note": note,
+    }
+
+
 def _build_snapshot(root: Path, plan: str | None, preview: bool, board: str | None) -> dict:
     """Собрать снимок с нуля: три запуска движка, борда и хвост журнала."""
     started = time.monotonic()
@@ -2249,6 +2331,7 @@ def _build_snapshot(root: Path, plan: str | None, preview: bool, board: str | No
         "journal": [],
         "errors": [],
         "roles": [],
+        "health": {},
     }
     # Строки ролей (19-S6): шесть видов карточек с профилем, скиллами, лимитом и доступом.
     # Правила берёт движок плагина; недоступный движок или битый конфиг роняют не снимок,
@@ -2365,6 +2448,12 @@ def _build_snapshot(root: Path, plan: str | None, preview: bool, board: str | No
     out["load"] = _load_block(root, cfg,
                               build_ms=int(round((time.monotonic() - started) * 1000)),
                               engine_calls=proj.calls())
+    # Блок «Здоровье» (24-S5): данные витрины `health.json`, которую пишет тик. Сбой чтения
+    # роняет не снимок, а только этот блок — причина строкой в `errors`, как у ролей.
+    try:
+        out["health"] = _health_block(root, cfg)
+    except Exception as exc:                                    # noqa: BLE001 - показываем в UI
+        out["errors"].append(f"здоровье: {exc}")
     return out
 
 

@@ -503,6 +503,14 @@
       <h2>Нагрузка</h2>
       <div class="ov-grid" id="load-grid"><span class="muted">данных нет</span></div>
     </section>
+    <!-- Здоровье (24-S5): тик, самый старый стоп, доставка, смотритель — из витрины
+         health.json. Плитки и подпись возраста данных считает сервер
+         (`snapshot._health_block`), страница их только рисует. -->
+    <section id="health" style="margin-top:16px">
+      <h2>Здоровье</h2>
+      <div class="ov-grid" id="health-grid"><span class="muted">данных нет</span></div>
+      <div class="muted" id="health-note"></div>
+    </section>
     <section style="margin-top:16px">
       <h2>Поток текущего шага</h2>
       <!-- Сводка прогресса (0.24.0): процент плана, шаг и остаток времени — из снимка. -->
@@ -2391,6 +2399,26 @@ function renderLoad(data) {
       <b class="mono" title="${esc(tile.hint || "")}">${esc(tile.value)}</b></div>`).join("");
 }
 
+function renderHealth(data) {
+  // Блок «Здоровье» (24-S5): четыре плитки (тик, самый старый стоп, доставка,
+  // смотритель) и подпись возраста данных считает сервер (`snapshot._health_block`)
+  // из витрины health.json — страница ничего не досчитывает. Старый сервер ключа
+  // `health` не несёт: пустой список плиток честно говорит «данных нет».
+  const health = (data && data.health) || {};
+  const tiles = health.tiles || [];
+  const grid = $("health-grid");
+  const note = $("health-note");
+  if (note) note.textContent = health.note || "";
+  if (!grid) return;
+  if (!tiles.length) {
+    grid.innerHTML = `<span class="muted">данных нет</span>`;
+    return;
+  }
+  grid.innerHTML = tiles.map((tile) => `
+    <div class="ov-item"><span>${esc(tile.label)}</span>
+      <b class="mono" title="${esc(tile.hint || "")}">${esc(tile.value)}</b></div>`).join("");
+}
+
 function renderRollout(data) {
   // Статус раскатки движка (S8B): строку статуса и строки проектов считает сервер
   // (`rollout.status` в снимке), страница ничего не досчитывает (D6). Кнопка блокируется,
@@ -3472,6 +3500,7 @@ function render(data) {
   renderCycle(data);
   renderAutonomy(data);
   renderLoad(data);
+  renderHealth(data);
   renderRollout(data);
   renderEvents(data);
   collectNotify(data.notify);

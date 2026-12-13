@@ -63,6 +63,19 @@ class Report:
 
 CYCLE_RESEARCH_DEFAULT = "docs/research"
 
+#: Витрина здоровья конвейера: её пишет тик стража (`gate.write_health`), а `doctor`
+#: и панель только читают (план 24, S5). Второй сборки витрины здесь нет.
+HEALTH_FILE = "health.json"
+
+try:  # имя файла-выключателя смотрителя — одно правило с движком (шаг 24-S5)
+    from .engine import keeper_scan
+except ImportError:  # pragma: no cover - движка рядом нет: имя остаётся копией
+    keeper_scan = None  # type: ignore
+
+#: Kill-switch смотрителя. Имя берётся из движка, когда он доступен: расхождение
+#: копии и оригинала показало бы «включён» у выключенного смотрителя.
+OFF_MARKER = getattr(keeper_scan, "OFF_MARKER", "keeper.off")
+
 ANALYZE_UNAVAILABLE = ("A6–A8 не проверены: анализатор недоступен "
                        "(нет модуля analyze или конфиг проекта)")
 
@@ -175,6 +188,64 @@ def notify_rows(project: Path, cfg: dict[str, Any], driver: str) -> tuple[list[s
     notes.append(f"Telegram: выключен (notify.enabled=false), шаг Telegram в установке "
                  f"не закрыт — включить: {write_recipe}")
     return notes, problems
+
+
+def vitrine_rows(project: Path, cfg: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """Две строки диагностики из витрины `health.json`: смотритель и доставка (24-S5).
+
+    Витрину здесь никто не собирает: её пишет тик стража, `doctor` зовут и из панели,
+    а вторая сборка стоит сотни миллисекунд и разошлась бы с файлом. Единственный вход —
+    файл; нет файла или он не разбирается — обе строки честно говорят «нет данных».
+
+    Ни одна из строк не попадает в `problems`: выключенный сторож и отказы доставки —
+    состояние установки, а не её поломка. Выключенный сторож — `notes` (так решил
+    владелец, как у выключенного Telegram в `notify_rows`), замолчавший — `warnings`.
+    """
+    notes: list[str] = []
+    warnings: list[str] = []
+    state = proj.state_dir(project)
+    data: Any = None
+    try:
+        data = json.loads((state / HEALTH_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = None
+    if not isinstance(data, dict):
+        notes.append("смотритель: нет данных (витрина health.json не собрана)")
+        notes.append("доставка: нет данных (витрина не собрана)")
+        return notes, warnings
+    keeper_raw = data.get("keeper")
+    keeper: dict[str, Any] = keeper_raw if isinstance(keeper_raw, dict) else {}
+    notify_raw = data.get("notify")
+    notify: dict[str, Any] = notify_raw if isinstance(notify_raw, dict) else {}
+
+    # Смотритель: возраст отметки обхода против порога `keeper.silence_minutes`.
+    # Выключение — `keeper.silence_minutes: 0` или файл-выключатель, оба способа
+    # названы в тексте одним словом «ключ/файл»: владельцу важен факт, не путь.
+    silent = keeper.get("silent_minutes")
+    limit = (cfg.get("keeper") or {}).get("silence_minutes")
+    off = (state / OFF_MARKER).is_file() or limit == 0
+    if not isinstance(silent, int) or isinstance(silent, bool):
+        notes.append("смотритель: нет данных (нет отметки обхода)")
+    elif off:
+        notes.append(f"смотритель: выключен (ключ/файл), последний обход {silent} мин назад")
+    elif isinstance(limit, int) and not isinstance(limit, bool) and silent > limit:
+        warnings.append(f"смотритель: последний обход {silent} мин назад — молчит дольше "
+                        f"порога {limit} мин; обход: hermes pipeline keeper --scan --now")
+    else:
+        notes.append(f"смотритель: последний обход {silent} мин назад")
+
+    # Доставка: журнал `notify.jsonl` в витрине уже разобран в `notify.note`.
+    code = str(notify.get("code") or "")
+    since = str(notify.get("unreachable_since") or "")
+    if not notify.get("journal"):
+        notes.append("доставка: нет данных (нет журнала доставки)")
+    elif since:
+        warnings.append(f"доставка: недоступна с {since} (код {code or 'notify_unreachable'})")
+    elif code:
+        warnings.append(f"доставка: отказ (код {code})")
+    else:
+        notes.append(f"доставка: жива (последняя успешная {notify.get('last_ok_at') or '—'})")
+    return notes, warnings
 
 
 def runtime_seconds(value: object) -> int:
@@ -460,6 +531,11 @@ def collect(project: Path, plan: str = "", *, with_lint: bool = True,
     channel_notes, channel_problems = notify_rows(project, cfg, driver)
     notes.extend(channel_notes)
     problems.extend(channel_problems)
+    # Витрина здоровья (24-S5): смотритель и доставка — сразу после строк канала, чтобы
+    # «выключено владельцем» и «доставка недоступна» читались рядом. Замечания, не ошибки.
+    vitrine_notes, vitrine_warnings = vitrine_rows(project, cfg)
+    notes.extend(vitrine_notes)
+    report.warnings.extend(vitrine_warnings)
     marker = project / ".pipeline" / "cron.json"
     job_name = ""
     if marker.is_file():

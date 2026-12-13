@@ -63,12 +63,6 @@ DISPATCH_WINDOW_MINUTES = 30
 #: (снимок Ф3), целиком его читать на каждом проходе сканера незачем.
 DISPATCH_TAIL_LINES = 400
 
-#: Порог адресного уведомления владельцу о заблокированной карточке (план 20, S6).
-#: Ключа конфига нет — Д4 постановки: §Допущения 7 плана фиксируют число ключей
-#: поведения, а ключ без строки в `config.DEFAULTS` (`config._watchdog` отбрасывает
-#: незнакомый) — мёртвая настройка. Понадобится настройка — отдельная карточка.
-BLOCKED_NOTIFY_HOURS = 24
-
 #: Точная фраза строки, которую пишет диспетчер шлюза (Д4): тегированная форма
 #: (`kanban dispatcher [имя]: …`) и служебные строки (`reaped …`, `max_in_progress=`)
 #: находкой не считаются — это другая борда или другой смысл строки.
@@ -121,10 +115,12 @@ KIND_RULES = {
     # владельца (§Допущение 6 плана), в `keeper_heal.ACTIONS` вид не попадает, а
     # строка `KIND_HINTS` называет ему команду рестарта.
     "dispatch_stuck": ("high", False),
-    # План 20, S6. Карточка в `blocked` старше суток: разблокировка — решение
-    # владельца, поэтому починки у вида нет (в `keeper_heal.ACTIONS` он не попадает),
-    # а строка `KIND_HINTS` называет команду `unblock`. Уведомление адресное —
-    # `keeper_heal.notify_blocked`, не чаще раза в календарные сутки на карточку.
+    # План 20, S6; порог изменён шагом 24-S5 на ключ `notify.blocked_age_minutes` (60).
+    # Карточка в `blocked` старше порога: разблокировка — решение владельца, поэтому
+    # починки у вида нет (в `keeper_heal.ACTIONS` он не попадает), а строка `KIND_HINTS`
+    # называет команду `unblock`. Уведомление адресное — `keeper_heal.notify_blocked`,
+    # не чаще раза в календарные сутки на карточку через `<state>/notified.json`;
+    # второго докладчика у одной блокировки нет (F-3 плана 24).
     "card_blocked_owner": ("normal", False),
     # План 24, S4. Смотритель молчит: отметка обхода старше `keeper.silence_minutes`.
     # Починки у вида нет — расписание обхода живёт вне плагина, поэтому `healable`
@@ -294,6 +290,11 @@ def _stamp(value: object) -> int:
 def _hours(seconds: float) -> str:
     """Часы одной цифрой после запятой: «31.0 ч», «0.5 ч»."""
     return f"{max(0.0, seconds) / 3600:.1f} ч"
+
+
+def _minutes(seconds: float) -> int:
+    """Минуты целым числом: «65 мин», а не «1.1 ч» (порог блокировки, план 24, S5)."""
+    return int(max(0.0, seconds) // 60)
 
 
 def _names(items: list[str], limit: int = 5) -> str:
@@ -528,6 +529,10 @@ def _src_board(s: _Scan) -> None:
     карточка, созданная до простоя, не детектируется.
     """
     deadline_hours = s.watchdog("card_deadline_hours")
+    # Порог доклада о блокировке — ключ `notify.blocked_age_minutes` (план 24, S5):
+    # константы суток больше нет, а разбор ключа гарантирует положительное число
+    # (`config._notify_limits`), поэтому запасное `or 60` — только страховка.
+    blocked_minutes = int((s.cfg.notify or {}).get("blocked_age_minutes") or 60)
     if deadline_hours <= 0:
         s.source("board", "skipped", "предел watchdog.card_deadline_hours=0 — проверка выключена")
         return
@@ -564,15 +569,17 @@ def _src_board(s: _Scan) -> None:
         if last <= 0:
             continue                      # времени нет — возраст не вычислить, не гадаем
         age = s.now - last
-        # План 20, S6: блокировка старше суток — адресный симптом владельцу. Проверка
-        # стоит ДО общего предела (Д5): при `card_deadline_hours` больше суток вид иначе
-        # молчал бы на карточке 24–30 ч. Причины в тексте нет (Д6): её собирает
-        # `gate.card_failure_detail`, второго правила «что считать причиной» нет.
-        if status == "blocked" and age > BLOCKED_NOTIFY_HOURS * 3600:
+        # План 24, S5: блокировка старше `notify.blocked_age_minutes` (60) — адресный
+        # симптом владельцу с командой разблокировки. Порог был константой суток (S6
+        # плана 20), и доклад опаздывал на день. Проверка стоит ДО общего предела (Д5):
+        # при `card_deadline_hours` больше порога вид иначе молчал бы на старых карточках.
+        # Причины в тексте нет (Д6): её собирает `gate.card_failure_detail`, второго
+        # правила «что считать причиной» нет, а команда `unblock` — в самом сообщении.
+        if status == "blocked" and age > blocked_minutes * 60:
             blocked_old += 1
             s.add("card_blocked_owner", str(card.get("id")),
-                  f"карточка в статусе blocked висит {_hours(age)}"
-                  f" (порог {BLOCKED_NOTIFY_HOURS} ч): {str(card.get('title') or '')[:60]}")
+                  f"в blocked {_minutes(age)} мин (порог {blocked_minutes} мин): "
+                  f"{str(card.get('title') or '')[:60]}")
         if age <= deadline:
             continue
         stuck += 1
@@ -583,7 +590,7 @@ def _src_board(s: _Scan) -> None:
     loops = _crash_loops(s, cards, runs)
     s.source("board", "ok",
              f"карточек {len(cards)}, нетерминальных {nonterminal}, висящих {stuck},"
-             f" заблокированных дольше {BLOCKED_NOTIFY_HOURS} ч {blocked_old},"
+             f" заблокированных дольше {blocked_minutes} мин {blocked_old},"
              f" в цикле падений {loops}")
 
 

@@ -11,8 +11,8 @@
 1. `gate.card_failure_detail` называет причину по порядку `block_kind` → `last_failure_error`
    → `error` → `result`, а при пустоте честно говорит «причина блокировки не записана» и
    даёт команду разбора `kanban show` (Т1–Т6).
-2. `keeper_scan` отдаёт вид `card_blocked_owner` для карточки в `blocked` старше суток
-   (Т7–Т8).
+2. `keeper_scan` отдаёт вид `card_blocked_owner` для карточки в `blocked` старше порога
+   `notify.blocked_age_minutes` (60 мин с шага 24-S5; было сутками константой) (B1–B3).
 3. `keeper_heal.notify_blocked` уведомляет владельца не чаще раза в календарные сутки, в
    dry-run — строкой без отправки, а отказ канала пишется исходом `failed` (Т10–Т12).
 
@@ -28,7 +28,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from engine_kit import ENGINE  # noqa: F401 - фикстура `project` приходит из conftest
+from engine_kit import ENGINE, make_project  # noqa: F401 - фикстура `project` из conftest
 
 sys.path.insert(0, str(ENGINE))
 
@@ -228,7 +228,7 @@ def set_apply(project: Path) -> Path:
 # ─────────────────────── сканер: вид card_blocked_owner ───────────────────────
 
 def test_scan_blocked_owner_after_day(project: Path, isolated_board: Path) -> None:
-    """Т7: карточка `blocked` 30 ч — вид `card_blocked_owner` с возрастом и порогом."""
+    """B1: карточка `blocked` 30 ч — вид с минутами и порогом из конфига (60 мин)."""
     make_board(isolated_board, [{"id": "t_blk30", "title": "ждёт ответа владельца",
                                  "status": "blocked", "created_at": int(NOW - 30 * HOUR)}])
     result = scan_project(project)
@@ -239,20 +239,21 @@ def test_scan_blocked_owner_after_day(project: Path, isolated_board: Path) -> No
     assert symptom["severity"] == "normal"
     assert symptom["healable"] is False
     assert symptom["address"] == "t_blk30"
-    assert "30.0 ч" in symptom["evidence"]
-    assert "24 ч" in symptom["evidence"]
+    assert "в blocked" in symptom["evidence"]
+    assert "1800 мин" in symptom["evidence"]
+    assert "порог 60 мин" in symptom["evidence"]
 
     line = keeper_scan.format_human(result)
     assert "card_blocked_owner" in line
     assert "t_blk30" in line
 
 
-def test_scan_blocked_owner_silent_before_day(project: Path, isolated_board: Path,
-                                              monkeypatch) -> None:
-    """Т8: до суток вида нет; 13 ч дают `card_stuck`, но не адресную блокировку."""
+def test_scan_blocked_owner_before_and_after_threshold(project: Path, isolated_board: Path,
+                                                       monkeypatch) -> None:
+    """B2: 10 мин — вида нет; 13 ч — и блокировка (порог 60 мин), и `card_stuck`."""
     fresh = make_board(isolated_board.parent / "fresh.db",
                        [{"id": "t_fresh", "status": "blocked",
-                         "created_at": int(NOW - 2 * HOUR)}])
+                         "created_at": int(NOW - 10 * 60)}])
     monkeypatch.setenv("PIPELINE_KANBAN_DB", str(fresh))
     result = scan_project(project)
     assert result["symptoms"] == [], kinds(result)
@@ -262,8 +263,32 @@ def test_scan_blocked_owner_silent_before_day(project: Path, isolated_board: Pat
                          "created_at": int(NOW - 13 * HOUR)}])
     monkeypatch.setenv("PIPELINE_KANBAN_DB", str(stale))
     later = scan_project(project)
+    # Предел ожидания (`watchdog.card_deadline_hours` = 12 ч) шаг не менял: 13 ч дают оба вида.
     assert "card_stuck" in kinds(later)
-    assert "card_blocked_owner" not in kinds(later)
+    found = [item for item in later["symptoms"] if item["kind"] == "card_blocked_owner"]
+    assert len(found) == 1, kinds(later)
+    assert "780 мин" in found[0]["evidence"]
+    assert "порог 60 мин" in found[0]["evidence"]
+
+
+def test_scan_blocked_owner_threshold_comes_from_config(tmp_path: Path, isolated_board: Path,
+                                                        monkeypatch) -> None:
+    """B3: `notify.blocked_age_minutes: 90` — 70 мин молчит, 100 мин даёт вид."""
+    project90 = make_project(tmp_path / "proj90", notify={"blocked_age_minutes": 90})
+    below = make_board(tmp_path / "b70.db",
+                       [{"id": "t_70", "status": "blocked",
+                         "created_at": int(NOW - 70 * 60)}])
+    monkeypatch.setenv("PIPELINE_KANBAN_DB", str(below))
+    assert "card_blocked_owner" not in kinds(scan_project(project90))
+
+    above = make_board(tmp_path / "b100.db",
+                       [{"id": "t_100", "status": "blocked",
+                         "created_at": int(NOW - 100 * 60)}])
+    monkeypatch.setenv("PIPELINE_KANBAN_DB", str(above))
+    result = scan_project(project90)
+    found = [item for item in result["symptoms"] if item["kind"] == "card_blocked_owner"]
+    assert len(found) == 1, kinds(result)
+    assert "порог 90 мин" in found[0]["evidence"]
 
 
 # ─────────────── страж: стоп по заблокированной карточке (e2e) ───────────────
