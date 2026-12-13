@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """Контракт шага 23-S2: статус «принято» снимает держание находки без ложного «закрыто».
 
-Шесть случаев постановки (`docs/prompts/2026-12-11_23-S2_prompt.md`, §5):
+Шесть случаев постановки (`docs/prompts/2026-12-11_23-S2_prompt.md`, §5) и два случая
+круга правок ревью (`docs/reviews/step-23-S2-findings.md`, F3/F4):
 
 1. T1 — сознательно оставленную находку (`принято` + факт) шаг не держит и закрывается;
 2. T2 — `не блокирует` держание НЕ снимает (регресс 17-S10) и словарь статусов на месте;
@@ -9,7 +10,10 @@
 4. T4 — блокирующую не принимают: команда отказывает, движок код такой строки не снимает,
    а ручное `закрыто` снимает, как снимало до шага;
 5. T5 — команда `--status принято` пишет `Принято (кто, дата): причина`;
-6. T6 — прежнее `закрыто` работает как раньше.
+6. T6 — прежнее `закрыто` работает как раньше;
+7. F4 — статус вне словаря (`решено`): отказ 2 с названием допустимых, файл не тронут;
+8. F3 — `finding_author` без имени пользователя даёт «владелец» (`OSError`, `ImportError`,
+   `KeyError`), а не трассировку.
 
 Фикстуры — по образцу `tests/engine/test_finding_codes.py` (`make_project`,
 `gate.resolve_paths`, `config.load`), состояние для `gate.decide` — по образцу
@@ -245,3 +249,36 @@ def test_closed_status_still_works_as_before(project, capsys):
     err = capsys.readouterr().err
     assert repeated == 2, repeated
     assert "уже закрыто и повторно не переписывается" in err, err
+
+
+# ──────────────── F4: статус вне словаря — отказ, файл не тронут ────────────────
+
+def test_status_outside_dictionary_is_rejected(project, capsys):
+    """`решено` — не слово словаря: код 2, в stderr оба допустимых слова, файл байт в байт."""
+    path = add_registry(paths(project))
+    before = path.read_bytes()
+
+    code = plan_accept.close_step_finding(str(project), "1-S1", "F1", "правка не нужна",
+                                          status="решено")
+    err = capsys.readouterr().err
+
+    assert code == 2, code
+    assert path.read_bytes() == before, "файл реестра изменён отказом"
+    assert "закрыто" in err and "принято" in err, err
+
+
+# ──────────────── F3: подпись без имени пользователя не трассировка ────────────────
+
+def test_finding_author_falls_back_to_owner_without_user(monkeypatch):
+    """Кроме `OSError` `getpass.getuser()` бросает `ModuleNotFoundError` и `KeyError`."""
+    def no_module(*_args, **_kwargs):
+        raise ModuleNotFoundError("No module named 'pwd'")
+
+    monkeypatch.setattr(plan_accept.getpass, "getuser", no_module)
+    assert plan_accept.finding_author() == "владелец"
+
+    def no_key(*_args, **_kwargs):
+        raise KeyError("USER")
+
+    monkeypatch.setattr(plan_accept.getpass, "getuser", no_key)
+    assert plan_accept.finding_author() == "владелец"

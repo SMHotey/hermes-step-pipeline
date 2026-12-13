@@ -952,7 +952,11 @@ def finding_author() -> str:
     """
     try:
         return getpass.getuser() or "владелец"
-    except OSError:  # в контейнере без переменных окружения подпись остаётся без имени
+    except (OSError, ImportError, KeyError):
+        # Подпись остаётся без имени в контейнере без переменных окружения; на Windows
+        # `getpass.getuser()` бросает не только `OSError`: без `LOGNAME`/`USER`/`LNAME`
+        # модуль `pwd` не находится и летит `ModuleNotFoundError` (наследник
+        # `ImportError`), а платформа без записей о пользователе даёт `KeyError`.
         return "владелец"
 
 
