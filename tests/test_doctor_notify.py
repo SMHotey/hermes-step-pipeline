@@ -235,13 +235,16 @@ class TestVitrineRows:
     """
 
     def test_silent_keeper_is_a_warning_with_both_numbers(self, project: Path):
-        """V1: обход 130 мин при пороге 120 — замечание с возрастом и порогом."""
+        """V1: обход 130 мин при умолчании движка 120 — замечание с возрастом и порогом.
+
+        Боевой вход: `proj.read_config` фикстуры, в `pipeline.json` ключа `keeper` нет
+        (F07 шага 24-S5 — прежний тест вписывал порог руками и маскировал дефект).
+        """
         write_health(project, keeper={"silent_minutes": 130,
                                       "note": "отметка обхода есть"},
                      notify={"journal": True, "last_ok_at": "13.12.2026 13:00:00",
                              "code": "", "unreachable_since": None})
         cfg = proj.read_config(project)
-        cfg["keeper"] = {"silence_minutes": 120}
 
         notes, warnings = doctor.vitrine_rows(project, cfg)
 
@@ -252,6 +255,43 @@ class TestVitrineRows:
         assert "hermes pipeline keeper --scan --now" in line
         assert not any(note.startswith("смотритель:") for note in notes)
         assert any(note.startswith("доставка:") for note in notes)
+
+    def test_keeper_quiet_under_default_threshold_is_a_note(self, project: Path):
+        """V1: 100 мин тишины при умолчании 120 — ещё не молчит, замечания нет."""
+        write_health(project, keeper={"silent_minutes": 100},
+                     notify={"journal": True, "last_ok_at": "13.12.2026 13:00:00"})
+        cfg = proj.read_config(project)
+
+        notes, warnings = doctor.vitrine_rows(project, cfg)
+
+        assert warnings == []
+        keeper_lines = [note for note in notes if note.startswith("смотритель:")]
+        assert keeper_lines == ["смотритель: последний обход 100 мин назад"], notes
+
+    def test_explicit_threshold_in_config_wins_over_default(self, project: Path):
+        """V1: ключ `keeper.silence_minutes` в `pipeline.json` сильнее умолчания движка."""
+        write_health(project, keeper={"silent_minutes": 100},
+                     notify={"journal": True, "last_ok_at": "13.12.2026 13:00:00"})
+        cfg = proj.read_config(project)
+        cfg["keeper"] = {"silence_minutes": 60}
+
+        notes, warnings = doctor.vitrine_rows(project, cfg)
+
+        assert len(warnings) == 1, warnings
+        assert "100" in warnings[0] and "60" in warnings[0]
+        assert not any(note.startswith("смотритель:") for note in notes)
+
+    def test_keeper_not_an_object_falls_back_to_default(self, project: Path):
+        """V1: `keeper` строкой (роль) — не порог; берётся умолчание движка, без падения."""
+        write_health(project, keeper={"silent_minutes": 130},
+                     notify={"journal": True, "last_ok_at": "13.12.2026 13:00:00"})
+        cfg = proj.read_config(project)
+        cfg["keeper"] = "reviewer"
+
+        notes, warnings = doctor.vitrine_rows(project, cfg)
+
+        assert len(warnings) == 1, warnings
+        assert "120" in warnings[0]
 
     def test_failed_delivery_is_a_warning_with_code(self, project: Path):
         """V2: журнал доставки с отказом — замечание с кодом отказа."""
@@ -316,6 +356,24 @@ class TestVitrineRows:
 
         assert any(note.startswith("смотритель:") for note in report.notes)
         assert any(note.startswith("доставка:") for note in report.notes)
+
+    def test_collect_warns_about_silent_keeper_on_real_entry(self, project: Path, monkeypatch,
+                                                             tmp_path: Path):
+        """V5/F07: `collect` без ключа `keeper` в конфиге — предупреждение с умолчанием 120.
+
+        Это боевой путь панели и `hermes pipeline doctor`: конфиг читается проектом,
+        а не собирается тестом, поэтому подмешать порог здесь негде.
+        """
+        write_health(project, keeper={"silent_minutes": 130},
+                     notify={"journal": True, "last_ok_at": "13.12.2026 13:00:00"})
+
+        report = collect_report(project, monkeypatch, tmp_path)
+
+        keeper_warnings = [line for line in report.warnings
+                           if line.startswith("смотритель:")]
+        assert len(keeper_warnings) == 1, report.warnings
+        assert "130" in keeper_warnings[0] and "120" in keeper_warnings[0]
+        assert not any(problem.startswith("смотритель:") for problem in report.problems)
 
     def test_collect_says_no_data_without_vitrine(self, project: Path, monkeypatch,
                                                   tmp_path: Path):

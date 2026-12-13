@@ -190,6 +190,36 @@ def notify_rows(project: Path, cfg: dict[str, Any], driver: str) -> tuple[list[s
     return notes, problems
 
 
+def keeper_silence_limit(cfg: dict[str, Any]) -> int:
+    """Порог тишины смотрителя на сыром конфиге проекта (правка F07 шага 24-S5).
+
+    `vitrine_rows` получает `proj.read_config` — словарь `pipeline.json` без умолчаний
+    движка, а ключа `keeper` нет ни в шаблоне `templates/pipeline.json.example`, ни в
+    конфиге проекта. Пока порог читался только отсюда, он оставался `None` и
+    предупреждение о замолчавшем стороже было недостижимо в бою: `doctor` печатал
+    замечание там, где сканер той же тишины давал симптом `keeper_silent`.
+    Умолчание берётся у движка (`config.DEFAULTS`), а не числом в этом модуле;
+    `0` остаётся выключателем, `keeper.off` — второй способ выключить (Д3).
+    Мусор в ключе даёт умолчание, как и у движка (`config._keeper_limits`):
+    диагностике падать запрещено.
+    """
+    default = int(engine_config.DEFAULTS["keeper"]["silence_minutes"])
+    keeper = cfg.get("keeper")
+    if not isinstance(keeper, dict):
+        # Строка вместо объекта — тоже не порог: движок в этом случае берёт умолчание.
+        return default
+    raw = keeper.get("silence_minutes")
+    if isinstance(raw, bool):
+        return default
+    if isinstance(raw, int):
+        return raw if raw >= 0 else default
+    if isinstance(raw, float):
+        return int(raw) if raw >= 0 and raw.is_integer() else default
+    if isinstance(raw, str) and raw.strip().isdigit():
+        return int(raw.strip())
+    return default
+
+
 def vitrine_rows(project: Path, cfg: dict[str, Any]) -> tuple[list[str], list[str]]:
     """Две строки диагностики из витрины `health.json`: смотритель и доставка (24-S5).
 
@@ -222,13 +252,15 @@ def vitrine_rows(project: Path, cfg: dict[str, Any]) -> tuple[list[str], list[st
     # Выключение — `keeper.silence_minutes: 0` или файл-выключатель, оба способа
     # названы в тексте одним словом «ключ/файл»: владельцу важен факт, не путь.
     silent = keeper.get("silent_minutes")
-    limit = (cfg.get("keeper") or {}).get("silence_minutes")
+    # Порог — из `pipeline.json`, иначе умолчание движка (`keeper_silence_limit`):
+    # сырой конфиг проекта ключа `keeper` не содержит вовсе (F07 шага 24-S5).
+    limit = keeper_silence_limit(cfg)
     off = (state / OFF_MARKER).is_file() or limit == 0
     if not isinstance(silent, int) or isinstance(silent, bool):
         notes.append("смотритель: нет данных (нет отметки обхода)")
     elif off:
         notes.append(f"смотритель: выключен (ключ/файл), последний обход {silent} мин назад")
-    elif isinstance(limit, int) and not isinstance(limit, bool) and silent > limit:
+    elif silent > limit:
         warnings.append(f"смотритель: последний обход {silent} мин назад — молчит дольше "
                         f"порога {limit} мин; обход: hermes pipeline keeper --scan --now")
     else:
