@@ -354,14 +354,16 @@ def _cards(cfg: config_mod.Config, now: float) -> dict:
 
 
 def _notify(cfg: config_mod.Config) -> dict:
-    """Доставка: в S1 файла ещё нет — тогда `null`-поля и строка «нет журнала» (Д5).
+    """Доставка: код последней отправки, непрерывная серия отказов, числа за сутки.
 
-    Файл есть — читаем терпимо (поля `ts`/`at`, `ok`), но полноценный разбор (`sent`,
-    «недоступен с», порог повтора) — работа шага S3; здесь только честные числа.
+    Файла нет — `journal: false` и строка «доставка: нет журнала». `unreachable_since` —
+    начало **непрерывной** серии отказов: успех её обнуляет, отказ без серии начинает
+    (Д9). Ключ `check` заполняет только флаг `--notify` в `gate.main` (Д8): сборка
+    витрины в сеть не ходит и на диск не пишет.
     """
     out: dict = {"journal": False, "last_ok_at": None, "last_error_at": None,
                  "unreachable_since": None, "sent_24h": 0, "failed_24h": 0,
-                 "note": "доставка: нет журнала"}
+                 "code": "", "check": None, "note": "доставка: нет журнала"}
     path = Path(cfg.state_dir) / NOTIFY_FILE
     if not path.is_file():
         return out
@@ -370,6 +372,9 @@ def _notify(cfg: config_mod.Config) -> dict:
     failed = 0
     last_ok: float | None = None
     last_err: float | None = None
+    series_start: float | None = None
+    last_code = ""
+    last_ok_row: bool | None = None
     for line in _tail_lines(path, 2000):
         try:
             row = json.loads(line)
@@ -382,24 +387,36 @@ def _notify(cfg: config_mod.Config) -> dict:
             ts = _parse_stamp(row.get("at"))
         ok = row["ok"]
         if ok:
+            series_start = None
             if ts is not None:
                 last_ok = ts if last_ok is None else max(last_ok, ts)
                 sent += 1 if now - ts <= 86400 else 0
         else:
+            # Серия начинается первой строкой отказа и не сдвигается следующими (Д9).
+            if series_start is None:
+                series_start = ts
             if ts is not None:
                 last_err = ts if last_err is None else max(last_err, ts)
                 failed += 1 if now - ts <= 86400 else 0
+        last_code = "" if ok else str(row.get("code") or "")
+        last_ok_row = ok
     out.update({
         "journal": True,
         "last_ok_at": stamp(last_ok) if last_ok is not None else None,
         "last_error_at": stamp(last_err) if last_err is not None else None,
-        "unreachable_since": (stamp(last_err)
-                              if last_err is not None
-                              and (last_ok is None or last_err > last_ok) else None),
+        "unreachable_since": stamp(series_start) if series_start is not None else None,
         "sent_24h": sent,
         "failed_24h": failed,
-        "note": "журнал доставки есть, разбор — шаг S3",
+        "code": last_code,
     })
+    code_text = f" ({last_code})" if last_code else ""
+    if series_start is not None:
+        out["note"] = f"доставка: недоступна с {stamp(series_start)}{code_text}"
+    elif last_ok_row and last_ok is not None:
+        out["note"] = f"доставка: жива, последняя успешная {stamp(last_ok)}"
+    else:
+        at = f" {stamp(last_err)}" if last_err is not None else ""
+        out["note"] = f"доставка: отказ{code_text}{at}"
     return out
 
 
@@ -832,6 +849,17 @@ def render_text(data: dict) -> str:
         lines.append(f"  последняя успешная: {notify.get('last_ok_at') or '—'}; "
                      f"последняя ошибка: {notify.get('last_error_at') or '—'}; "
                      f"за сутки: {notify.get('sent_24h')} / ошибок {notify.get('failed_24h')}")
+        if notify.get("code"):
+            lines.append(f"  код последней отправки: {notify['code']}")
+    check = notify.get("check")
+    if check is not None:
+        # Слово `check` в выводе обязательно: прогон плана ищет его подстрокой (Д11).
+        state_text = "канал отвечает" if check.get("ok") else "канал не отвечает"
+        tail = f", код {check.get('code')}" if check.get("code") else ""
+        if check.get("cached"):
+            tail += ", из кэша"
+        lines.append(f"  проверка канала (check): getMe, {state_text},"
+                     f" {check.get('at') or '—'}{tail}")
     keeper = data.get("keeper") or {}
     silent = keeper.get("silent_minutes")
     silent_text = f", молчание {silent} мин" if silent is not None else ""

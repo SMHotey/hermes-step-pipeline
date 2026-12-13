@@ -106,6 +106,8 @@ def build_parser(sp: argparse.ArgumentParser) -> None:
     health.add_argument("--project", default="")
     health.add_argument("--json", action="store_true", help="машинный вывод")
     health.add_argument("--brief", action="store_true", help="одна строка для владельца")
+    health.add_argument("--notify", action="store_true",
+                        help="проверить канал без отправки сообщения: getMe")
     health.add_argument("--escalate", action="store_true",
                         help="пробный разбор докладов о стопах (правило срока — шаг S2 плана 24)")
     health.add_argument("--dry-run", action="store_true", help="ничего не отправлять")
@@ -404,7 +406,8 @@ def cmd_health(args) -> int:
     CLI только несёт флаги и печатает ответ. `--escalate` без `--dry-run` отправляет
     доклады владельцу тем же каналом, что тик, и ставит метки `notify_marks.json`: второй
     раз за час ручная команда не шлёт (план 24, шаг S2). С `--dry-run` — только расчёт
-    (`stop_owner_action`, «к докладу: N») и ни одного сообщения.
+    (`stop_owner_action`, «к докладу: N») и ни одного сообщения. `--notify` — проверка
+    канала без отправки: движок зовёт `getMe` и кладёт исход в `notify.check` (шаг S3).
     """
     project = _project(args.project)
     extra = ["--health"]
@@ -412,6 +415,8 @@ def cmd_health(args) -> int:
         extra.append("--json")
     if getattr(args, "brief", False):
         extra.append("--brief")
+    if getattr(args, "notify", False):
+        extra.append("--notify")
     if getattr(args, "escalate", False):
         extra.append("--escalate")
         if getattr(args, "dry_run", False):

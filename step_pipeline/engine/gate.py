@@ -7409,33 +7409,176 @@ def ssl_context() -> ssl.SSLContext:
     return ssl.create_default_context(cafile=bundle) if bundle else ssl.create_default_context()
 
 
+# Исходы доставки (план 24, S3, Д2): пустой код — успех, `notify_rejected` — API ответил
+# отказом, `notify_unreachable` — ответа не было (нет токена/чата, сеть, таймаут).
+NOTIFY_REJECTED = "notify_rejected"
+NOTIFY_UNREACHABLE = "notify_unreachable"
+#: Предел тела отказа в журнале: строка журнала — свидетельство, а не копия ответа (Д5).
+NOTIFY_ERROR_LIMIT = 200
+#: Файл кэша проверки канала и порог свежести: 10 минут (Д7). Новый ключ конфига не
+#: заводится — онемевший конфиг проекта не должен становиться частью решения.
+NOTIFY_CHECK_FILE = "notify_check.json"
+NOTIFY_CHECK_METHOD = "getMe"
+NOTIFY_CHECK_TTL = 600
+
+#: Хвост адреса Bot API с идентификатором бота: `bot12345:AA...` — тоже секрет.
+_BOT_TAIL = re.compile(r"bot[0-9A-Za-z_\-:]{6,}")
+
+
+def _scrub(cfg: config_mod.Config, text) -> str:
+    """Текст отказа без секретов и не длиннее `NOTIFY_ERROR_LIMIT` (Д5).
+
+    Вычищается значение токена и хвост адреса с идентификатором бота, тело обрезается:
+    журнал не должен становиться второй копией секрета.
+    """
+    out = str(text or "")
+    token = os.environ.get(str(cfg.notify.get("token_env") or "PIPELINE_TG_TOKEN")) or ""
+    if token and token in out:
+        out = out.replace(token, "bot***")
+    out = _BOT_TAIL.sub("bot***", out)
+    return out[:NOTIFY_ERROR_LIMIT]
+
+
+def _notify_journal_path(cfg: config_mod.Config) -> Path:
+    """Файл журнала доставки: имя берётся из витрины, литерал второй раз не пишется (Д1)."""
+    return Path(cfg.state_dir) / health.NOTIFY_FILE
+
+
+def _notify_record(cfg: config_mod.Config, ok: bool, code: str, text: str,
+                   error: str = "") -> None:
+    """Записать исход отправки в журнал доставки: одна строка на вызов `notify` (Д1).
+
+    Сбой журнала исход не меняет (Д6): журнал — свидетельство, а не условие доставки,
+    и падать из-за него тик не должен.
+    """
+    row = {"ts": time.time(), "ok": bool(ok), "code": "" if ok else code,
+           "text_len": len(text), "error": "" if ok else _scrub(cfg, error)}
+    try:
+        path = _notify_journal_path(cfg)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except (OSError, ValueError) as exc:
+        print(f"[notify] журнал не записан: {exc}", file=sys.stderr)
+
+
+def _http_error_text(exc: urllib.error.HTTPError) -> str:
+    """Тело отказа Bot API: `description` из JSON, иначе сырое тело (не длиннее 200)."""
+    try:
+        raw = exc.read() if exc.fp is not None else b""
+    except (OSError, ValueError):
+        raw = b""
+    body = (raw or b"").decode("utf-8", "replace")
+    try:
+        parsed = json.loads(body)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, dict) and parsed.get("description"):
+        return str(parsed["description"])
+    return body or f"HTTP {exc.code}: {exc.reason}"
+
+
 def notify(cfg: config_mod.Config, text: str) -> bool:
-    """Уведомление владельцу. Выключено — печатаем (cron --deliver покажет в выводе)."""
+    """Уведомление владельцу. Выключено — печатаем (cron --deliver покажет в выводе).
+
+    Исход каждой отправки пишется строкой в журнал доставки (Д1); сигнатура `-> bool`
+    не меняется, вызывающих двенадцать и их правка дороже побочной записи.
+    """
     prefix = str(cfg.notify.get("prefix") or "")
     msg = f"{prefix}{text}" if prefix else text
     if not cfg.notify.get("enabled"):
-        # stderr, не stdout: `--json` должен остаться чистым JSON для UI и инструментов
+        # stderr, не stdout: `--json` должен остаться чистым JSON для UI и инструментов.
+        # Журнал не пишется (Д4): «ok: true» без отправки сделал бы его ложью.
         print(f"[notify] {msg}", file=sys.stderr)
         return True
     token = os.environ.get(str(cfg.notify.get("token_env") or "PIPELINE_TG_TOKEN"))
     chat = os.environ.get(str(cfg.notify.get("chat_env") or "PIPELINE_TG_CHAT"))
     if not token or not chat:
         print(f"[notify] нет токена/чата, сообщение не отправлено: {msg}", file=sys.stderr)
+        _notify_record(cfg, False, NOTIFY_UNREACHABLE, msg, "нет токена или чата в окружении")
         return False
     data = urllib.parse.urlencode({"chat_id": chat, "text": msg,
                                    "disable_web_page_preview": "true"}).encode()
     url = f"{tg_api_base()}/bot{token}/sendMessage"
     request = urllib.request.Request(url, data=data, headers={"User-Agent": TG_USER_AGENT})
+    ok = False
+    code = NOTIFY_UNREACHABLE
+    error = ""
     for attempt in range(3):
         try:
             with urllib.request.urlopen(request, timeout=20, context=ssl_context()) as resp:
                 if 200 <= resp.status < 300:
-                    return True
+                    ok, code, error = True, "", ""
+                    break
+                code, error = NOTIFY_UNREACHABLE, f"HTTP {resp.status}"
+        except urllib.error.HTTPError as exc:
+            # API уже сказал «нет»: повтор не меняет ответа (Д3), 401 не съедает шесть
+            # секунд пауз, а «ответ был» отличается от обрыва сети в журнале и витрине.
+            code, error = NOTIFY_REJECTED, _http_error_text(exc)
+            break
         except (urllib.error.URLError, OSError) as exc:
+            code, error = NOTIFY_UNREACHABLE, str(exc)
             if attempt == 2:
                 print(f"[notify] не доставлено: {exc}", file=sys.stderr)
         time.sleep(2)
-    return False
+    _notify_record(cfg, ok, code, msg, error)
+    return ok
+
+
+def notify_check(cfg: config_mod.Config, now: float | None = None) -> dict:
+    """Проверка канала без отправки сообщения: `getMe` и кэш на 10 минут (Д7).
+
+    Чат проверке не нужен — иначе живой бот с неверным чатом выглядел бы мёртвым.
+    Возврат: `{ok, code, at, cached, error}`; `at` — человеческая метка, как у витрины.
+    """
+    moment = time.time() if now is None else float(now)
+    token = os.environ.get(str(cfg.notify.get("token_env") or "PIPELINE_TG_TOKEN"))
+    if not token:
+        return {"ok": False, "code": NOTIFY_UNREACHABLE, "at": health.stamp(moment),
+                "cached": False, "error": "нет токена в окружении"}
+    cached = _notify_check_cached(cfg, moment)
+    if cached is not None:
+        return dict(cached, cached=True)
+    answer = _tg_call(str(token), NOTIFY_CHECK_METHOD)
+    ok = bool(answer.get("ok"))
+    # `error_code` есть только у HTTP-ответа: API ответил отказом, а не сеть пропала.
+    code = "" if ok else (NOTIFY_REJECTED if answer.get("error_code") else NOTIFY_UNREACHABLE)
+    error = "" if ok else _scrub(cfg, answer.get("description") or "")
+    result = {"ok": ok, "code": code, "at": health.stamp(moment),
+              "cached": False, "error": error}
+    record = {"ts": moment, "at": result["at"], "ok": ok, "code": code,
+              "error": error, "method": NOTIFY_CHECK_METHOD}
+    try:
+        state_io.save_json(_notify_check_path(cfg), record)
+    except (OSError, ValueError) as exc:
+        print(f"[notify] кэш проверки канала не записан: {exc}", file=sys.stderr)
+    return result
+
+
+def _notify_check_path(cfg: config_mod.Config) -> Path:
+    return Path(cfg.state_dir) / NOTIFY_CHECK_FILE
+
+
+def _notify_check_cached(cfg: config_mod.Config, now: float) -> dict | None:
+    """Свежая запись кэша проверки канала; нет, битая или старая — `None`."""
+    path = _notify_check_path(cfg)
+    if not path.is_file():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    ts = payload.get("ts")
+    if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+        return None
+    if now - float(ts) > NOTIFY_CHECK_TTL:
+        return None
+    at = str(payload.get("at") or "") or health.stamp(float(ts))
+    return {"ok": bool(payload.get("ok")), "code": str(payload.get("code") or ""),
+            "at": at, "error": str(payload.get("error") or "")}
+
 
 
 # ───────────────── тревога о зависшем конвейере ─────────────────
@@ -11083,6 +11226,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="витрина состояния: планы, стопы с возрастом, карточки, доставка, смотритель")
     ap.add_argument("--brief", action="store_true",
                     help="одна строка витрины для владельца")
+    ap.add_argument("--notify", action="store_true",
+                    help="проверить канал без отправки сообщения: getMe")
     ap.add_argument("--escalate", action="store_true",
                     help="доклад владельцу о стопах по сроку; без --dry-run отправляет")
     ap.add_argument("--dry-run", action="store_true",
@@ -11190,6 +11335,10 @@ def main(argv: list[str] | None = None) -> int:
             # `--escalate` — своя ветвь (Д8): без `--health` флаг больше не проваливается
             # в адресацию плана, а порядок вывода у `--health --escalate` прежний.
             data = health.collect(Path(cfg.repo), cfg, now=_now())
+            if args.notify:
+                # Проверка канала — сеть и запись кэша, поэтому не в `health.collect`
+                # (инвариант S1: сборка витрины не ходит в сеть), а здесь (Д8).
+                data["notify"]["check"] = notify_check(cfg)
             if args.brief:
                 print(health.render_brief(data, cfg.notify.get("stop_age_minutes") or 30))
             elif args.json:
