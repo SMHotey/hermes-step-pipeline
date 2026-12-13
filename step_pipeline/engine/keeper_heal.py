@@ -135,6 +135,11 @@ KIND_HINTS = {
     # «вид вне белого списка». Адресное уведомление шлёт `notify_blocked`.
     "card_blocked_owner": ("карточка заблокирована и ждёт решения владельца: разблокировать —"
                            " `hermes kanban --board <борда> unblock <id>`"),
+    # План 24, S4: смотритель молчит дольше порога. Починки у вида нет (расписание
+    # обхода — вне плагина), поэтому строка называет команду обхода, а не «вид вне
+    # белого списка»: владельцу нужен выход, а не диагноз.
+    "keeper_silent": ("смотритель молчит: обхода не было дольше порога — обход —"
+                      " `hermes pipeline keeper --scan --now`"),
 }
 
 #: Белый список — единственный источник права на действие: вид → действие.
@@ -1897,6 +1902,12 @@ def hourly(cfg: config_mod.Config | None = None, *, symptoms: list[dict] | None 
         healed = heal(cfg, symptoms=symptoms, plugin_dir=package, now=moment,
                       run=run_fn, probe=probe_fn, hermes=found, dry_run=dry_run)
         result["heal"] = healed
+        # План 24, S4 (C8): отметка дополняется счётчиками прогона тем же писателем,
+        # что у скана. `ts`/`at`/`version`/`pid` остаются от скана, а отметки нет —
+        # обход её не создаёт: прогон с готовыми симптомами скана не делал.
+        keeper_scan.update_scan_mark(
+            cfg, symptoms=len(symptoms),
+            healed=int((healed.get("counts") or {}).get("ok") or 0))
         result["mode"] = str(healed.get("mode") or "")
         result["key"] = card_key(cfg, symptoms)
         card_id, detail = create_card(cfg, healed, symptoms, state, result["profile"])

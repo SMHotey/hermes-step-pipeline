@@ -217,6 +217,13 @@ DEFAULTS: dict = {
         "stop_age_minutes": 30,
         "repeat_minutes": 60,
     },
+    # Живость смотрителя (план 24, S4): сколько минут тишины скана — пропуск обхода.
+    # `0` — законное значение: вид `keeper_silent` выключен (второй способ выключить
+    # смотрителя — файл `keeper.off`, Д3). Мусор даёт умолчание и одну строку WARNING,
+    # а не `ConfigError`: опечатка владельца не должна останавливать тик. Разбор —
+    # `_keeper_limits`, тот же приём, что у `_watchdog` (`number is None`, а не
+    # `if not number:`) — иначе явный `0` ушёл бы в умолчание 120.
+    "keeper": {"silence_minutes": 120},
 }
 
 
@@ -774,6 +781,36 @@ def _notify_limits(notify: dict) -> dict:
     return out
 
 
+def _keeper_limits(value: object) -> dict:
+    """Порог живости смотрителя (план 24, S4): `keeper.silence_minutes`.
+
+    Разбор терпимый, как у `_watchdog`: это предел, а не гейт, поэтому опечатка
+    владельца не роняет конвейер. Приём «принято / не принято» — `number is None`,
+    а не `if not number:` как у `_notify_limits`: `0` здесь законное значение
+    (вид выключен, Д3), и полночное `if not number:` увело бы его в умолчание 120.
+    Мусор даёт умолчание и одну строку WARNING в stderr.
+    """
+    default = DEFAULTS["keeper"]
+    out = dict(default)
+    if value is None:
+        return out
+    if not isinstance(value, dict):
+        print(f"WARNING: keeper={value!r} — ожидается объект, беру умолчания {default}",
+              file=sys.stderr)
+        return out
+    for key, raw in value.items():
+        if key not in default:
+            print(f"WARNING: keeper.{key}={raw!r} — неизвестный ключ, беру"
+                  f" {sorted(default)}", file=sys.stderr)
+            continue
+        number = _watchdog_number(raw, default[key])
+        if number is None:
+            print(f"WARNING: keeper.{key}={raw!r} — беру {default[key]}", file=sys.stderr)
+            continue
+        out[key] = number
+    return out
+
+
 def _watchdog(value: object) -> dict:
     """Пороги смотрителя и стража (план 10, S2): терпимый разбор, а не `ConfigError`.
 
@@ -983,6 +1020,8 @@ class Config:
     tools: dict
     runtime_guard: dict
     watchdog: dict
+    # Живость смотрителя (план 24, S4): `silence_minutes` — порог тишины скана.
+    keeper: dict
     quiet_hours: dict
     budgets: dict
     step_runtime: str
@@ -1224,6 +1263,7 @@ def load(repo: Path | str | None = None) -> Config:
         tools=_tools(raw.get("tools")),
         runtime_guard=_runtime_guard(raw.get("runtime_guard")),
         watchdog=_watchdog(raw.get("watchdog")),
+        keeper=_keeper_limits(raw.get("keeper")),
         quiet_hours=_quiet_hours(raw.get("quiet_hours")),
         budgets=_budgets(raw.get("budgets")),
         step_runtime=str(runtimes.get("step") or "3h"),

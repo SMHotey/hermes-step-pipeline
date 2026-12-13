@@ -549,7 +549,14 @@ def test_symptom_id_is_stable_and_address_sensitive(project: Path, isolated_boar
         keeper_scan.symptom_id("demo", "card_stuck", "t_one")
 
 
-def test_scan_does_not_write_state(project: Path, isolated_board, monkeypatch) -> None:
+def test_scan_writes_only_the_walk_mark(project: Path, isolated_board, monkeypatch) -> None:
+    """Д9 (план 24, S4): скан пишет ровно один файл — отметку обхода.
+
+    Прежний инвариант «скан ничего не пишет» планом отменён осознанно: живость
+    смотрителя доказывается отметкой. Суть теста сохранена — скан ничего не чинит и
+    не переписывает: в проекте появляется один новый файл, остальное дерево не
+    меняет ни размер, ни `mtime`.
+    """
     make_board(isolated_board, [{"id": "t_one", "status": "todo",
                                  "created_at": int(NOW - 40 * 3600)}])
     write_stop_flag(project, "3", age_minutes=120)
@@ -564,7 +571,10 @@ def test_scan_does_not_write_state(project: Path, isolated_board, monkeypatch) -
 
     before = snapshot()
     assert scan_project(project)["symptoms"]
-    assert snapshot() == before
+    after = snapshot()
+    mark = (Path(".pipeline") / "state" / keeper_scan.SCAN_FILE).as_posix()
+    assert set(after) - set(before) == {mark}
+    assert {key: value for key, value in after.items() if key != mark} == before
 
 
 def test_json_shape_and_order_are_stable(project: Path, isolated_board) -> None:

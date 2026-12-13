@@ -426,12 +426,17 @@ def _keeper(cfg: config_mod.Config, now: float) -> dict:
     `keeper.jsonl` пишется только при починке, поэтому его тишина неотличима от
     «симптомов не было» — сюда он не читается вовсе.
     """
-    out: dict = {"last_scan_at": None, "silent_minutes": None,
+    out: dict = {"last_scan_at": None, "silent_minutes": None, "symptoms_last_run": None,
                  "note": "нет отметки обхода"}
     path = Path(cfg.state_dir) / KEEPER_SCAN_FILE
     if not path.is_file():
         return out
     payload = _read_json(path) or {}
+    symptoms = payload.get("symptoms")
+    # План 24, S4 (C6): сколько симптомов было у прогона, оставившего отметку.
+    # Не целое число — `None`: врать нулём вместо «неизвестно» витрина не должна.
+    if isinstance(symptoms, int) and not isinstance(symptoms, bool):
+        out["symptoms_last_run"] = symptoms
     ts = payload.get("ts")
     at = str(payload.get("at") or "")
     if isinstance(ts, bool) or not isinstance(ts, (int, float)):

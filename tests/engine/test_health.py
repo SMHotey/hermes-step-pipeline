@@ -145,6 +145,22 @@ def test_empty_project_gives_zeros_and_no_journal(project: Path, no_board: Path)
     assert [row["id"] for row in data["plans"]] == ["1"]
 
 
+def test_keeper_symptoms_last_run_from_mark(project: Path, no_board: Path) -> None:
+    """C6 (план 24, S4): `symptoms_last_run` — число из отметки, без отметки — `None`."""
+    cfg = config_mod.load(project)
+    assert health.collect(project, cfg)["keeper"]["symptoms_last_run"] is None
+
+    path = Path(cfg.state_dir) / health.KEEPER_SCAN_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"ts": int(time.time()), "at": "13.12.2026 10:00:00",
+                                "symptoms": 3, "healed": 0, "version": "", "pid": 1}),
+                    encoding="utf-8")
+
+    keeper = health.collect(project, cfg)["keeper"]
+    assert keeper["symptoms_last_run"] == 3
+    assert keeper["last_scan_at"] is not None
+
+
 def test_stop_forty_minutes_old_has_age_and_proposal(project: Path, no_board: Path) -> None:
     """T2: возраст — по полю `at`, предложение — по коду находки из причины.
 

@@ -13,9 +13,10 @@
 `symptom_id` — хеш от `(проект, вид, адрес)`, без времени и текста: дедупликация S4
 и повторный скан не зависят от переформулировки причины.
 
-Жёсткие ограничения шага: **только чтение** — сканер не пишет ни в состояние
-проекта, ни в борду, ни в план (починка принадлежит S3). Без моделей, без внешней
-сети (единственное исключение — health-check панели на 127.0.0.1), без новых
+Жёсткие ограничения шага: скан **ничего не чинит и не переписывает** — единственная его
+запись — отметка живости смотрителя `keeper_last_scan.json` в каталоге состояния (план 24,
+S4); в борду, план и файлы проекта он не пишет (починка принадлежит S3). Без моделей, без
+внешней сети (единственное исключение — health-check панели на 127.0.0.1), без новых
 пакетов: stdlib и `hermes` из PATH. Каталог пакета плагина приходит флагом
 `--plugin-dir`: движок работает копией в `.pipeline/` и пакета не видит, а
 `ENGINE_FILES` — единственный список файлов движка, по которому идут копирование,
@@ -125,7 +126,35 @@ KIND_RULES = {
     # а строка `KIND_HINTS` называет команду `unblock`. Уведомление адресное —
     # `keeper_heal.notify_blocked`, не чаще раза в календарные сутки на карточку.
     "card_blocked_owner": ("normal", False),
+    # План 24, S4. Смотритель молчит: отметка обхода старше `keeper.silence_minutes`.
+    # Починки у вида нет — расписание обхода живёт вне плагина, поэтому `healable`
+    # False и в `keeper_heal.ACTIONS` вид не попадает; строка `KIND_HINTS` называет
+    # команду обхода. `high`: тишина смотрителя значит, что не работают все виды.
+    "keeper_silent": ("high", False),
 }
+
+#: Отметка обхода (план 24, S4) — единственное доказательство того, что скан шёл.
+#: Имя обязано совпадать с `health.KEEPER_SCAN_FILE` (держится тестом T1): витрина
+#: читает этот файл, а пишет его скан.
+SCAN_FILE = "keeper_last_scan.json"
+
+#: Метки повтора симптома `keeper_silent`: «адрес → {at, ts}». Свой файл, а не
+#: `health.MARK_NAME`: у того свои ключи (`code`, `step`, `age_minutes`) и свой смысл.
+MARKS_FILE = "keeper_marks.json"
+
+#: Повтор симптома — не чаще раза в столько часов (C4): тишина сама не рассасывается,
+#: и без метки один и тот же симптом шёл бы на каждом прогоне скана.
+SILENCE_REPEAT_HOURS = 6
+
+#: Метки старше столько часов выкидываются при записи — файл не растёт вечно.
+MARKS_KEEP_HOURS = 24
+
+#: Kill-switch смотрителя: то же имя, что `keeper_heal.OFF_MARKER`. Импорт дал бы
+#: цикл — `keeper_heal` сам импортирует этот модуль.
+OFF_MARKER = "keeper.off"
+
+#: Формат `at` в отметке — тот же, который уже разбирает `health._keeper`.
+STAMP_FORMAT = "%d.%m.%Y %H:%M:%S"
 
 #: Статусы попытки, которыми борда сообщает о падении воркера, а не о работе шага.
 CRASH_STATUSES = ("crashed", "failed")
@@ -1025,11 +1054,140 @@ def _default_probe(host: str, port: int) -> bool:
         return False
 
 
+# ───────────────────── живость смотрителя: отметка и тишина (S4) ─────────────────────
+
+def scan_mark_path(cfg: config_mod.Config) -> Path:
+    """Путь отметки обхода: каталог состояния проекта, а не корень репозитория (C1)."""
+    return Path(cfg.state_dir) / SCAN_FILE
+
+
+def marks_path(cfg: config_mod.Config) -> Path:
+    """Путь меток повтора симптома `keeper_silent` (Д5)."""
+    return Path(cfg.state_dir) / MARKS_FILE
+
+
+def mark_version(cfg: config_mod.Config) -> str:
+    """Версия движка копии проекта из `.pipeline/VERSION`; файла нет — пустая строка.
+
+    Читается тот же маркер, что и `_src_version`, но без `plugin_dir`: отметке нужна
+    версия проекта, а не сверка с пакетом.
+    """
+    try:
+        return (Path(cfg.repo) / ".pipeline" / "VERSION").read_text(
+            encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def write_scan_mark(cfg: config_mod.Config, now: float, *, symptoms: int = 0,
+                    healed: int = 0) -> Path:
+    """Записать отметку обхода — ровно шесть ключей, атомарно (C1, Д7).
+
+    Пишется на каждом прогоне `scan()`, включая пустой: отметка — доказательство
+    того, что смотритель жив, а не сообщение о находках.
+    """
+    path = scan_mark_path(cfg)
+    state_io.save_json(path, {
+        "ts": int(now),
+        "at": datetime.fromtimestamp(float(now)).strftime(STAMP_FORMAT),
+        "symptoms": int(symptoms),
+        "healed": int(healed),
+        "version": mark_version(cfg),
+        "pid": os.getpid(),
+    })
+    return path
+
+
+def update_scan_mark(cfg: config_mod.Config, *, symptoms: int,
+                     healed: int) -> Path | None:
+    """Дополнить существующую отметку счётчиками обхода (C8), не трогая момент скана.
+
+    `ts`, `at`, `version` и `pid` остаются от скана: отметка доказывает скан, а не
+    обход. Отметки нет — `None` и файл не создаётся: прогон с готовыми симптомами
+    скана не делал, и следа «обход был только что» он оставлять не должен.
+    """
+    path = scan_mark_path(cfg)
+    payload = _read_json(path)
+    if not payload or "ts" not in payload:
+        return None
+    payload["symptoms"] = int(symptoms)
+    payload["healed"] = int(healed)
+    state_io.save_json(path, payload)
+    return path
+
+
+def _silence_marks(cfg: config_mod.Config) -> dict:
+    """Метки повтора из `keeper_marks.json`; нет файла или мусор — пустой словарь."""
+    marks = _read_json(marks_path(cfg))
+    return marks if isinstance(marks, dict) else {}
+
+
+def silence_due(cfg: config_mod.Config, now: float) -> bool:
+    """Пора ли повторять симптом: метки нет, она битая или старше `SILENCE_REPEAT_HOURS`."""
+    row = _silence_marks(cfg).get(str(cfg.project))
+    ts = _stamp(row.get("ts")) if isinstance(row, dict) else 0
+    return ts <= 0 or (float(now) - ts) >= SILENCE_REPEAT_HOURS * 3600
+
+
+def mark_silence(cfg: config_mod.Config, now: float) -> Path:
+    """Поставить метку повтора на адрес проекта, выкинув записи старше суток (Д5)."""
+    path = marks_path(cfg)
+    horizon = float(now) - MARKS_KEEP_HOURS * 3600
+    marks = {key: row for key, row in _silence_marks(cfg).items()
+             if isinstance(row, dict) and _stamp(row.get("ts")) >= horizon}
+    marks[str(cfg.project)] = {
+        "ts": int(now),
+        "at": datetime.fromtimestamp(float(now)).strftime(STAMP_FORMAT),
+    }
+    state_io.save_json(path, marks)
+    return path
+
+
+def silence_minutes(cfg: config_mod.Config) -> int:
+    """Порог тишины из `keeper.silence_minutes`; 0 — вид выключен (C3, Д3)."""
+    data = getattr(cfg, "keeper", None)
+    data = data if isinstance(data, dict) else {}
+    value = data.get("silence_minutes")
+    if isinstance(value, bool) or not isinstance(value, int):
+        return 0
+    return max(0, value)
+
+
+def _check_silence(s: _Scan) -> None:
+    """Симптом `keeper_silent`: прошлая отметка старше порога (C2–C5, Д3, Д4).
+
+    Возраст считается по ПРОШЛОЙ отметке и до её перезаписи — иначе он всегда ноль.
+    Отсутствие отметки симптомом не считается: свежая установка неотличима от
+    стёртого файла, а шум дороже пропуска (Д4). Выключенный сторож — файл
+    `keeper.off` либо порог `0` — молчит, отметка при этом пишется (C5).
+    """
+    threshold = silence_minutes(s.cfg)
+    if threshold <= 0:
+        return
+    if (Path(s.cfg.state_dir) / OFF_MARKER).is_file():
+        return
+    payload = _read_json(scan_mark_path(s.cfg))
+    ts = payload.get("ts") if isinstance(payload, dict) else None
+    if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+        return
+    minutes = int(max(0.0, s.now - float(ts)) // 60)
+    if minutes <= threshold:
+        return
+    if not silence_due(s.cfg, s.now):
+        return
+    s.add("keeper_silent", str(s.cfg.project), f"последний обход {minutes} минут назад")
+    mark_silence(s.cfg, s.now)
+
+
 # ───────────────────────────── API шага ─────────────────────────────
 
 def scan(cfg: config_mod.Config | None = None, *, plugin_dir: Path | str | None = None,
          now: float | None = None, run=None, probe=None, hermes: str | None = None) -> dict:
-    """Собрать симптомы проекта. Только чтение: ни одной записи по пути.
+    """Собрать симптомы проекта и оставить отметку обхода (C1).
+
+    Скан по-прежнему ничего не чинит и не переписывает: единственная запись —
+    `keeper_last_scan.json` в каталоге состояния (Д1, Д9). Через эту функцию идут и
+    CLI, и часовой обход, поэтому второго места записи нет.
 
     `plugin_dir` — каталог пакета плагина (`None` — источники `version`, `skills` и
     пакетная часть `engine` помечаются `skipped`); `now` — epoch для тестов;
@@ -1055,6 +1213,13 @@ def scan(cfg: config_mod.Config | None = None, *, plugin_dir: Path | str | None 
         if not session.has_source(name):
             # Молчаливая потеря проверки хуже строки в `sources`: источник обязан отчитаться.
             session.source(name, "error", "источник не отчитался о результате")
+    # Живость (S4): возраст считается по ПРОШЛОЙ отметке, поэтому проверка идёт до
+    # перезаписи. Отметку пишет сам скан — включая пустой (Д1, C1).
+    _check_silence(session)
+    try:
+        write_scan_mark(cfg, session.now, symptoms=len(session.symptoms))
+    except OSError as exc:  # отметка не должна ронять скан проекта
+        print(f"WARNING: отметка обхода не записана: {exc}", file=sys.stderr)
     symptoms = sorted(session.symptoms, key=lambda item: (item["kind"], item["address"]))
     return {
         "project": str(cfg.project),
