@@ -1821,8 +1821,8 @@ def _health_reports(cfg: config_mod.Config, moment: float) -> dict:
     Пауза соблюдается: в окне «не будить» доклада нет и метки нет (Д9). Сбой канала и
     исключение гасятся строкой в stderr — обход из-за доклада не падает (Д7).
     """
-    pause = config_mod.pause_state(cfg, moment)
     try:
+        pause = config_mod.pause_state(cfg, moment)
         return health.report(cfg, Path(cfg.repo), now=moment,
                              paused=bool(pause.get("paused")),
                              send=lambda text: notify_owner(cfg, text))

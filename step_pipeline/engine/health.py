@@ -509,9 +509,14 @@ def load_marks(cfg: config_mod.Config) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def save_marks(cfg: config_mod.Config, marks: dict) -> None:
-    """Записать метки атомарно, выкинув записи старше `MARK_KEEP_HOURS` (Д5, F14)."""
-    moment = time.time()
+def save_marks(cfg: config_mod.Config, marks: dict, *, now: float | None = None) -> None:
+    """Записать метки атомарно, выкинув записи старше `MARK_KEEP_HOURS` (Д5, F14).
+
+    `now` — те же часы, что считали возраст метки: при явных часах (тесты, реплей)
+    ужимание обязано жить в том же времени, что и сама метка, иначе запись «свежей»
+    на вид метки выпадает по часам системы (F10).
+    """
+    moment = time.time() if now is None else float(now)
     keep: dict = {}
     for address, mark in dict(marks or {}).items():
         ts = mark.get("ts") if isinstance(mark, dict) else None
@@ -645,7 +650,10 @@ def report(cfg: config_mod.Config, project: Path | str | None = None, *,
     moment = time.time() if now is None else float(now)
     _ = project  # проект нужен только адресации текста: `cfg` его уже несёт
     stops = _stops(cfg, moment)
-    due = due_reports(stops, cfg, now=moment, marks=load_marks(cfg),
+    # Метки читаются один раз за вызов: `due_reports` получает уже прочитанную карту,
+    # `report` дописывает в неё же — второе чтение с диска ничего не уточняло (F10).
+    marks = load_marks(cfg)
+    due = due_reports(stops, cfg, now=moment, marks=marks,
                       plan_files=_plan_files(cfg))
     result: dict = {"rule": REPORT_RULE, "due": due, "sent": [], "failed": [],
                     "skipped": "", "ok": True, "dry_run": bool(dry_run)}
@@ -662,7 +670,6 @@ def report(cfg: config_mod.Config, project: Path | str | None = None, *,
         return result
 
     delivered = bool(cfg.notify.get("enabled"))
-    marks = load_marks(cfg)
     recorded = False
     for item in due:
         try:
@@ -682,7 +689,7 @@ def report(cfg: config_mod.Config, project: Path | str | None = None, *,
             }
             recorded = True
     if recorded:
-        save_marks(cfg, marks)
+        save_marks(cfg, marks, now=moment)
     result["ok"] = not result["failed"]
     return result
 

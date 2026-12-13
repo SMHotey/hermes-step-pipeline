@@ -11084,7 +11084,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--brief", action="store_true",
                     help="одна строка витрины для владельца")
     ap.add_argument("--escalate", action="store_true",
-                    help="пробный разбор докладов о стопах (правило срока — шаг S2 плана 24)")
+                    help="доклад владельцу о стопах по сроку; без --dry-run отправляет")
     ap.add_argument("--dry-run", action="store_true",
                     help="ничего не отправлять (вместе с --escalate)")
     ap.add_argument("--plan-version-sha", metavar="ФАЙЛ",
@@ -11196,15 +11196,18 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(data, ensure_ascii=False, indent=2))
             else:
                 print(health.render_text(data))
+            sent = None
+            if args.escalate and not args.dry_run:
+                # Без `--dry-run` флаг означает «доложи сейчас»: та же отправка, что у
+                # тика, и те же метки — второй раз за час ручная команда не шлёт.
+                # Отправка стоит ВНЕ охраны печати (F2): `--json`/`--brief` не
+                # дополняют вывод, но доклад уходит — иначе машинный режим молча
+                # отменял бы обещанное docstring'ом действие.
+                sent = report_health(cfg)
             if args.escalate and not (args.json or args.brief):
                 # В машинном режиме строку не печатаем: `due` уже внутри JSON, иначе
                 # после JSON уезжает текст и `json.loads` даёт «Extra data».
                 # `--brief` — тоже одна строка: её контракт не дополняется.
-                sent = None
-                if not args.dry_run:
-                    # Без `--dry-run` флаг означает «доложи сейчас»: та же отправка, что
-                    # у тика, и те же метки — второй раз за час ручная команда не шлёт.
-                    sent = report_health(cfg)
                 print(health.due_line(data, cfg, dry_run=args.dry_run, sent=sent))
             return 0
 

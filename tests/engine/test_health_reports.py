@@ -235,6 +235,31 @@ def test_tick_reports_and_writes_pending_due(delivery_project: Path,
     assert "9:-:card_failed" in addresses, ("стоп 40 минут обязан остаться в докладе:"
                                             " доставки не было", addresses)
     assert not marks_file(delivery_project).exists(), "сбой доставки не ставит метку"
+    # Тот же сбой глазами тика: строку печатает `gate.report_health`-ветвь тика, значит
+    # вызов состоялся. Без неё случай не отличал «доложил и не смог» от «не докладывал» (F4).
+    assert "[health] докладов: отправлено 0, сбоев 1" in res.stderr, (
+        "тик обязан позвать report_health: след вызова — строка итога доклада", res.stderr)
+
+
+def test_escalate_json_still_delivers(delivery_project: Path,
+                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    """T9: `--escalate --json` без `--dry-run` шлёт доклад, а stdout остаётся JSON (F2).
+
+    До правки отправка стояла ВНУТРИ охраны печати, и машинный режим молча отменял
+    обещанное docstring'ом действие: попытки доставки не было вовсе.
+    """
+    monkeypatch.delenv("PIPELINE_TG_TOKEN", raising=False)
+    monkeypatch.delenv("PIPELINE_TG_CHAT", raising=False)
+    write_stop(delivery_project, "9", age_minutes=40)
+
+    res = gate(delivery_project, "--health", "--escalate", "--json")
+
+    assert res.returncode == 0, res.stderr
+    data = json.loads(res.stdout)  # вывод — один JSON-документ, строки итога в нём нет
+    assert [item["address"] for item in data["due"]] == ["9:-:card_failed"], data["due"]
+    assert "[notify]" in res.stderr, ("попытка доставки обязана состояться и под JSON:",
+                                      res.stderr)
+    assert not marks_file(delivery_project).exists(), "сбой доставки не ставит метку"
 
 
 def test_hourly_reports_before_idle(delivery_project: Path,
@@ -255,3 +280,27 @@ def test_hourly_reports_before_idle(delivery_project: Path,
     assert len(reports["failed"]) == 1, reports
     assert reports["sent"] == []
     assert not marks_file(delivery_project).exists()
+
+
+def test_hourly_survives_broken_pause(delivery_project: Path,
+                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    """T10: сбой расчёта паузы не роняет обход — доклад отчитывается, обход идёт (F11).
+
+    `config.pause_state` на мусорных `quiet_hours` бросает `KeyError`; до правки вызов
+    стоял вне `try`, и обход умирал раньше обработчика — вопреки Д7 «сбой доклада не
+    роняет обход».
+    """
+    moment = time.time()
+    write_stop(delivery_project, "1", age_minutes=40, now=moment)
+    cfg = config_mod.load(delivery_project)
+
+    def boom(*_args, **_kwargs):
+        raise KeyError("quiet_hours")
+
+    monkeypatch.setattr(config_mod, "pause_state", boom)
+    result = keeper_heal.hourly(cfg, symptoms=[], now=moment, run=fake_run,
+                                probe=lambda *a, **k: False, hermes="/fake/hermes")
+
+    assert result["status"] == "idle", result
+    assert result["reports"]["skipped"] == "error", result["reports"]
+    assert result["reports"]["ok"] is False
