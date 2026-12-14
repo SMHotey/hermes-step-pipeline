@@ -204,6 +204,15 @@ CARD_TITLE_LIMIT = 90       # заголовок карточки — одна �
 NOTIFY_TEXT_LIMIT = 300     # сообщение владельцу — одна строка
 NOTIFY_HIGH_LIMIT = 3       # сколько high-симптомов перечислять в сообщении
 
+#: Приоритет карточки-симптома (план 23, S4): отчёт смотрителя не живёт в рабочей
+#: очереди — он обгоняет шаговую карточку, а не стоит за ней (CONTEXT §8, F13: 95
+#: карточек-симптомов за чужим слотом на борде `gapaudit`).
+#: Замер борды `step-pipeline` 14.12.2026: шаговые карточки идут умолчанием борды `0`,
+#: выше нуля на доске пять карточек — три конвейерные `1`–`3` (приоритет им поднимали
+#: руками при разборе застрявших шагов) и две владельческие без ключа, обе `1`.
+#: Отсюда `1`: минимальный шаг выше шагового нуля и не выше владельческого.
+KEEPER_CARD_PRIORITY = 1
+
 #: Вид симптома «карточку заблокировали и забыли» (план 20, S6) и журнал суточного
 #: дедупа: `{"date": "ГГГГ-ММ-ДД", "ids": [symptom_id, …]}` в каталоге состояния.
 #: Отметка ставится только при успешной отправке: иначе ночная пауза или сбой канала
@@ -1516,6 +1525,10 @@ def create_card(cfg: config_mod.Config, healed: dict, symptoms: list[dict],
             fh.write(card_body(cfg, healed, symptoms))
         argv = [state.hermes, "kanban", "--board", cfg.board,
                 "create", card_title(cfg, symptoms),
+                # Приоритет — после заголовка (23-S4, T4): заглушка `hermes` в тестах
+                # (`stub_hermes.parse`) читает заголовок первым словом после `create`,
+                # и флаг, поставленный перед ним, оставил бы карточку без заголовка.
+                "--priority", str(KEEPER_CARD_PRIORITY),
                 "--body-file", body_path,
                 "--assignee", profile, "--tenant", cfg.tenant,
                 "--workspace", f"dir:{Path(cfg.repo).as_posix()}",
@@ -1751,6 +1764,61 @@ def notify_cron_incident(cfg: config_mod.Config, symptoms: list[dict], state: He
     return records
 
 
+# ─────── сообщение о недоступном канале карточки (S4 плана 23) ───────
+
+def card_channel_text(cfg: config_mod.Config, symptoms: list[dict], detail: str) -> str:
+    """Одна строка владельцу: проект, счёт симптомов, `high` и причина отказа канала.
+
+    Причина берётся из `detail` создания карточки как есть: там уже стоит «карточка не
+    создана: …» либо «борды … карточку не знает», и второе правило «что считать отказом»
+    разъехалось бы с первым. Обрезка — общий предел сообщения.
+    """
+    symptoms = symptoms or []
+    high = len([item for item in symptoms
+                if str(item.get("severity")) == SEVERITY_HIGH])
+    text = (f"смотритель {cfg.project}: симптомов {len(symptoms)} (high {high}), "
+            f"карточка недоступна — {detail}")
+    return text[:NOTIFY_TEXT_LIMIT]
+
+
+def notify_card_channel(cfg: config_mod.Config, symptoms: list[dict], state: HealState,
+                        moment: float, detail: str) -> list[dict]:
+    """Сообщить владельцу, что карточка не создана: без неё диагностика молчит (S4).
+
+    «Канал карточки недоступен» — это отказ CLI либо невидимая борде карточка (F5):
+    симптом `normal` иначе не доходит до владельца ничем, кроме строки в выводе cron, а
+    карточки на борде нет — читать её тоже некому. Окно паузы соблюдается как у
+    `escalate` (`[notify] отложено до ЧЧ:ММ` в stderr), `dry_run` — как у `notify_blocked`
+    (текст строится и печатается, но не отправляется).
+
+    Записей ровно одна либо ноль: сообщение одно на обход. Дедупа нет осознанно —
+    механика суточного журнала в объём шага не входит (вопрос Q1 постановки): пока
+    канал лежит, владелец получает по строке за часовой обход. Вызов стоит после
+    адресных каналов S6/S7 и молчит, если они уже высказались об этих же симптомах:
+    «не больше одного сообщения за прогон» — то же правило, что у `escalate`.
+    """
+    if not symptoms:
+        return []
+    text = card_channel_text(cfg, symptoms, detail)
+    # «Карточка» пустая осознанно: борда карточку не знает (иначе ИД был бы непустым),
+    # и подставлять в это поле заказанный, но невидимый id значило бы назвать её живой.
+    record = {"карточка": "", "текст": text, "отправлено": False, "причина": ""}
+    pause = config_mod.pause_state(cfg, moment)
+    if state.dry_run:
+        record["причина"] = "dry_run"
+        print(f"[notify] не отправлено (dry-run): {text}", file=sys.stderr)
+    elif pause.get("paused"):
+        record["причина"] = "paused"
+        print(f"[notify] отложено до {pause.get('until') or '—'}:"
+              f" карточка недоступна, симптомов {len(symptoms)}", file=sys.stderr)
+    elif notify_owner(cfg, text):
+        record["отправлено"] = True
+        record["причина"] = "sent"
+    else:
+        record["причина"] = "failed"
+    return [record]
+
+
 # ───────────────────────────── API часового обхода ─────────────────────────────
 
 def _result_stub(cfg: config_mod.Config, moment: float) -> dict:
@@ -1776,6 +1844,10 @@ def _result_stub(cfg: config_mod.Config, moment: float) -> dict:
         # План 20, S7: адресные уведомления об инцидентах cron (свой ключ — Д5):
         # записи S6 несут поле «карточка», инцидент cron в нём был бы ложью.
         "cron_notify": [],
+        # План 23, S4: сообщение владельцу о недоступном канале карточки (симптом `normal`
+        # иначе не доходит ничем). Ключ есть всегда и всегда список, как `blocked_notify`:
+        # карточка создана — `[]`, канал отказал — ровно одна запись.
+        "card_notify": [],
         # План 17, S9: режим наблюдения за прогон — свой ключ, схема починок не меняется.
         "observe": {},
         # План 24, S2: доклад о стопах с живой причиной из этого обхода. Ключ есть
@@ -1920,6 +1992,14 @@ def hourly(cfg: config_mod.Config | None = None, *, symptoms: list[dict] | None 
         # План 20, S7: инцидент cron не полагается на карточку смотрителя как на
         # единственный канал — владелец получает адресную строку с командой снятия.
         result["cron_notify"] = notify_cron_incident(cfg, symptoms, state, moment)
+        # План 23, S4: канал карточки недоступен — диагностика не замолкает вместе с ней.
+        # Условие — пустой ИД: борда карточку не знает либо CLI отказал (F5). Случай
+        # «борда не читается» (`card_in_board` → None) сюда не попадает: ИД непустой,
+        # и сообщение «карточка не создана» было бы там ложью (Д3). Правило «не больше
+        # одного сообщения за прогон» (как у `escalate`): если адресный канал S6/S7 об этих
+        # же симптомах уже высказался, второе сообщение — шум, а владелец уже предупреждён.
+        if not card_id and not (result["blocked_notify"] or result["cron_notify"]):
+            result["card_notify"] = notify_card_channel(cfg, symptoms, state, moment, detail)
         findings = [item for item in symptoms
                     if str(item.get("severity")) == SEVERITY_HIGH]
         if findings:

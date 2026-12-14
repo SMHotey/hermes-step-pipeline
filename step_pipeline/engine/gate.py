@@ -4479,6 +4479,79 @@ def queue_decision(ctx: dict, base: dict) -> dict | None:
     }
 
 
+def card_ready_age(card: dict, threshold: object, now: int) -> tuple[int, bool]:
+    """Возраст ожидания карточки: целые минуты от `last_event` и признак простоя (23-S4).
+
+    Единственный счёт возраста карточки в движке: им пользуются ветвь ожидания
+    постановки (`_prompt_wait_decision`, шаг 23-S3) и строка «Ожидание слота» в `--status`.
+    Минуты считаются всегда (`// 60`, как у смотрителя, `keeper_scan._src_attempts`):
+    порог `0` выключает только признак простоя, но не само число, иначе порог `0`
+    прятал бы голодание. Мусор в пороге — тот же `0`, а не исключение: порог приходит
+    из конфигурации проекта, и падение здесь остановило бы `--status`.
+    """
+    last = int(card.get("last_event") or 0)
+    minutes = max(int((int(now) - last) // 60), 0) if last else 0
+    try:
+        limit = int(threshold or 0)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        limit = 0
+    return minutes, bool(limit > 0 and minutes > limit)
+
+
+def starved_ready_cards(ctx: dict) -> dict:
+    """Голодающие карточки конвейера: самая старая, её минуты и число остальных (23-S4).
+
+    Готовая к работе и не взятая воркером карточка — не простой, а голодание: она
+    висит в `ready` за слотом доски, и без строки в `--status` владелец этого не видит
+    (замер 10.12: карточка постановки 22-S4 простояла в `ready` 44 минуты).
+
+    Источник — `ctx["repo_cards"]` (все карточки конвейера доски, включая свои); ключа
+    нет — `ctx["cards"]`. Берутся только `ready` с меткой `last_event` больше нуля:
+    без метки возраст не вычислим, и карточка не называется. Порог —
+    `watchdog.ready_stranded_minutes`; порог `0` или мусор в нём выключают вид целиком.
+    Из нескольких голодающих побеждает самая старая, `others` — сколько ещё.
+
+    Счёт смотрителя (`keeper_scan._src_attempts`, вид `ready_stranded`) этим счётом не
+    выравнивается: он читает события борды без комментариев, а `gate.read_cards` — с ними.
+    """
+    cards = ctx.get("repo_cards")
+    if cards is None:
+        cards = ctx.get("cards")
+    watch = ctx.get("watchdog")
+    threshold = (watch if isinstance(watch, dict) else {}).get("ready_stranded_minutes")
+    try:
+        limit = int(threshold or 0)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        limit = 0
+    if limit <= 0:
+        return {}
+    now = int(ctx.get("now") or _now())
+    waiting: list[tuple[int, str]] = []
+    for card in cards or []:
+        if not isinstance(card, dict):
+            continue
+        if str(card.get("status") or "") != "ready":
+            continue                               # не очередь: работа, блокировка, закрыто
+        if not int(card.get("last_event") or 0):
+            continue                               # метки нет — возраст не вычислим
+        minutes, stranded = card_ready_age(card, limit, now)
+        if stranded:
+            waiting.append((minutes, str(card.get("id") or "")))
+    if not waiting:
+        return {}
+    waiting.sort(key=lambda item: (-item[0], item[1]))
+    return {"card": waiting[0][1], "minutes": waiting[0][0], "others": len(waiting) - 1}
+
+
+def _cards_word(count: int) -> str:
+    """Форма слова «карточка» по числу: 1 карточка, 2 карточки, 5 карточек."""
+    if count % 10 == 1 and count % 100 != 11:
+        return "карточка"
+    if 2 <= count % 10 <= 4 and not 12 <= count % 100 <= 14:
+        return "карточки"
+    return "карточек"
+
+
 def queue_status_line(ctx: dict, decision: dict) -> str:
     """Строка «Очередь дерева» для `--status`: ожидание или прочерк (Д9).
 
@@ -6287,13 +6360,14 @@ def _prompt_wait_decision(ctx: dict, step: dict) -> dict | None:
         return None                        # карточки нет либо она закрытая — `create_step`
     card = live[-1]                        # у постановки шага карточка одна (F4)
     now = int(ctx.get("now") or _now())
-    last = int(card.get("last_event") or 0)
-    minutes = max(int((now - last) // 60), 0) if last else 0
-    threshold = int((ctx.get("watchdog") or {}).get("ready_stranded_minutes") or 0)
+    threshold = (ctx.get("watchdog") or {}).get("ready_stranded_minutes")
+    # Счёт возраста — общий с новой строкой «Ожидание слота» (23-S4, T1): минуты одной и
+    # той же карточки в причине решения и в выводе `--status` обязаны совпадать.
+    minutes, stranded = card_ready_age(card, threshold, now)
     note = ""
-    if threshold > 0 and minutes > threshold:
+    if stranded:
         note = (f"простой: карточка в ready висит {minutes} мин без воркера "
-                f"(порог {threshold} мин) — симптом смотрителя ready_stranded")
+                f"(порог {int(threshold)} мин) — симптом смотрителя ready_stranded")
     reason = f"постановка в очереди: карточка {card.get('id')}, ждёт {minutes} мин"
     if note:
         reason += f"; {note}"
@@ -6906,6 +6980,18 @@ def status_text(ctx: dict, decision: dict) -> str:
     # Очередь дерева (17-S8, Д9): без строки ожидание неотличимо от простоя — владелец
     # видит `idle` и не знает, что дерево занято шагом другого плана.
     lines.append(f"Очередь дерева: {queue_status_line(ctx, decision)}")
+    # Ожидание слота (23-S4): готовая карточка за слотом доски — это голодание, и владельцу
+    # оно нужно без отдельной команды диагностики. Строка идёт последней и печатается и для
+    # своего плана, и для чужого: она про состояние доски, а не про шаг. Голодающих нет —
+    # строки нет вовсе (не «—» и не «нет»): иначе «нет» пришлось бы отличать от нуля минут.
+    starved = starved_ready_cards(ctx)
+    if starved:
+        line = (f"Ожидание слота: карточка {starved['card']} ждёт слота "
+                f"{int(starved['minutes'])} мин")
+        others = int(starved.get("others") or 0)
+        if others:
+            line += f"; ещё {others} {_cards_word(others)} в ready"
+        lines.append(line)
     return "\n".join(lines)
 
 
