@@ -1086,7 +1086,8 @@ def read_cards(p: Paths, key_prefix: str) -> list[dict]:
                 have = {row[1] for row in con.execute("PRAGMA table_info(tasks)")}
                 extra = "".join(
                     f", COALESCE({name}, 0) AS {name}"
-                    for name in ("created_at", "started_at", "max_runtime_seconds") if name in have)
+                    for name in ("created_at", "started_at", "max_runtime_seconds",
+                                 "last_heartbeat_at") if name in have)
                 if "body" in have:
                     extra += ", COALESCE(body, '') AS body"
                 # План 20, S6: `block_kind` — машинный код блокировки для причины стопа.
@@ -1111,6 +1112,10 @@ def read_cards(p: Paths, key_prefix: str) -> list[dict]:
             # Существующая база есть, а прочитать нельзя — это сбой, а не «карточек нет»:
             # иначе тик молча теряет ход конвейера.
             raise GateError(f"борда недоступна: {db}: {exc}", plan_id=p.plan_id) from exc
+        # События борды — один проход на борду (23-S3, Д8): возраст карточки должен
+        # считаться тем же максимумом меток, что у смотрителя (`keeper_scan`), иначе
+        # пометка простоя `ready_stranded` разошлась бы с его симптомом.
+        events = _card_events_cached(db, sig)
         return [{"id": r["id"], "title": r["title"], "status": r["status"],
                  "assignee": r["assignee"], "key": r["idempotency_key"],
                  "completed_at": int(r["completed_at"] or 0),
@@ -1123,7 +1128,13 @@ def read_cards(p: Paths, key_prefix: str) -> list[dict]:
                  "created_at": int(r.get("created_at") or 0),
                  "started_at": int(r.get("started_at") or 0),
                  "body": str(r.get("body") or ""),
-                 "max_runtime_seconds": int(r.get("max_runtime_seconds") or 0)} for r in rows]
+                 "max_runtime_seconds": int(r.get("max_runtime_seconds") or 0),
+                 # Тот же максимум меток, что у `_board_cards` и смотрителя (23-S3, F6):
+                 # без событий `last_event` не видит возврата карточки в `ready`.
+                 "last_event": max(_stamp(r.get("created_at")),
+                                   _stamp(r.get("started_at")),
+                                   _stamp(r.get("last_heartbeat_at")),
+                                   events.get(str(r["id"]), 0))} for r in rows]
 
     # Повторная выборка того же префикса на неизменной базе — из кэша: `--plans`
     # читает карточки шага, прошлого шага и залипшие, и каждый запрос платит блокировку.
@@ -1168,6 +1179,49 @@ def _stamp(value: object) -> int:
     return stamp if stamp > 0 else 0
 
 
+def _card_events(con: sqlite3.Connection) -> dict[str, int]:
+    """Максимум метки события на карточку: один проход по источникам борды.
+
+    Терпимо к деградации схемы (`_run_summaries`): нет таблицы или колонки — источник
+    не участвует, а не валит чтение борды. Тот же расчёт, что у смотрителя
+    (`keeper_scan._src_attempts`) и у `_board_cards`.
+    """
+    events: dict[str, int] = {}
+    for table, column in CARD_EVENT_SOURCES:
+        try:
+            rows = con.execute(f"SELECT task_id, MAX({column}) FROM {table}"
+                               " GROUP BY task_id").fetchall()
+        except sqlite3.Error:
+            continue                           # таблицы или колонки нет — что есть, то и берём
+        for card_id, stamp in rows:
+            if stamp is None:
+                continue
+            events[str(card_id)] = max(events.get(str(card_id), 0), _stamp(stamp))
+    return events
+
+
+def _card_events_cached(db: Path, sig: tuple) -> dict[str, int]:
+    """События борды из кэша по отпечатку базы (23-S3, Д8).
+
+    `read_cards` зовётся на каждый префикс шага и на каждый план; проход событий всей
+    борды там стоил бы второй и третий раз за тик. Ключ — тот же `board_signature`,
+    что у остальных выборок борды.
+    """
+    def build() -> dict[str, int]:
+        try:
+            con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
+        except (sqlite3.Error, OSError):
+            return {}
+        try:
+            return _card_events(con)
+        except sqlite3.Error:
+            return {}                          # событий нет — метки остаются колоночными
+        finally:
+            con.close()
+
+    return _board_cached(("events", str(db), sig), build)
+
+
 def _board_cards(con: sqlite3.Connection, key_prefix: str = "") -> list[dict]:
     """Карточки борды с меткой последнего события (план 10, S2A; только чтение).
 
@@ -1198,17 +1252,7 @@ def _board_cards(con: sqlite3.Connection, key_prefix: str = "") -> list[dict]:
         query += " WHERE idempotency_key LIKE ?"
         params = (key_prefix + "%",)
     cards = [dict(zip(columns, row)) for row in con.execute(query, params)]
-    events: dict[str, int] = {}
-    for table, column in CARD_EVENT_SOURCES:
-        try:
-            rows = con.execute(f"SELECT task_id, MAX({column}) FROM {table}"
-                               " GROUP BY task_id").fetchall()
-        except sqlite3.Error:
-            continue                           # таблицы или колонки нет — что есть, то и берём
-        for card_id, stamp in rows:
-            if stamp is None:
-                continue
-            events[str(card_id)] = max(events.get(str(card_id), 0), _stamp(stamp))
+    events = _card_events(con)
     for card in cards:
         card["last_event"] = max(_stamp(card.get("created_at")),
                                  _stamp(card.get("started_at")),
@@ -5069,6 +5113,13 @@ def _decide_base(ctx: dict) -> dict:
         review = _prompt_review_decision(ctx, step)
         if review:
             return review
+        # Живая карточка постановки — ожидание (23-S3, Д1): стоит здесь, а не рядом
+        # с `queue_decision`, потому что ниже ветка `if stop:` превращает инцидентный
+        # стоп `prompt_missing` в «стоп-причина снята» поверх `create_step`, и заказ
+        # переписал бы стоп снова — ровно тот дефект, который шаг закрывает.
+        prompt_wait = _prompt_wait_decision(ctx, step)
+        if prompt_wait:
+            return prompt_wait
         return {"action": "create_step", "step": sid, "data": step}
     last_step = steps[-1]
     if last_step["status"] not in TERMINAL:
@@ -6213,6 +6264,43 @@ def _report_written_after(verdict: dict | None, card: dict) -> bool:
     return path.stat().st_mtime >= started - 1.0
 
 
+def _prompt_wait_decision(ctx: dict, step: dict) -> dict | None:
+    """Живая карточка постановки — ожидание, а не повторный заказ (план 23, шаг S3).
+
+    Пока постановки нет, а заказанная карточка постановки жива (статус вне `TERMINAL`,
+    включая `ready`), тик обязан называть ожидание, а не заказывать карточку заново:
+    прежний повтор писал инцидентный стоп `prompt_missing` каждый тик и переписывал его
+    после снятия (замер 10.12: шесть одинаковых `create_step` за 41 минуту).
+
+    Ожидание — не действие (образец — `queue_wait`): в `last_actions` не попадает,
+    `action_streak` не растит, стопа не пишет. Минуты и порог — тот же счёт, что у
+    смотрителя (F6, Д4): возраст от `last_event` карточки, `watchdog.ready_stranded_minutes`;
+    выше порога к причине добавляется пометка простоя со ссылкой на симптом `ready_stranded`.
+    Поле состояния `prompt_wait` (`{"step", "card"}`, без `since` и порога) пишет ветвь
+    `run_gate`, а не решение: `decide` без побочных эффектов (Д5).
+    """
+    if ctx.get("prompt"):
+        return None                        # постановка на месте: решает обычная ветка
+    live = [card for card in card_of(ctx.get("cards") or [], "prompt")
+            if str(card.get("status") or "") not in TERMINAL]
+    if not live:
+        return None                        # карточки нет либо она закрытая — `create_step`
+    card = live[-1]                        # у постановки шага карточка одна (F4)
+    now = int(ctx.get("now") or _now())
+    last = int(card.get("last_event") or 0)
+    minutes = max(int((now - last) // 60), 0) if last else 0
+    threshold = int((ctx.get("watchdog") or {}).get("ready_stranded_minutes") or 0)
+    note = ""
+    if threshold > 0 and minutes > threshold:
+        note = (f"простой: карточка в ready висит {minutes} мин без воркера "
+                f"(порог {threshold} мин) — симптом смотрителя ready_stranded")
+    reason = f"постановка в очереди: карточка {card.get('id')}, ждёт {minutes} мин"
+    if note:
+        reason += f"; {note}"
+    return {"action": "waiting", "step": step.get("id"), "card": str(card.get("id") or ""),
+            "minutes": minutes, "stranded": bool(note), "note": note, "reason": reason}
+
+
 def _prompt_review_decision(ctx: dict, step: dict) -> dict | None:
     """Ревью постановки до старта шага (правило 3): заказ, пересборка, стоп или None.
 
@@ -6808,6 +6896,13 @@ def status_text(ctx: dict, decision: dict) -> str:
     lines.append(f"Исход разведки: {kind} — {ctx.get('plan_decision_note') or 'без пояснения'}"
                  if kind else "Исход разведки: не назван")
     lines.append(f"Решение: {decision['action']} — {decision.get('reason', '')}")
+    # Ожидание постановки (23-S3, п.5): числа берутся из полей решения, а не считаются
+    # вторым способом; хвост простоя — тот же, что в причине (`note`).
+    if str(decision.get("action") or "") == "waiting":
+        line = (f"Ожидание постановки: карточка {decision.get('card') or '—'}, "
+                f"ждёт {int(decision.get('minutes') or 0)} мин")
+        note = str(decision.get("note") or "")
+        lines.append(f"{line}; {note}" if note else line)
     # Очередь дерева (17-S8, Д9): без строки ожидание неотличимо от простоя — владелец
     # видит `idle` и не знает, что дерево занято шагом другого плана.
     lines.append(f"Очередь дерева: {queue_status_line(ctx, decision)}")
@@ -8855,6 +8950,24 @@ def _apply_queue_wait(decision, result, action):
     result.update(applied=False, detail=str(decision.get("reason") or ""))
 
 
+def _apply_prompt_wait(p, decision, result, state, action):
+    """Применение решения `waiting`: ожидание постановки, а не действие (23-S3).
+
+    Карточка не заказывается, стоп не пишется, счётчик повторов не растёт: видимый
+    след — причина решения, строка статуса и поле состояния `prompt_wait`
+    (`{"step", "card"}`, без `since` и порога — Д5). Файл состояния переписывается
+    только при изменении поля: иначе тик платил бы записью каждые 10 минут.
+    `touch()` не зовётся: ожидание не снимает ожидание (снимает первое действие).
+    """
+    reason = str(decision.get("reason") or "")
+    result.update(applied=False, detail=reason)
+    want = {"step": str(decision.get("step") or ""),
+            "card": str(decision.get("card") or "")}
+    if state.get("prompt_wait") != want:
+        state["prompt_wait"] = want
+        save_state(p, state)
+
+
 def _apply_idle(p, ctx, decision, result, say, action):
     """Применение решения `idle`: тело ветви, вынесенное из `run_gate`.
 
@@ -9995,7 +10108,9 @@ def run_gate(p: Paths, execute: bool = True, create_card=_create_card,
         state["last_tick"] = time.strftime("%d.%m.%Y %H:%M:%S")
         # Первое же действие снимает ожидание: сторож начинает отсчёт заново.
         for key in ("waiting_since", "waiting_reason", "waiting_key",
-                    "watchdog_notice_at", "watchdog_notice_reason"):
+                    "watchdog_notice_at", "watchdog_notice_reason",
+                    # Ожидание постановки (23-S3, Д5): снимает его только действие.
+                    "prompt_wait"):
             state.pop(key, None)
         save_state(p, state)
 
@@ -10204,6 +10319,11 @@ def run_gate(p: Paths, execute: bool = True, create_card=_create_card,
     apply_queue(p, ctx, decision)
     if action == "queue_wait":
         _apply_queue_wait(decision, result, action)
+        return result
+    # Ожидание постановки (23-S3, п.2): рядом с очередью дерева — то же ожидание, а не
+    # действие. Ни заказа, ни `write_stop`, ни `touch`: поле состояния пишет ветвь.
+    if action == "waiting":
+        _apply_prompt_wait(p, decision, result, state, action)
         return result
     if action == "idle":
         _apply_idle(p, ctx, decision, result, say, action)
@@ -11041,12 +11161,15 @@ def tick(cfg: config_mod.Config, execute: bool = True,
             last_decision = result.get("decision") or decision
             # Ожидание, полученное пересчётом внутри `run_gate` (17-S8, F2 круга 1): снятие
             # инцидентного стопа в этом же тике или эскалация убитой попытки при занятом
-            # дереве. Это ожидание, а не «действие не применилось»: ни счётчика зависания,
-            # ни `finish`, ни второй попытки — Б5 постановки запрещает ровно эти ветви.
-            if str(last_decision.get("action") or "") == "queue_wait":
+            # дереве. С 23-S3 здесь же ожидание постановки (`waiting`): причина тика — его
+            # причина, записи в `actions` нет, `note_action_streak` не зовётся, `finish` не
+            # ставится. Флаг снятия стопа не глотается (п.3.б): строка, которая его считает,
+            # стоит ниже `continue`, и без переноса второй тик T6 терял бы `incident_cleared`.
+            if str(last_decision.get("action") or "") in ("queue_wait", "waiting"):
                 wait_reason = str(last_decision.get("reason") or "") or wait_reason
                 status_by_plan[spec.id] = str(result.get("status")
                                               or status_by_plan.get(spec.id, ""))
+                cleared_any = cleared_any or bool(result.get("incident_cleared"))
                 continue
             # Действие в записи — применённое, а не выбранное до `run_gate`: фаза прогонов
             # (план 9) может пересчитать решение в том же тике, и «step_runs: журнал:
