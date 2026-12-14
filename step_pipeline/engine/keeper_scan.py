@@ -63,6 +63,24 @@ DISPATCH_WINDOW_MINUTES = 30
 #: (снимок Ф3), целиком его читать на каждом проходе сканера незачем.
 DISPATCH_TAIL_LINES = 400
 
+#: Молчащий воркер (план 23, S5). Пороги — константы модуля, а не ключи
+#: `pipeline.json` (Д2): третье правило возраста в конфигурации разъехалось бы с
+#: §Допущениями плана, а `config.py` в объём шага не входит. Heartbeat свежий —
+#: 3 минуты (замер: биения раз в минуту, это 2–3 пропущенных), тишина — 10 минут.
+SILENT_WORKER_HEARTBEAT_MINUTES = 3
+SILENT_WORKER_SILENCE_MINUTES = 10
+
+#: Сколько последних строк журнала профиля читать: живой журнал 2,6 МБ, целиком
+#: его читать на каждом проходе сканера незачем (тот же приём, что у журнала шлюза).
+WORKER_TAIL_LINES = 200
+
+#: Тег сессии в строке журнала профиля: `[local-…]` (либо legacy-вид) стоит между
+#: уровнем и именем логгера — `… INFO [local-abc] agent.conversation_loop: …`.
+LOG_TAG_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:[,.]\d+)?\s+\w+\s+\[([^\]]+)\]")
+
+#: Строка завершённого инструмента воркера: `tool terminal completed (…)`.
+WORKER_TOOL_RE = re.compile(r"\btool \S+ completed\b")
+
 #: Точная фраза строки, которую пишет диспетчер шлюза (Д4): тегированная форма
 #: (`kanban dispatcher [имя]: …`) и служебные строки (`reaped …`, `max_in_progress=`)
 #: находкой не считаются — это другая борда или другой смысл строки.
@@ -127,6 +145,12 @@ KIND_RULES = {
     # False и в `keeper_heal.ACTIONS` вид не попадает; строка `KIND_HINTS` называет
     # команду обхода. `high`: тишина смотрителя значит, что не работают все виды.
     "keeper_silent": ("high", False),
+    # План 23, S5. Воркер держит heartbeat, но не зовёт модель и не завершает
+    # инструментов: борда считает карточку живой, а работа стоит. Починки у вида
+    # нет — молчание лечится рестартом шлюза или разбором воркера владельцем,
+    # поэтому `healable` False и `keeper_heal.ACTIONS` не расширяется. `high`:
+    # владельцу сообщает только `high`; без этого о молчании он не узнаёт вовсе.
+    "silent_worker": ("high", False),
 }
 
 #: Отметка обхода (план 24, S4) — единственное доказательство того, что скан шёл.
@@ -156,8 +180,8 @@ STAMP_FORMAT = "%d.%m.%Y %H:%M:%S"
 CRASH_STATUSES = ("crashed", "failed")
 
 #: Порядок источников в выводе: два прогона отличаются только временем и находками.
-SOURCE_NAMES = ("cron", "board", "attempts", "dispatcher", "stop_flags", "tick_lock", "panel",
-                "git", "engine", "version", "skills")
+SOURCE_NAMES = ("cron", "board", "attempts", "dispatcher", "worker", "stop_flags", "tick_lock",
+                "panel", "git", "engine", "version", "skills")
 
 #: Ровно эти три статуса источника (D4): нечитаемый источник — строка, не симптом.
 SOURCE_STATUSES = ("ok", "skipped", "error")
@@ -629,7 +653,8 @@ def _read_cards(con: sqlite3.Connection) -> list[dict]:
     if not {"id", "status"} <= have:
         raise sqlite3.Error("в таблице tasks нет колонок id/status")
     columns = [name for name in ("id", "title", "status", "created_at", "started_at",
-                                 "last_heartbeat_at", "idempotency_key") if name in have]
+                                 "last_heartbeat_at", "idempotency_key", "assignee",
+                                 "worker_pid", "session_id") if name in have]
     rows = [dict(zip(columns, row))
             for row in con.execute("SELECT " + ", ".join(columns) + " FROM tasks")]
     events: dict[str, int] = {}
@@ -799,6 +824,122 @@ def _src_dispatcher(s: _Scan) -> None:
           f"строк stuck в окне {inside} (порог {DISPATCH_WINDOW_MINUTES} мин),"
           f" последняя {moment} — рестарт: hermes gateway restart")
     s.source("dispatcher", "ok", f"строк stuck в окне: {inside}")
+
+
+def _worker_session(card: dict) -> str:
+    """Известная сессия карточки: только непустая строка вида `local-…` (Д3).
+
+    NULL, пустая строка и legacy-вид `20261112_195120_04c82c` — «сессия неизвестна»:
+    чтение «известна = непусто» отсекло бы у legacy-карточки почти все строки, и
+    симптом поднялся бы на живой работе.
+    """
+    value = card.get("session_id")
+    if isinstance(value, str) and value.startswith("local-"):
+        return value
+    return ""
+
+
+def _is_worker_event(line: str) -> bool:
+    """Событие воркера — вызов модели либо завершённый инструмент (T3)."""
+    return "API call #" in line or WORKER_TOOL_RE.search(line) is not None
+
+
+def _src_worker(s: _Scan) -> None:
+    """Воркер держит heartbeat, но работы нет (план 23, S5).
+
+    Для каждой идущей карточки (`status = running`) берётся возраст последнего
+    события воркера из хвоста журнала её профиля (`profiles/<профиль>/logs/agent.log`,
+    `WORKER_TAIL_LINES`). Симптом `silent_worker` поднимается, только если heartbeat
+    моложе `SILENT_WORKER_HEARTBEAT_MINUTES` и тишина строго больше
+    `SILENT_WORKER_SILENCE_MINUTES`; мёртвый heartbeat остаётся делом `card_stuck`.
+    Карточка, у которой после фильтра сессии в хвосте нет ни одного события, тишиной
+    не измеряется (T4): возраст от нуля времени поднял бы `high` только что
+    стартовавшему воркеру. Профиль, pid, heartbeat и сессия читаются из `tasks` (Д4).
+    """
+    db = Path(s.cfg.kanban_db)
+    if not db.is_file():
+        s.source("worker", "skipped", "борды нет")
+        return
+    try:
+        con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
+        try:
+            cards = _read_cards(con)
+        finally:
+            con.close()
+    except sqlite3.Error as exc:
+        s.source("worker", "error", f"борда не читается: {exc}")
+        return
+    running = [card for card in cards if str(card.get("status") or "") == "running"]
+    if not running:
+        s.source("worker", "ok", "идущих карточек: 0")
+        return
+    home = install_home()
+    tails: dict[str, tuple[list[str] | None, str]] = {}
+    read_ok = no_log = no_profile = no_events = silent = 0
+    heartbeat_limit = SILENT_WORKER_HEARTBEAT_MINUTES * 60
+    silence_limit = SILENT_WORKER_SILENCE_MINUTES * 60
+    for card in running:
+        profile = str(card.get("assignee") or "").strip()
+        if not profile:
+            no_profile += 1
+            continue
+        if profile not in tails:
+            path = home / "profiles" / profile / "logs" / "agent.log"
+            if not path.is_file():
+                tails[profile] = (None, f"журнала профиля нет: {path.as_posix()}")
+            else:
+                try:
+                    tails[profile] = (_tail_lines(path, WORKER_TAIL_LINES), "")
+                except OSError as exc:
+                    tails[profile] = (
+                        None, f"журнал профиля не читается: {path.as_posix()}: {exc}")
+        lines, reason = tails[profile]
+        if lines is None:
+            no_log += 1
+            continue
+        read_ok += 1
+        session = _worker_session(card)
+        last = 0.0
+        for line in lines:
+            if not _is_worker_event(line):
+                continue
+            stamp = _log_stamp(line)
+            if stamp is None:
+                continue
+            tag = LOG_TAG_RE.match(line)
+            tag_value = tag.group(1) if tag else ""
+            # Д3: при известной сессии чужая метка не считается; строка без тега
+            # считается всегда. Неизвестная сессия — считаются все строки профиля.
+            if session and tag_value and tag_value != session:
+                continue
+            last = max(last, stamp)
+        if last <= 0:
+            no_events += 1
+            continue
+        heartbeat = _stamp(card.get("last_heartbeat_at"))
+        if not (heartbeat > 0 and s.now - heartbeat <= heartbeat_limit):
+            continue
+        silence = s.now - last
+        if silence <= silence_limit:
+            continue
+        silent += 1
+        pid = card.get("worker_pid")
+        pid_text = str(pid) if pid not in (None, "") else "—"
+        moment = datetime.fromtimestamp(last).strftime("%d.%m.%Y %H:%M")
+        s.add("silent_worker", str(card.get("id")),
+              f"воркер молчит {int(silence // 60)} мин"
+              f" (порог {SILENT_WORKER_SILENCE_MINUTES} мин), профиль {profile},"
+              f" pid {pid_text}, последнее событие {moment}")
+    if read_ok == 0:
+        reasons = "; ".join(sorted({reason for lines, reason in tails.values()
+                                    if lines is None}))
+        if not reasons:
+            reasons = f"профиль не указан у карточек: {no_profile}"
+        s.source("worker", "skipped", reasons)
+        return
+    s.source("worker", "ok",
+             f"идущих {len(running)}, журналов прочитано {read_ok}, без журнала {no_log},"
+             f" без профиля {no_profile}, без событий {no_events}, молчащих {silent}")
 
 
 def _src_stop_flags(s: _Scan) -> None:
@@ -1031,6 +1172,7 @@ _SOURCES = {
     "board": _src_board,
     "attempts": _src_attempts,
     "dispatcher": _src_dispatcher,
+    "worker": _src_worker,
     "stop_flags": _src_stop_flags,
     "tick_lock": _src_tick_lock,
     "panel": _src_panel,
