@@ -14,8 +14,9 @@
 JSON (12 контрактных ключей, все целые >= 0): `cold_snapshot_ms`, `warm_snapshot_ms`,
 `fingerprint_ms`, `step_ms`, `dispatcher_ms`, `projects_ms`, `stats_ms`, `html_bytes`,
 `snapshot_bytes`, `idle_builds_per_min`, `idle_engine_runs_per_min`, `reconnect_builds`;
-сверх контракта — `meta` и `samples` (по прогону). Метрики времени — лучшее (минимум)
-по прогонам, размеры — последний прогон, счётчики — медиана.
+сверх контракта — `meta`, `samples` (по прогону) и `typical` (медианы семи `*_ms`
+по прогонам: лучшее и типичное видны из одного JSON, Д3). Метрики времени — лучшее
+(минимум) по прогонам, размеры — последний прогон, счётчики — медиана.
 """
 from __future__ import annotations
 
@@ -276,7 +277,10 @@ def _measure_once(root: Path, cfg: dict, plan: str, step: str,
                 time.sleep(max(0.0, reconnect_pause))
         reconnect_builds, _ = counter.snapshot()
 
-        # простой: окно --idle-seconds на том же сервере (Д7).
+        # простой: окно --idle-seconds на том же сервере (Д7). Перед окном сбрасываем
+        # кэш снимка, чтобы первое открытие /api/events строило снимок с нуля, а не
+        # получало закэшированный снимок reconnect-фазы (CACHE_TTL = 2.5 с).
+        snapshot.clear_cache()
         counter.reset()
         _idle_window(base + "/api/events", idle_seconds)
         idle_builds, idle_engines = counter.snapshot()
@@ -358,6 +362,10 @@ def measure(root: Path, runs: int = 3, idle_seconds: float = 60.0,
         "registry_projects": int(registry_projects),
     }
     result["samples"] = samples
+    result["typical"] = {
+        key: int(round(statistics.median(sample[key] for sample in samples)))
+        for key in TIME_KEYS
+    }
     return result
 
 
