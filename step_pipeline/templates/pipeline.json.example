@@ -10,13 +10,7 @@
     "keeper": "",
     "auditor": ""
   },
-  "routing": {
-    "frontend": "myproject",
-    "backend": "myproject",
-    "devops": "myproject",
-    "designer": "myproject",
-    "security": "myproject"
-  },
+  "routing": {},
   "skills": {
     "step": ["pipeline-next-step"],
     "review": ["pipeline-reviewer"],

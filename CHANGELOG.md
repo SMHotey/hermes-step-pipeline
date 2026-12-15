@@ -21,6 +21,14 @@
 - Цифры «до» на этом хосте (лучшее из 3 прогонов): `cold_snapshot_ms` 2954, `warm_snapshot_ms` 37, `fingerprint_ms` 35, `step_ms` 48, `dispatcher_ms` 136, `projects_ms` 3976, `stats_ms` 308, `html_bytes` 255805, `snapshot_bytes` 189392, `idle_builds_per_min` 5, `idle_engine_runs_per_min` 13, `reconnect_builds` 3; медианы (`typical`): холодный 3371, тёплый 39, отпечаток 35, шаг 58, диспетчер 291, проекты 4083, метрики 320; план/шаг `27`/`S1`, HEAD `2b292a9`. Расхождения с аудитом больше чем в 2 раза (`projects_ms`, `step_ms`, `idle_builds_per_min`, `idle_engine_runs_per_min`) описаны в отчёте с причиной (C8); под отчёт ничего не подгонялось.
 - Код плагина и `step_pipeline/plugin.yaml` шаг не менял: версия остаётся `0.66.0`.
 
+## 0.66.1 — не выпущено
+
+**Шаблон установки не несёт чужого маршрута предметок, а doctor проверяет профили владельческих ролей и различает пустой репозиторий.**
+
+- `step_pipeline/templates/pipeline.json.example`: `routing` — пустой объект (было: все пять предметок вели в демо-профиль `myproject`, которого на машине потребителя нет). Предметка без маршрута идёт драйверу (`engine/gate.py`), а оставшееся с установки имя вешало карточку на неизвестном assignee. Тест `tests/test_setup_flow.py::test_template_routing_is_empty`.
+- `setup_flow.py::roles_from_config` добавляет в проверку доверия и сохранённого ключа владельческие роли `plan_reviewer`, `plan_fixer`, `keeper`, `auditor`, когда они заданы непустыми в `profiles` (раньше doctor и мастер доверия видели только `driver`/`prompter`/`reviewer`/`scout`); пустые строки шаблона и дубликаты не считаются. Тесты `test_roles_from_config_adds_owner_roles_only_when_set`, `test_doctor_checks_plan_fixer_role_when_configured`.
+- `cli.py::render_status`: репозиторий без первого коммита (`git rev-parse --abbrev-ref HEAD` → `HEAD`, `git log` пуст) печатается как «Git: репозиторий без коммитов (HEAD пуст)», «не репозиторий» остался для каталога вне git. Тест `tests/test_status_render.py`.
+
 ## 0.66.0 — 14.12.2026
 
 **Дрейф версии движка назван doctor-ом до работы на старом движке, а мастер не плодит сторожей: сверка версий — из `keeper_scan._src_version` с пакетом-чекаутом проекта, `ensure_keeper_cron` узнаёт смотрителя структурно. Шаг 23-S6, риск `low`.**

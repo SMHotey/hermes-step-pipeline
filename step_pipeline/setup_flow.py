@@ -1015,14 +1015,20 @@ def roles_from_config(cfg: dict[str, Any] | None) -> list[str]:
 
     Разведка попадает в список, только когда задана в конфиге: у проектов, поставленных
     мастером без неё, ключа нет, и проверять доверие/ключ профиля, которым не
-    пользуются, значило бы красить зелёную установку. Пустой или битый `profiles` даёт
-    умолчания, дубликаты схлопываются.
+    пользуются, значило бы красить зелёную установку. Так же и остальные роли плана и
+    аудита (`plan_reviewer`, `plan_fixer`, `keeper`, `auditor`): их ключи владельческие,
+    в шаблоне их нет, и попадают они в проверку только когда заданы непустыми.
+    Пустой или битый `profiles` даёт умолчания, дубликаты схлопываются.
     """
     profiles = (cfg or {}).get("profiles")
     if not isinstance(profiles, dict):
         profiles = {}
     roles = [profiles.get(key) or fallback
              for key, fallback in zip(("driver", "prompter", "reviewer"), DEFAULT_ROLES)]
+    for key in EXTRA_ROLE_PROFILE_KEYS:
+        value = profiles.get(key)
+        if isinstance(value, str) and value.strip():
+            roles.append(value.strip())
     if profiles.get("scout"):
         roles.append(profiles["scout"])
     return list(dict.fromkeys(str(role) for role in roles if role))
@@ -2397,6 +2403,9 @@ def env_values(profile: str) -> dict[str, str]:
 
 
 ROLE_PROFILE_KEYS = ("prompter", "reviewer", "scout")
+#: Владельческие роли сверх мастера: их профили проверяются на доверие и ключ, когда
+#: заданы в `profiles` (иначе карточка роли молча висит на неизвестном assignee).
+EXTRA_ROLE_PROFILE_KEYS = ("plan_reviewer", "plan_fixer", "keeper", "auditor")
 
 
 def role_profile_default(project: Path, role: str) -> str:

@@ -581,6 +581,27 @@ def test_roles_from_config_adds_scout_only_when_set():
     assert setup_flow.roles_from_config(same) == ["shop", "pp", "rr"]
 
 
+def test_roles_from_config_adds_owner_roles_only_when_set():
+    """Владельческие роли (`plan_fixer` и др.) проверяются, когда заданы непустыми."""
+    base = {"profiles": {"driver": "shop", "prompter": "pp", "reviewer": "rr"}}
+    with_fixer = {"profiles": {**base["profiles"], "plan_fixer": "shop-plan-fixer"}}
+    assert setup_flow.roles_from_config(with_fixer) == [
+        "shop", "pp", "rr", "shop-plan-fixer"]
+    # Пустые строки шаблона (`keeper: ""`, `auditor: ""`) в проверку не попадают.
+    empty = {"profiles": {**base["profiles"], "keeper": "", "auditor": "  ",
+                          "plan_reviewer": ""}}
+    assert setup_flow.roles_from_config(empty) == ["shop", "pp", "rr"]
+    # Дубликат роли (тот же профиль, что у ревьюера) схлопывается.
+    same = {"profiles": {**base["profiles"], "plan_reviewer": "rr"}}
+    assert setup_flow.roles_from_config(same) == ["shop", "pp", "rr"]
+
+
+def test_template_routing_is_empty():
+    """Шаблон не несёт чужого имени профиля в `routing`: предметки идут драйверу."""
+    data = json.loads(proj.DEFAULTS_FILE.read_text(encoding="utf-8"))
+    assert data["routing"] == {}
+
+
 def test_scout_role_defaults_to_engine_profile():
     """Без `profiles.scout` движок берёт профиль `scout` — мастер знает то же имя."""
     assert setup_flow.scout_role({}) == "scout"
@@ -677,6 +698,26 @@ def test_doctor_checks_scout_role_when_configured(project: Path, monkeypatch, ca
     assert code == 1
     assert f'hermes -p scout skills trust "{project.resolve()}"' in out
     assert "ключ (scout)" in out
+
+
+def test_doctor_checks_plan_fixer_role_when_configured(project: Path, monkeypatch, capsys,
+                                                       tmp_path: Path):
+    """`profiles.plan_fixer` задан — его профиль проверяется на доверие и сохранённый ключ."""
+    cfg_path = project / "pipeline.json"
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg["profiles"]["plan_fixer"] = "demo-plan-fixer"
+    cfg_path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+    _doctor_env(monkeypatch, project, tmp_path, {
+        name: "skills:\n  trusted_project_dirs:\n"
+              f"    - {project.resolve()}\n"
+        for name in ("demo", "prompter", "reviewer")
+    })
+
+    code = cli.cmd_doctor(argparse.Namespace(project=str(project), plan=""))
+    out = capsys.readouterr().out
+    assert code == 1
+    assert f'hermes -p demo-plan-fixer skills trust "{project.resolve()}"' in out
+    assert "ключ (demo-plan-fixer)" in out
 
 
 def test_doctor_ok_when_all_roles_trust_project(project: Path, monkeypatch,

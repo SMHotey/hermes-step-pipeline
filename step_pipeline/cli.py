@@ -277,6 +277,10 @@ def render_status(data: dict) -> str:
         dirty = git.get("dirty_count") or 0
         lines.append(f"Git: {git.get('branch')} @ {git.get('head')} | "
                      f"{'чисто' if not dirty else f'грязно файлов: {dirty}'}")
+    elif git.get("branch") == "HEAD":
+        # `rev-parse --abbrev-ref HEAD` в репозитории без коммитов печатает «HEAD»,
+        # а в каталоге вне git — пусто (сюда доходит «?»). Разные состояния — разные слова.
+        lines.append("Git: репозиторий без коммитов (HEAD пуст)")
     else:
         lines.append("Git: не репозиторий (коммиты страж не делает)")
     for plan in data.get("plans") or []:
