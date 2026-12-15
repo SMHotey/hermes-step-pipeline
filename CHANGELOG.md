@@ -3,6 +3,15 @@
 Формат: [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), версии — semver.
 Ломающее изменение поведения движка или формата `pipeline.json` — минимум минор.
 
+## 0.67.0 — не выпущено
+
+**Базовая линия панели: воспроизводимый замер «до» и цифры на хосте — `tools/panel_bench.py`, `tests/test_panel_bench.py`, отчёт `docs/reports/2026-12-15_panel-baseline.{md,json}`, команда в `docs/CONTEXT.md`. Шаг 25-S1, риск `low`; выпуск оформит S7.**
+
+- `tools/panel_bench.py` (stdlib-only, CLI `--root/--out/--runs/--idle-seconds/--reconnect-pause/--plan/--step`): холодный и тёплый снимок (`snapshot.snapshot(max_age=0/60)`), `snapshot.fingerprint`, `snapshot.step_detail`, `dispatcher.build`, `stats.cycle_metrics`, размеры `ui/index.html` и `/api/snapshot`, холодный `GET /api/projects`, три открытия `/api/events` с паузой (`reconnect_builds`) и окно простоя SSE (`idle_builds_per_min`, `idle_engine_runs_per_min`). Счётчики — обёртки над `snapshot._build_snapshot` и `project.run_engine`, сервер закрывается `ui_server.close_server` в `finally`, кэши сбрасываются в начале каждого прогона. JSON: 12 контрактных ключей-чисел ≥ 0, `meta` и `samples`; без `--out` печатается в stdout.
+- `tests/test_panel_bench.py` (3 случая: форма JSON и ключи, `reconnect_builds` — целое ≥ 0, повторный запуск даёт те же ключи; порогов по миллисекундам нет, после S2 тест остаётся зелёным). `tests/test_stats.py tests/test_dispatcher.py` — 16 passed; `ruff check .` — clean.
+- Цифры «до» на этом хосте (лучшее из 3 прогонов): `cold_snapshot_ms` 3273, `warm_snapshot_ms` 45, `fingerprint_ms` 42, `step_ms` 58, `dispatcher_ms` 342, `projects_ms` 7547, `stats_ms` 292, `html_bytes` 255805, `snapshot_bytes` 186456, `idle_builds_per_min` 2, `idle_engine_runs_per_min` 3, `reconnect_builds` 3; план/шаг `27`/`S1`, HEAD `dc42a9f`. Расхождения с аудитом больше чем в 2 раза (`projects_ms`, `step_ms`) описаны в отчёте с причиной (C8); под отчёт ничего не подгонялось.
+- Код плагина и `step_pipeline/plugin.yaml` шаг не менял: версия остаётся `0.66.0`.
+
 ## 0.66.0 — 14.12.2026
 
 **Дрейф версии движка назван doctor-ом до работы на старом движке, а мастер не плодит сторожей: сверка версий — из `keeper_scan._src_version` с пакетом-чекаутом проекта, `ensure_keeper_cron` узнаёт смотрителя структурно. Шаг 23-S6, риск `low`.**

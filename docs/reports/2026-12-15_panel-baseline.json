@@ -1,0 +1,71 @@
+{
+  "cold_snapshot_ms": 3273,
+  "warm_snapshot_ms": 45,
+  "fingerprint_ms": 42,
+  "step_ms": 58,
+  "dispatcher_ms": 342,
+  "projects_ms": 7547,
+  "stats_ms": 292,
+  "html_bytes": 255805,
+  "snapshot_bytes": 186456,
+  "idle_builds_per_min": 2,
+  "idle_engine_runs_per_min": 3,
+  "reconnect_builds": 3,
+  "meta": {
+    "date": "2026-12-15T17:44:58",
+    "host": "DESKTOP-273EQ6C",
+    "command": "python tools/panel_bench.py --root . --out docs/reports/2026-12-15_panel-baseline.json",
+    "root": "C:\\Users\\malik\\PycharmProjects\\hermes-step-pipeline",
+    "head": "dc42a9f",
+    "plan": "27",
+    "step": "S1",
+    "runs": 3,
+    "idle_seconds": 60.0,
+    "reconnect_pause_s": 3.0,
+    "registry_projects": 3
+  },
+  "samples": [
+    {
+      "cold_snapshot_ms": 20260,
+      "warm_snapshot_ms": 47,
+      "fingerprint_ms": 42,
+      "step_ms": 61,
+      "dispatcher_ms": 555,
+      "projects_ms": 10606,
+      "stats_ms": 298,
+      "html_bytes": 255805,
+      "snapshot_bytes": 186456,
+      "idle_builds_per_min": 1,
+      "idle_engine_runs_per_min": 2,
+      "reconnect_builds": 3
+    },
+    {
+      "cold_snapshot_ms": 3273,
+      "warm_snapshot_ms": 45,
+      "fingerprint_ms": 43,
+      "step_ms": 58,
+      "dispatcher_ms": 342,
+      "projects_ms": 27972,
+      "stats_ms": 292,
+      "html_bytes": 255805,
+      "snapshot_bytes": 186452,
+      "idle_builds_per_min": 2,
+      "idle_engine_runs_per_min": 4,
+      "reconnect_builds": 3
+    },
+    {
+      "cold_snapshot_ms": 5199,
+      "warm_snapshot_ms": 55,
+      "fingerprint_ms": 50,
+      "step_ms": 65,
+      "dispatcher_ms": 2323,
+      "projects_ms": 7547,
+      "stats_ms": 513,
+      "html_bytes": 255805,
+      "snapshot_bytes": 186456,
+      "idle_builds_per_min": 2,
+      "idle_engine_runs_per_min": 3,
+      "reconnect_builds": 3
+    }
+  ]
+}
