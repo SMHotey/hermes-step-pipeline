@@ -1717,6 +1717,19 @@ def install_keeper_script(driver: str) -> Path:
     return target
 
 
+#: Имя файла скрипта смотрителя — по нему джоба узнаётся структурно, даже под другим именем.
+KEEPER_SCRIPT_NAME = "pipeline_keeper.py"
+
+
+def _keeper_job(jobs: list[dict[str, str]]) -> dict[str, str] | None:
+    """Штатный сторож среди джоб профиля: по имени `KEEPER_JOB` или скрипту смотрителя."""
+    for job in jobs:
+        script = (job.get("script") or "").replace("\\", "/").rsplit("/", 1)[-1]
+        if job.get("name") == KEEPER_JOB or script == KEEPER_SCRIPT_NAME:
+            return job
+    return None
+
+
 def ensure_keeper_cron(driver: str, project: Path, log: Log, *, skip: bool) -> None:
     """Cron-джоба смотрителя: no-agent, раз в час, доставка local.
 
@@ -1729,8 +1742,16 @@ def ensure_keeper_cron(driver: str, project: Path, log: Log, *, skip: bool) -> N
         return
     install_keeper_script(driver)
     listing = proj.run_hermes("-p", driver, "cron", "list")
-    if KEEPER_JOB in (listing.stdout or ""):
+    text = listing.stdout or ""
+    jobs = parse_cron_jobs(text)
+    keeper = _keeper_job(jobs)
+    if keeper is not None:
         log.ok("cron-джоба смотрителя уже есть (скрипт обновлён)")
+        return
+    if not jobs and KEEPER_JOB in text:
+        # Старый формат списка без полей: строку имени видим, структуру нет.
+        # Вторую джобу не заводим — иначе дубль сторожа (план 23, S6).
+        log.warn("cron-джоба смотрителя видна, но поля не разобрать — вторую не завожу")
         return
     res = proj.run_hermes("-p", driver, "cron", "create", KEEPER_CRON,
                           "--name", KEEPER_JOB, "--no-agent",

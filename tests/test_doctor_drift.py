@@ -100,7 +100,8 @@ class TestEngineDrift:
         report = doctor.collect(engine_project, with_lint=False)
 
         assert not engine_problems(report)
-        assert any("старее плагина" in item for item in report.problems)
+        assert any("проект 0.0.1, пакет " in item
+                   and "hermes pipeline setup --upgrade" in item for item in report.problems)
 
     def test_missing_marker_is_legacy_and_not_a_problem(self, engine_project: Path):
         """Легаси-установка без маркера: чистая копия — не поломка."""

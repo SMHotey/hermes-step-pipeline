@@ -11,6 +11,7 @@ import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 try:
@@ -419,6 +420,86 @@ def cron_jobs_rows(project: Path, profile: str) -> tuple[list[str], list[str], l
     return notes, problems, warnings
 
 
+class _VersionAdapter:
+    """Адаптер под `keeper_scan._src_version`: ровно четыре поля, которые она читает.
+
+    Своего сравнения версий в doctor нет (план 23, S6): обёртка зовёт проверку смотрителя
+    и переводит её источник/симптом в замечания и проблемы. Адаптер знает четыре имени
+    (`cfg.repo`, `plugin_dir`, `source`, `add`) — переименование полей в движке уронит тест
+    шага, и это правильный сигнал.
+    """
+
+    def __init__(self, project: Path, plugin_dir: Path | None) -> None:
+        self.cfg = SimpleNamespace(repo=str(project))
+        self.plugin_dir = plugin_dir
+        self.sources: list[dict[str, str]] = []
+        self.symptoms: list[dict[str, str]] = []
+
+    def source(self, name: str, status: str, detail: str) -> None:
+        self.sources.append({"name": name, "status": status, "detail": detail})
+
+    def add(self, kind: str, address: str, evidence: str) -> None:
+        self.symptoms.append({"kind": kind, "address": address, "evidence": evidence})
+
+
+def _version_plugin_dir(project: Path) -> Path | None:
+    """Пакет для сверки версий: пакет-чекаут проекта, иначе пакет, из которого запущен doctor.
+
+    Без первого правила `hermes pipeline doctor` в репозитории плагина сверяет копию с
+    установленным в профиле пакетом и молчит, когда пакет-чекаут новее (замер 10.12 07:30).
+    """
+    own = Path(project) / "step_pipeline"
+    if (own / "plugin.yaml").is_file():
+        return own
+    if (proj.PLUGIN_DIR / "plugin.yaml").is_file():
+        return proj.PLUGIN_DIR
+    return None
+
+
+def version_rows(project: Path) -> tuple[list[str], list[str]]:
+    """Замечания и проблемы о версии движка (`keeper_scan._src_version` как есть)."""
+    notes, problems, _same = _version_check(project)
+    return notes, problems
+
+
+def _version_check(project: Path) -> tuple[list[str], list[str], bool]:
+    """Проверка версии движка: `(notes, problems, версии равны)`.
+
+    Сравнение и формулировку даёт `keeper_scan._src_version` — та же проверка, что у
+    смотрителя. Предпросмотр (нет `.pipeline/`) строк о версии не даёт, как и раньше.
+    """
+    project = Path(project)
+    notes: list[str] = []
+    problems: list[str] = []
+    if not (project / ".pipeline").is_dir():
+        return notes, problems, False
+    if keeper_scan is None:
+        notes.append("версия движка: не проверена — модуль keeper_scan недоступен")
+        return notes, problems, False
+    adapter = _VersionAdapter(project, _version_plugin_dir(project))
+    keeper_scan._src_version(adapter)  # type: ignore[arg-type]
+    source = next((item for item in adapter.sources if item["name"] == "version"), None)
+    skew = next((item for item in adapter.symptoms if item["kind"] == "version_skew"), None)
+    if skew is not None:
+        problems.append(f"версия движка: {skew['evidence']}")
+        return notes, problems, False
+    if source is None:
+        notes.append("версия движка: не проверена — проверка версии не дала результата")
+        return notes, problems, False
+    if source["status"] == "ok":
+        detail = source["detail"]
+        if detail.startswith("версия "):
+            detail = detail[len("версия "):]
+        notes.append(f"версия движка: {detail}")
+        return notes, problems, True
+    detail = source["detail"]
+    if detail == "маркера .pipeline/VERSION нет":
+        notes.append("у движка нет маркера версии — поставь через setup")
+    else:
+        notes.append(f"версия движка: не проверена — {detail}")
+    return notes, problems, False
+
+
 def collect(project: Path, plan: str = "", *, with_lint: bool = True,
             preview: bool = False, board: str = "") -> Report:
     """Проверить установку конвейера: движок, борда, доверие, ключи, cron, Telegram.
@@ -477,22 +558,16 @@ def collect(project: Path, plan: str = "", *, with_lint: bool = True,
             else:
                 for finding in findings:
                     report.warnings.append(f"план {finding}")
-    engine_ver = setup_flow.engine_version(project)
-    plugin_ver = setup_flow.plugin_version()
-    if engine_ver and engine_ver != plugin_ver:
-        problems.append(f"движок {engine_ver} старее плагина {plugin_ver} — "
-                        f"hermes pipeline setup --upgrade")
-    elif engine_ver:
-        notes.append(f"версия движка: {engine_ver}")
-    elif (project / ".pipeline").is_dir():
-        notes.append("у движка нет маркера версии — поставь через setup")
+    version_notes, version_problems, same_version = _version_check(project)
+    notes.extend(version_notes)
+    problems.extend(version_problems)
     # Дрейф копии движка (S3 0.23.0): версия могла совпасть, а содержимое — нет.
     # Проверяем после версии, чтобы не писать два раза про одно и то же.
     if (project / ".pipeline" / "gate.py").is_file():
         broken = setup_flow.engine_marker_problem(project)
         if broken:
             problems.append(f"движок: {broken} — hermes pipeline setup --upgrade")
-        elif engine_ver and engine_ver == plugin_ver:
+        elif same_version:
             drift = setup_flow.engine_drift(project)
             if drift:
                 shown = ", ".join(drift[:5]) + (f" и ещё {len(drift) - 5}" if len(drift) > 5 else "")

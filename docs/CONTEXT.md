@@ -350,6 +350,7 @@ hermes pipeline run     --project <путь>            # один тик стр
 hermes pipeline ui      --project <путь> --detach
 hermes pipeline doctor  --project <путь>
 hermes pipeline setup --project ПУТЬ --telegram-token ТОКЕН --telegram-chat ЧАТ --yes --no-smoke   # включить канал уведомлений
+hermes kanban dispatch --max N   # предел доски (running + запуски тика), а не «сколько карточек запустить»; поверх предела: --max = текущее число живых плюс один
 ```
 
 ## 8. Грабли, уже пойманные (не наступать снова)
