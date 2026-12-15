@@ -3400,36 +3400,44 @@ function saveSectionState(root) {
   const nodes = [root, ...Array.from(root.querySelectorAll("*"))];
   nodes.forEach((el) => {
     if (!el.scrollTop && !el.scrollLeft) return;
-    const key = el.id ? "#" + el.id
-      : ((el.dataset && el.dataset.key) ? `[data-key="${el.dataset.key}"]` : "");
+    const key = stateKey(el);
     if (!key) return;
     state.scroll.push([key, el.scrollTop, el.scrollLeft]);
   });
   root.querySelectorAll("details").forEach((el) => {
-    const key = (el.dataset && el.dataset.key) || el.id || "";
+    const key = stateKey(el);
     if (key && el.open && state.details.indexOf(key) < 0) state.details.push(key);
   });
   return state;
 }
 
+// Ключ узла для сохранения состояния: "#id", если он есть, иначе "[data-key=…]".
+// Сохранение и поиск идут через одну пару помощников — форматы не разъезжаются.
+function stateKey(el) {
+  if (!el) return "";
+  if (el.id) return "#" + el.id;
+  const key = el.dataset && el.dataset.key;
+  return key ? `[data-key="${key}"]` : "";
+}
+
+function nodeByStateKey(root, key) {
+  if (!root || !key) return null;
+  const nodes = [root, ...Array.from(root.querySelectorAll("*"))];
+  return nodes.find((el) => stateKey(el) === key) || null;
+}
+
 function restoreSectionState(root, state) {
   if (!state) return;
-  const find = (key) => {
-    if (key.startsWith("#")) return document.getElementById(key.slice(1));
-    const match = key.match(/^\[data-key="(.*)"\]$/);
-    if (!match) return null;
-    return root.querySelector(`[data-key="${match[1]}"]`);
-  };
   (state.scroll || []).forEach(([key, top, left]) => {
-    const el = find(key);
-    if (!el || !root.contains(el)) return;
+    const el = nodeByStateKey(root, key);
+    if (!el) return;
     el.scrollTop = top;
     el.scrollLeft = left;
   });
   const page = state.page || [0, 0];
   window.scrollTo(page[0], page[1]);
   (state.details || []).forEach((key) => {
-    const el = find(key);
+    const el = nodeByStateKey(root, key);
     if (el && el.tagName === "DETAILS") el.open = true;
   });
   const focus = state.focus;
@@ -3445,8 +3453,18 @@ function restoreSectionState(root, state) {
   if (!target || !target.focus) return;
   target.focus({preventScroll: true});
   if (state.selection && typeof target.setSelectionRange === "function") {
+    // number/email бросают InvalidStateError: выделения у них нет, кадр из-за этого не рвём.
     try { target.setSelectionRange(state.selection[0], state.selection[1]); } catch (err) {}
   }
+}
+
+// Экранирование значения атрибута внутри строки CSS-селектора (кавычки, слэш, переводы строк).
+function cssAttrValue(value) {
+  return String(value)
+    .replace(/\\/g, "\\\\")
+    .replace(/"/g, '\\"')
+    .replace(/\n/g, "\\a ")
+    .replace(/\r/g, "\\d ");
 }
 
 // Селектор активного элемента: id, затем уникальные атрибуты действий, затем общие.
@@ -3458,7 +3476,7 @@ function focusSelector(el) {
                  "data-file", "data-goto"];
   for (const attr of attrs) {
     const value = el.getAttribute ? el.getAttribute(attr) : null;
-    if (value) return `[${attr}="${value}"]`;
+    if (value) return `[${attr}="${cssAttrValue(value)}"]`;
   }
   return "";
 }

@@ -79,18 +79,40 @@ def test_hidden_tab_defers_render_until_visible():
 
 
 def test_open_details_focus_and_scroll_restored_on_write():
-    """T4: перед записью состояние секции сохраняется, после записи — восстанавливается."""
+    """T4: перед записью состояние секции сохраняется, после записи — восстанавливается.
+
+    Держит и согласие форматов: ключ открытого `<details>` и скролла строится одним
+    помощником `stateKey` (`"#id"` / `[data-key="…"]`), поиск при восстановлении идёт
+    тем же помощником `nodeByStateKey`, а значения атрибутов в селекторе фокуса экранируются.
+    """
     html = page()
     paint = block(html, "function paintSection(", "function saveSectionState(")
     assert paint.index("saveSectionState(") < paint.index("innerHTML =")
     assert paint.index("innerHTML =") < paint.index("restoreSectionState(")
     save = block(html, "function saveSectionState(", "function restoreSectionState(")
     for needle in ("document.activeElement", "details", "dataset.key", "scrollTop",
-                   "window.scrollX"):
+                   "window.scrollX", "stateKey("):
         assert needle in save, needle
-    restore = block(html, "function restoreSectionState(", "let pendingData = null;")
-    for needle in ("focus(", "scrollTop", "open = true"):
+    save_fn = block(html, "function saveSectionState(", "// Ключ узла для сохранения состояния")
+    details_part = save_fn[save_fn.index('querySelectorAll("details")'):]
+    assert "stateKey(el)" in details_part
+    assert "dataset.key" not in details_part
+    assert "el.id" not in details_part
+    scroll_part = save_fn[:save_fn.index('querySelectorAll("details")')]
+    assert "stateKey(el)" in scroll_part
+    key_helper = block(html, "function stateKey(", "function nodeByStateKey(")
+    assert '"#" + el.id' in key_helper
+    assert '`[data-key="${key}"]`' in key_helper
+    find_helper = block(html, "function nodeByStateKey(", "function restoreSectionState(")
+    assert "stateKey(el) === key" in find_helper
+    restore = block(html, "function restoreSectionState(", "function cssAttrValue(")
+    for needle in ("focus(", "scrollTop", "open = true", "nodeByStateKey(root, key)"):
         assert needle in restore, needle
+    assert "key.match(" not in restore
+    assert 'querySelector(`[data-key="' not in restore
+    focus = block(html, "function cssAttrValue(", "let pendingData = null;")
+    assert '.replace(/"' in focus
+    assert "cssAttrValue(value)" in focus
     step = block(html, "function renderStep(", "\n}\n")
     assert 'data-key="comments-' in step
     assert 'data-key="attempts-' in step
