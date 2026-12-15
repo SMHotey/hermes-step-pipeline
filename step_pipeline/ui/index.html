@@ -1177,15 +1177,6 @@ function approvePlan(id, projectId) {
     .finally(() => setBusy(false));
 }
 
-function bindApprove(scope) {
-  (scope || document).querySelectorAll("[data-approve]").forEach((btn) => {
-    btn.onclick = (event) => {
-      event.stopPropagation();
-      approvePlan(btn.dataset.approve, btn.dataset.approveProject || "");
-    };
-  });
-}
-
 // Черновики (0.33): живут на вкладке «Планы» и собираются по всем проектам реестра —
 // без имени проекта утверждение ушло бы в каталог панели, а не в свой. Утверждённый
 // черновик — остаток: план уже стоит в списке со своим бейджем, отдельной строки нет.
@@ -1220,7 +1211,7 @@ function renderDraftsTab(projects, preview) {
       : '<span class="pill wait">черновик</span>';
     const button = preview ? "" :
       `<button type="button" data-approve="${esc(draft.id)}"`
-      + ` data-approve-project="${esc(project.id || "")}"`
+      + ` data-approve-project="${esc(project.id || "")}" data-action="plan-approve"`
       + ` title="перенести в каталог планов и записать утверждение">Утвердить</button>`;
     return `
       <div class="draft-card" data-draft="${esc(draft.id)}" data-project="${esc(project.id || "")}">
@@ -1232,7 +1223,6 @@ function renderDraftsTab(projects, preview) {
         <div class="acts">${pill}${button}</div>
       </div>`;
   }).join("");
-  bindApprove(box);
 }
 
 // Исполненные планы на «Обзоре» (0.33): свёрнутый блок с выбором проекта. Строки — те же
@@ -1268,7 +1258,6 @@ function renderClosedPlans(projects) {
   }
   box.innerHTML = closed.map(({project, plan}) =>
     planCard(project, plan, Boolean(window.__preview))).join("");
-  bindPlanActionsFor(box);
 }
 
 // ── реестр проектов (план 3 S6): один экран на все репозитории ──
@@ -1397,7 +1386,8 @@ function renderProjects(data, current) {
       const installed = p.installed
         ? '<span class="pill ok">да</span>'
         : '<span class="pill bad">не установлен</span>';
-      return `<tr data-project="${esc(p.id)}" class="${p.id === selected ? "current" : ""}"
+      return `<tr data-project="${esc(p.id)}" data-action="project-select"
+                  class="${p.id === selected ? "current" : ""}"
                   title="перейти к проекту ${esc(p.name)}">
         <td><b>${esc(p.name)}</b><div class="muted mono">${esc(p.id)}</div></td>
         <td>${installed}${p.error ? `<div class="muted">${esc(p.error)}</div>` : ""}</td>
@@ -1410,19 +1400,10 @@ function renderProjects(data, current) {
         <td>${stop}</td>
         <td class="mono">${esc((p.idle || {}).text || "—")}</td>
         <td><button class="row-remove" data-remove-project="${esc(p.id)}"
+                    data-action="project-remove"
                     aria-label="Отключить проект ${esc(p.name)}">✕</button></td>
       </tr>`;
     }).join("") + `</tbody></table>`;
-  box.querySelectorAll("tbody tr").forEach((tr) => {
-    tr.onclick = () => switchProject(tr.dataset.project);
-  });
-  // Удаление не должно уводить на проект: всплытие клика гасим (D3, §6.4).
-  box.querySelectorAll("[data-remove-project]").forEach((button) => {
-    button.onclick = (event) => {
-      event.stopPropagation();
-      removeProject(button.dataset.removeProject);
-    };
-  });
 }
 
 // Вкладка «Планы» (план 6 S5): фильтры по проекту, состоянию и тексту строки.
@@ -2096,12 +2077,12 @@ function drawEvents() {
     plan: $("events-plan").value, step: $("events-step").value,
     kind: $("events-kind").value, search: $("events-search").value});
   $("events-count").textContent = `показано ${rows.length} из ${eventsRows.length}`;
-  $("events-rows").innerHTML = rows.map((row) => {
+  const html = rows.map((row) => {
     const nav = [];
-    if (row.review) nav.push(`<button class="link" data-open="step-review">отчёт ревью</button>`);
-    if (row.commit) nav.push(`<button class="link" data-open="step-commit">коммит</button>`);
-    if (row.file) nav.push(`<button class="link" data-file="${esc(row.file)}">разбор</button>`);
-    if (row.card) nav.push(`<button class="link" data-open="card-${esc(row.card)}">` +
+    if (row.review) nav.push(`<button class="link" data-open="step-review" data-action="event-open">отчёт ревью</button>`);
+    if (row.commit) nav.push(`<button class="link" data-open="step-commit" data-action="event-open">коммит</button>`);
+    if (row.file) nav.push(`<button class="link" data-file="${esc(row.file)}" data-action="event-file">разбор</button>`);
+    if (row.card) nav.push(`<button class="link" data-open="card-${esc(row.card)}" data-action="event-open">` +
                            `карточка ${esc(row.card)}</button>`);
     return `<li class="event ${esc(row.flag || "")}" data-plan="${esc(row.plan)}"` +
            ` data-step="${esc(row.step || "")}">
@@ -2112,24 +2093,10 @@ function drawEvents() {
       <div class="row1 mono muted">${row.commit ? esc(row.commit) : "коммита нет"}
         ${row.card ? " · " + esc(row.card) : ""}</div>
       <div class="row1">${nav.join("") || '<span class="muted">открывать нечего</span>'}
-        ${row.step ? '<button class="link" data-goto="1">шаг</button>' : ""}</div>
+        ${row.step ? '<button class="link" data-goto="1" data-action="event-goto">шаг</button>' : ""}</div>
     </li>`;
   }).join("") || `<li class="muted">ничего не найдено</li>`;
-  document.querySelectorAll("#events-rows [data-open]").forEach((button) => {
-    button.onclick = () => {
-      const row = button.closest(".event");
-      eventOpen(row.dataset.plan, row.dataset.step, button.dataset.open);
-    };
-  });
-  document.querySelectorAll("#events-rows [data-goto]").forEach((button) => {
-    button.onclick = () => {
-      const row = button.closest(".event");
-      gotoSighting(row.dataset.plan, row.dataset.step);
-    };
-  });
-  document.querySelectorAll("#events-rows [data-file]").forEach((button) => {
-    button.onclick = () => openObserverReport(button.dataset.file);
-  });
+  paintSection("events-rows", html);
 }
 
 function renderEvents(data) {
@@ -2157,7 +2124,6 @@ function renderEvents(data) {
   }
   $("events-empty").textContent = eventsRows.length ? "" : (events.note || "истории нет");
   $("events-empty").hidden = !!eventsRows.length;
-  if (!eventsRows.length) $("events-rows").innerHTML = `<li class="muted">—</li>`;
   drawEvents();
 }
 
@@ -2240,7 +2206,7 @@ function renderOverview(data) {
 
   const active = String((data.plan || {}).id ?? "");
   const rows = ov.progress || [];
-  $("ov-bars").innerHTML = rows.map((p) => {
+  paintSection("ov-bars", rows.map((p) => {
     const total = Number(p.total || 0);
     const closed = Number(p.closed || 0);
     const width = total > 0 ? Math.min(100, Math.round(closed * 100 / total)) : 0;
@@ -2251,7 +2217,7 @@ function renderOverview(data) {
       <span class="mono">${esc(nums)}</span>
       ${p.stop ? '<span class="ov-stop" title="стоп-флаг">⛔</span>' : ""}
     </div>`;
-  }).join("") || `<span class="muted">планов с журналом не найдено</span>`;
+  }).join("") || `<span class="muted">планов с журналом не найдено</span>`);
 
   // Бейдж критичных проблем (план 3 S5): он красный только при critical > 0, клик ведёт
   // во вкладку «Проверки». Непроверенное состояние бейдж не показывает — это не проблема.
@@ -2296,45 +2262,47 @@ function renderRoles(data) {
       ? "предпросмотр — только чтение: доверие и ключ профиля не проверяются"
       : "профиль, скиллы и лимит — из движка; занятость — из борды проекта";
   }
+  let html;
   if (!rows.length) {
-    body.innerHTML = '<tr><td colspan="8" class="muted">данных нет</td></tr>';
-    return;
+    html = '<tr><td colspan="8" class="muted">данных нет</td></tr>';
+  } else {
+    html = rows.map((row) => {
+      const routes = (row.routes || []).map((r) => `маршрут: ${esc(r.area)} → ${esc(r.profile)}`);
+      const profile = `${esc(row.profile || "—")}` +
+        (row.declared === false ? ' <i class="muted">умолчание</i>' : "") +
+        (routes.length ? `<div class="muted">${routes.join(", ")}</div>` : "");
+      const skills = (row.skills || []).map((skill) => esc(skill)).join(", ") || "—";
+      const budget = row.budget && Object.keys(row.budget).length
+        ? Object.keys(row.budget).map((name) => `${esc(name)}: ${esc(row.budget[name])}`).join(", ")
+        : "—";
+      // `true` — проверено и доверен, `false` — проверено и НЕ доверен, `null` — не проверяли.
+      // «—» для null обязателен: «не доверен» и «не проверяли» — разные вещи.
+      let trust = "—";
+      if (row.trusted === true) {
+        trust = "доверен";
+      } else if (row.trusted === false) {
+        trust = 'НЕ доверен <button type="button" title="скопировать команду доверия"' +
+          ' data-action="copy-trust">копировать</button>' +
+          `<div><code>${esc(row.trust_command || "")}</code></div>`;
+      }
+      let key = "—";
+      const provider = row.provider ? " · " + esc(row.provider) : "";
+      if (row.has_key === true) key = `есть${provider}`;
+      else if (row.has_key === false) key = `нет ключа${provider}`;
+      let busy = "—";
+      if (row.running !== null && row.running !== undefined) {
+        const queued = Number(row.queued || 0);
+        const waiting = Number(row.slot_waiting || 0);
+        busy = `${Number(row.running)} в работе · ${waiting} ждут слота`;
+        if (queued > waiting) busy += ` · ${queued} ждут диспетчера`;
+        if (row.queue_reason) busy += ` · ${esc(row.queue_reason)}`;
+      }
+      return `<tr><td>${esc(row.title || row.kind || "—")}</td><td>${profile}</td>` +
+        `<td>${skills}</td><td class="mono">${esc(row.limit || "—")}</td><td>${budget}</td>` +
+        `<td>${trust}</td><td>${key}</td><td class="mono">${busy}</td></tr>`;
+    }).join("");
   }
-  body.innerHTML = rows.map((row) => {
-    const routes = (row.routes || []).map((r) => `маршрут: ${esc(r.area)} → ${esc(r.profile)}`);
-    const profile = `${esc(row.profile || "—")}` +
-      (row.declared === false ? ' <i class="muted">умолчание</i>' : "") +
-      (routes.length ? `<div class="muted">${routes.join(", ")}</div>` : "");
-    const skills = (row.skills || []).map((skill) => esc(skill)).join(", ") || "—";
-    const budget = row.budget && Object.keys(row.budget).length
-      ? Object.keys(row.budget).map((name) => `${esc(name)}: ${esc(row.budget[name])}`).join(", ")
-      : "—";
-    // `true` — проверено и доверен, `false` — проверено и НЕ доверен, `null` — не проверяли.
-    // «—» для null обязателен: «не доверен» и «не проверяли» — разные вещи.
-    let trust = "—";
-    if (row.trusted === true) {
-      trust = "доверен";
-    } else if (row.trusted === false) {
-      trust = 'НЕ доверен <button type="button" title="скопировать команду доверия"' +
-        ' onclick="copyTrustCommand(this)">копировать</button>' +
-        `<div><code>${esc(row.trust_command || "")}</code></div>`;
-    }
-    let key = "—";
-    const provider = row.provider ? " · " + esc(row.provider) : "";
-    if (row.has_key === true) key = `есть${provider}`;
-    else if (row.has_key === false) key = `нет ключа${provider}`;
-    let busy = "—";
-    if (row.running !== null && row.running !== undefined) {
-      const queued = Number(row.queued || 0);
-      const waiting = Number(row.slot_waiting || 0);
-      busy = `${Number(row.running)} в работе · ${waiting} ждут слота`;
-      if (queued > waiting) busy += ` · ${queued} ждут диспетчера`;
-      if (row.queue_reason) busy += ` · ${esc(row.queue_reason)}`;
-    }
-    return `<tr><td>${esc(row.title || row.kind || "—")}</td><td>${profile}</td>` +
-      `<td>${skills}</td><td class="mono">${esc(row.limit || "—")}</td><td>${budget}</td>` +
-      `<td>${trust}</td><td>${key}</td><td class="mono">${busy}</td></tr>`;
-  }).join("");
+  paintSection("roles-rows", html);
 }
 
 // Копирование команды доверия: отметка — по исходу записи в буфер, как planRowCommandText.
@@ -2353,14 +2321,13 @@ function renderCycle(data) {
   // Снимок без конвейера и начальный снимок дают `cycle: {}` — без проверки здесь
   // страница падала бы на `tiles.length`.
   const tiles = (data && data.cycle && data.cycle.tiles) || [];
-  const grid = $("cy-grid");
   if (!tiles.length) {
-    grid.innerHTML = `<span class="muted">данных нет</span>`;
+    paintSection("cy-grid", `<span class="muted">данных нет</span>`);
     return;
   }
-  grid.innerHTML = tiles.map((tile) => `
+  paintSection("cy-grid", tiles.map((tile) => `
     <div class="ov-item"><span>${esc(tile.label)}</span>
-      <b class="mono" title="${esc(tile.hint || "")}">${esc(tile.value)}</b></div>`).join("");
+      <b class="mono" title="${esc(tile.hint || "")}">${esc(tile.value)}</b></div>`).join(""));
 }
 
 function renderAutonomy(data) {
@@ -2369,18 +2336,16 @@ function renderAutonomy(data) {
   // Пустой снимок (`cycle: {}`) даёт «данных нет» — как у блока «Цикл плана».
   const cycle = (data && data.cycle) || {};
   const tiles = cycle.autonomy_tiles || [];
-  const grid = $("au-grid");
-  if (!grid) return;
   if (!tiles.length) {
-    grid.innerHTML = `<span class="muted">данных нет</span>`;
+    paintSection("au-grid", `<span class="muted">данных нет</span>`);
     return;
   }
-  grid.innerHTML = tiles.map((tile) => `
+  paintSection("au-grid", tiles.map((tile) => `
     <div class="ov-item"><span>${esc(tile.label)}</span>
       <b class="mono" title="${esc(tile.hint || "")}">${esc(tile.value)}</b></div>`).join("")
     + (cycle.autonomy_base
       ? `<div class="ov-item aut-base"><span class="muted">${esc(cycle.autonomy_base)}</span></div>`
-      : "");
+      : ""));
 }
 
 function renderLoad(data) {
@@ -2388,15 +2353,13 @@ function renderLoad(data) {
   // сервер (`snapshot._load_block`), страница их только рисует (Д6). Снимок без конвейера
   // и старый сервер ключа `load` не несут — без проверки здесь страница падала бы.
   const tiles = (data && data.load && data.load.tiles) || [];
-  const grid = $("load-grid");
-  if (!grid) return;
   if (!tiles.length) {
-    grid.innerHTML = `<span class="muted">данных нет</span>`;
+    paintSection("load-grid", `<span class="muted">данных нет</span>`);
     return;
   }
-  grid.innerHTML = tiles.map((tile) => `
+  paintSection("load-grid", tiles.map((tile) => `
     <div class="ov-item"><span>${esc(tile.label)}</span>
-      <b class="mono" title="${esc(tile.hint || "")}">${esc(tile.value)}</b></div>`).join("");
+      <b class="mono" title="${esc(tile.hint || "")}">${esc(tile.value)}</b></div>`).join(""));
 }
 
 function renderHealth(data) {
@@ -2406,17 +2369,15 @@ function renderHealth(data) {
   // `health` не несёт: пустой список плиток честно говорит «данных нет».
   const health = (data && data.health) || {};
   const tiles = health.tiles || [];
-  const grid = $("health-grid");
   const note = $("health-note");
   if (note) note.textContent = health.note || "";
-  if (!grid) return;
   if (!tiles.length) {
-    grid.innerHTML = `<span class="muted">данных нет</span>`;
+    paintSection("health-grid", `<span class="muted">данных нет</span>`);
     return;
   }
-  grid.innerHTML = tiles.map((tile) => `
+  paintSection("health-grid", tiles.map((tile) => `
     <div class="ov-item"><span>${esc(tile.label)}</span>
-      <b class="mono" title="${esc(tile.hint || "")}">${esc(tile.value)}</b></div>`).join("");
+      <b class="mono" title="${esc(tile.hint || "")}">${esc(tile.value)}</b></div>`).join(""));
 }
 
 function renderRollout(data) {
@@ -2435,16 +2396,14 @@ function renderRollout(data) {
     button.title = r.note || "";
     button.style.display = data && data.preview ? "none" : "";
   }
-  const body = $("rollout-rows");
-  if (!body) return;
   const rows = r.projects || [];
   if (!rows.length) {
-    body.innerHTML = '<span class="muted">проектов в реестре нет</span>';
+    paintSection("rollout-rows", '<span class="muted">проектов в реестре нет</span>');
     return;
   }
   const head = '<tr><th scope="col">Проект</th><th scope="col">Статус</th>' +
     '<th scope="col">Было → Стало</th><th scope="col">Причина</th></tr>';
-  body.innerHTML = `<table><thead>${head}</thead><tbody>` + rows.map((row) => {
+  paintSection("rollout-rows", `<table><thead>${head}</thead><tbody>` + rows.map((row) => {
     const versions = row.from || row.to
       ? `${esc(row.from || "—")} → ${esc(row.to || "—")}` : "—";
     return `<tr data-project="${esc(row.id)}" data-status="${esc(row.status)}">
@@ -2453,7 +2412,7 @@ function renderRollout(data) {
       <td class="mono">${versions}</td>
       <td>${esc(row.error || row.reason || "—")}</td>
     </tr>`;
-  }).join("") + '</tbody></table>';
+  }).join("") + '</tbody></table>');
 }
 
 // ── экран «Шаг» (план 3 S3): контракт, постановка, отчёт ревью, коммит ──
@@ -2964,7 +2923,7 @@ function renderStep(data) {
   renderStepProgress(data);
   renderPlanReview(data);
 
-  $("step-cards").innerHTML = (data.cards || []).map((card) => {
+  paintSection("step-cards", (data.cards || []).map((card) => {
     const cls = card.status === "done" ? "ok"
       : (["crashed", "blocked", "timed_out", "gave_up"].includes(card.status) ? "bad" : "run");
     const list = card.comments || [];
@@ -2977,14 +2936,14 @@ function renderStep(data) {
       ${card.result ? `<div class="res"><pre>${esc(card.result)}</pre></div>
         ${card.result_note ? `<div class="clip">${esc(card.result_note)}</div>` : ""}`
                     : `<div class="muted">результата нет</div>`}
-      <a href="#comments-${esc(card.id)}" data-comments="${esc(card.id)}">комментарии (${list.length})</a>
-      <details class="comments" id="comments-${esc(card.id)}">
+      <a href="#comments-${esc(card.id)}" data-comments="${esc(card.id)}" data-action="step-comments">комментарии (${list.length})</a>
+      <details class="comments" id="comments-${esc(card.id)}" data-key="comments-${esc(card.id)}">
         <summary>комментарии карточки</summary>
         ${list.map((msg) => `<div class="comment"><div class="muted">${esc(msg.author || "—")}</div>${esc(msg.body)}</div>`).join("")
           || `<div class="muted">комментариев нет</div>`}
         ${card.comments_note ? `<div class="clip">${esc(card.comments_note)}</div>` : ""}
       </details>
-      ${runs.length ? `<details class="attempts" id="attempts-${esc(card.id)}">
+      ${runs.length ? `<details class="attempts" id="attempts-${esc(card.id)}" data-key="attempts-${esc(card.id)}">
         <summary>попытки (${runs.length})</summary>
         ${runs.map((run) => `<div class="attempt" id="attempt-${esc(card.id)}-${esc(run.index)}">
           <div class="row1"><span class="mono muted">попытка ${esc(run.index)} · начало ${esc(run.start || "—")}</span>
@@ -2996,27 +2955,11 @@ function renderStep(data) {
                        : `<div class="muted">вывода нет</div>`}
           ${run.output_note ? `<div class="clip">${esc(run.output_note)}</div>` : ""}
           <a href="#output-${esc(card.id)}-${esc(run.index)}"
-             data-output="output-${esc(card.id)}-${esc(run.index)}">вывод попытки</a>
+             data-output="output-${esc(card.id)}-${esc(run.index)}" data-action="step-output">вывод попытки</a>
         </div>`).join("")}
       </details>` : `<div class="muted">попыток в борде нет</div>`}
     </li>`;
-  }).join("") || `<li class="muted">карточек шага нет</li>`;
-  document.querySelectorAll("[data-output]").forEach((link) => {
-    link.onclick = (event) => {
-      event.preventDefault();
-      const node = $(link.dataset.output);
-      if (node) node.scrollIntoView({block: "center"});
-    };
-  });
-  document.querySelectorAll("[data-comments]").forEach((link) => {
-    link.onclick = (event) => {
-      event.preventDefault();
-      const box = $("comments-" + link.dataset.comments);
-      if (!box) return;
-      box.open = true;
-      box.scrollIntoView({block: "center"});
-    };
-  });
+  }).join("") || `<li class="muted">карточек шага нет</li>`);
 }
 
 // ── мастер установки (план 3 S4): шаг → существующая функция setup_flow, вывод как лог ──
@@ -3370,12 +3313,14 @@ function renderStepQuestions(rows, step) {
   const mine = list.filter((q) => String(q.step) === String(step));
   const other = list.filter((q) => String(q.step) !== String(step));
   if ($("step-questions-count")) $("step-questions-count").textContent = String(list.length);
+  let html;
   if (!mine.length) {
-    box.innerHTML = '<span class="muted">вопросов по этому шагу нет</span>';
+    html = '<span class="muted">вопросов по этому шагу нет</span>';
   } else {
-    box.innerHTML = mine.map((q) => questionCard(q, {where: false})).join("");
-    bindQuestionAnswers(box);
+    html = mine.map((q) => questionCard(q, {where: false})).join("");
   }
+  const written = paintSection("step-questions", html);
+  if (written && mine.length) bindQuestionAnswers(box);
   const note = $("step-questions-note");
   if (note) {
     note.className = "clip";
@@ -3398,6 +3343,195 @@ function showQuestionDialog(rows) {
   questionsShown = key;
   renderQuestions(rows);
   if (!dialog.open) dialog.showModal();
+}
+
+// ── частичный рендер секций (план 26 S1) ──
+// Кадр SSE приходит часто, а меняется в нём обычно одна строка: секция пишется, только
+// если её HTML изменился (хэш FNV-1a 32 бита), кадры схлопываются в один rAF, скрытая
+// вкладка копит данные до возврата, а при записи сохраняются фокус, выделение, скролл и
+// открытые details. Клики в перерисовываемых списках делегированы по data-action.
+function sectionHash(text) {
+  const s = String(text ?? "");
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i += 1) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(36);
+}
+
+const sectionHashes = Object.create(null);
+
+function paintSection(id, html) {
+  const node = $(id);
+  if (!node) return false;
+  const next = String(html ?? "");
+  const hash = sectionHash(next);
+  if (sectionHashes[id] === hash) return false;
+  const state = saveSectionState(node);
+  node.innerHTML = next;
+  sectionHashes[id] = hash;
+  restoreSectionState(node, state);
+  return true;
+}
+
+function saveSectionState(root) {
+  const state = {
+    focus: null, selection: null,
+    page: [window.scrollX || 0, window.scrollY || 0],
+    scroll: [], details: [],
+  };
+  const active = document.activeElement;
+  if (active && root.contains(active)) {
+    const selector = focusSelector(active);
+    if (selector) {
+      let index = 0;
+      if (!selector.startsWith("#")) {
+        const matches = Array.from(root.querySelectorAll(selector));
+        const found = matches.indexOf(active);
+        index = found >= 0 ? found : 0;
+      }
+      state.focus = {selector: selector, index: index};
+    }
+    if (typeof active.selectionStart === "number") {
+      state.selection = [active.selectionStart, active.selectionEnd];
+    }
+  }
+  const nodes = [root, ...Array.from(root.querySelectorAll("*"))];
+  nodes.forEach((el) => {
+    if (!el.scrollTop && !el.scrollLeft) return;
+    const key = el.id ? "#" + el.id
+      : ((el.dataset && el.dataset.key) ? `[data-key="${el.dataset.key}"]` : "");
+    if (!key) return;
+    state.scroll.push([key, el.scrollTop, el.scrollLeft]);
+  });
+  root.querySelectorAll("details").forEach((el) => {
+    const key = (el.dataset && el.dataset.key) || el.id || "";
+    if (key && el.open && state.details.indexOf(key) < 0) state.details.push(key);
+  });
+  return state;
+}
+
+function restoreSectionState(root, state) {
+  if (!state) return;
+  const find = (key) => {
+    if (key.startsWith("#")) return document.getElementById(key.slice(1));
+    const match = key.match(/^\[data-key="(.*)"\]$/);
+    if (!match) return null;
+    return root.querySelector(`[data-key="${match[1]}"]`);
+  };
+  (state.scroll || []).forEach(([key, top, left]) => {
+    const el = find(key);
+    if (!el || !root.contains(el)) return;
+    el.scrollTop = top;
+    el.scrollLeft = left;
+  });
+  const page = state.page || [0, 0];
+  window.scrollTo(page[0], page[1]);
+  (state.details || []).forEach((key) => {
+    const el = find(key);
+    if (el && el.tagName === "DETAILS") el.open = true;
+  });
+  const focus = state.focus;
+  if (!focus) return;
+  let target = null;
+  if (focus.selector.startsWith("#")) {
+    const byId = document.getElementById(focus.selector.slice(1));
+    if (byId && root.contains(byId)) target = byId;
+  } else {
+    const matches = Array.from(root.querySelectorAll(focus.selector));
+    target = matches[focus.index] || matches[0] || null;
+  }
+  if (!target || !target.focus) return;
+  target.focus({preventScroll: true});
+  if (state.selection && typeof target.setSelectionRange === "function") {
+    try { target.setSelectionRange(state.selection[0], state.selection[1]); } catch (err) {}
+  }
+}
+
+// Селектор активного элемента: id, затем уникальные атрибуты действий, затем общие.
+function focusSelector(el) {
+  if (!el) return "";
+  if (el.id) return "#" + el.id;
+  const attrs = ["data-key", "data-approve", "data-output", "data-comments",
+                 "data-action", "data-plan-act", "data-plan-panel", "data-open",
+                 "data-file", "data-goto"];
+  for (const attr of attrs) {
+    const value = el.getAttribute ? el.getAttribute(attr) : null;
+    if (value) return `[${attr}="${value}"]`;
+  }
+  return "";
+}
+
+let pendingData = null;
+let frameQueued = false;
+
+function scheduleRender(data) {
+  pendingData = data;
+  if (document.hidden || frameQueued) return;
+  frameQueued = true;
+  requestAnimationFrame(() => {
+    frameQueued = false;
+    if (document.hidden) return;
+    const next = pendingData;
+    pendingData = null;
+    if (next) render(next);
+  });
+}
+
+function flushPendingRender() {
+  if (document.hidden || !pendingData) return;
+  const next = pendingData;
+  pendingData = null;
+  render(next);
+}
+
+// Клики в перерисовываемых списках: один слушатель на документ, обработчик по data-action.
+const ACTION_HANDLERS = {
+  "plan-select": (node) => {
+    currentPlan = node.dataset.plan;
+    currentStep = null;
+    etag = null;
+    startEvents();
+    refresh();
+  },
+  "plan-approve": (node) => {
+    approvePlan(node.dataset.approve, node.dataset.approveProject || "");
+  },
+  "event-open": (node) => {
+    const row = node.closest(".event");
+    eventOpen(row.dataset.plan, row.dataset.step, node.dataset.open);
+  },
+  "event-goto": (node) => {
+    const row = node.closest(".event");
+    gotoSighting(row.dataset.plan, row.dataset.step);
+  },
+  "event-file": (node) => openObserverReport(node.dataset.file),
+  "copy-trust": (node) => copyTrustCommand(node),
+  "step-output": (node, event) => {
+    event.preventDefault();
+    const target = $(node.dataset.output);
+    if (target) target.scrollIntoView({block: "center"});
+  },
+  "step-comments": (node, event) => {
+    event.preventDefault();
+    const box = $("comments-" + node.dataset.comments);
+    if (!box) return;
+    box.open = true;
+    box.scrollIntoView({block: "center"});
+  },
+  "project-select": (node) => switchProject(node.dataset.project),
+  "project-remove": (node) => removeProject(node.dataset.removeProject),
+};
+
+function bindActionDelegation() {
+  document.addEventListener("click", (event) => {
+    const node = event.target.closest("[data-action]");
+    if (!node) return;
+    const handler = ACTION_HANDLERS[node.dataset.action];
+    if (!handler) return;
+    handler(node, event);
+  });
 }
 
 function render(data) {
@@ -3509,7 +3643,7 @@ function render(data) {
   // (`#ov-closed`): в общем списке они задваивались (находка F2 плана 15).
   const plans = (data.plans || []).filter((p) => p.state !== "closed");
   const planBadge = {running: "run", stopped: "bad", closed: "ok", "not-driven": "wait"};
-  $("plans").innerHTML = plans.map((p) => {
+  paintSection("plans", plans.map((p) => {
     // Подпись статуса и текст бейджа приходят из снимка: страница их не вычисляет.
     const badge = planBadge[p.state] || "wait";
     const act = p.action || {};
@@ -3521,7 +3655,7 @@ function render(data) {
     const apprTitle = appr.approved_at ? `утверждён ${esc(appr.approved_at)}` : "";
     return `
     <div class="plan-row ${String(p.id) === String((data.plan || {}).id) ? "active" : ""}"
-         data-plan="${esc(p.id)}">
+         data-plan="${esc(p.id)}" data-action="plan-select">
       <div class="row1">
         <span class="pill ${badge} plan-badge">${esc(p.state_label)}</span>
         ${appr.label ? `<span class="pill ${apprBadge} plan-approval"
@@ -3533,23 +3667,17 @@ function render(data) {
       ${p.note ? `<div class="plan-note">${esc(p.note)}</div>` : ""}
       ${act.text ? `<div class="plan-action">что сделать: ${esc(act.text)}`
                    + (act.kind === "approve"
-                      ? ` <button data-approve="${esc(p.id)}"
+                      ? ` <button data-approve="${esc(p.id)}" data-action="plan-approve"
                             title="записать утверждение для текущей версии плана">Утвердить</button>`
                       : (act.command ? `<code>${esc(act.command)}</code>` : ""))
                    + `</div>` : ""}
     </div>`;
-  }).join("") || `<span class="muted">планов с журналом не найдено</span>`;
-  // Клик по строке плана выбирает его; кнопка утверждения — отдельное действие.
-  $("plans").querySelectorAll(".plan-row").forEach((row) => {
-    row.onclick = () => { currentPlan = row.dataset.plan; currentStep = null; etag = null;
-                          startEvents(); refresh(); };
-  });
-  bindApprove($("plans"));
+  }).join("") || `<span class="muted">планов с журналом не найдено</span>`);
 
   const plan = data.plan || {};
   const closed = new Set(plan.closed || []);
   const nextId = (plan.next || {}).id;
-  $("steps").innerHTML = (plan.steps || []).map((s) => `
+  paintSection("steps", (plan.steps || []).map((s) => `
     <tr class="${s.id === nextId ? "current" : (closed.has(s.id) ? "closed" : "")}">
       <td class="mono">${esc(s.id)}</td>
       <td>${esc(s.title)}</td>
@@ -3558,7 +3686,7 @@ function render(data) {
       <td>${progressCell(s.progress)}</td>
       <td>${closed.has(s.id) ? '<span class="pill ok">закрыт</span>'
             : (s.id === nextId ? '<span class="pill run">сейчас</span>' : '<span class="pill">открыт</span>')}</td>
-    </tr>`).join("") || `<tr><td colspan="6" class="muted">${esc(plan.note || "шаги не распознаны")}</td></tr>`;
+    </tr>`).join("") || `<tr><td colspan="6" class="muted">${esc(plan.note || "шаги не распознаны")}</td></tr>`);
   filterSteps();     // перерисовка таблицы не должна снимать введённый фильтр (S8, D8)
 
   // Поток шага и его прогресс приходят из снимка (`plan.flow`, `plan.progress`): плитки,
@@ -3567,15 +3695,15 @@ function render(data) {
   const flow = plan.flow || {};
   const planProgress = plan.progress || {};
   const planEta = planProgress.eta || {};
-  $("flow-summary").innerHTML = plan.id
+  paintSection("flow-summary", plan.id
     ? `<b>шаг ${esc(flow.step || stepId || "—")}</b> <span>${esc(flow.title || "")}</span>` +
       `<span>план ${esc(plan.id)} · ${esc(planProgress.closed ?? 0)}/${esc(planProgress.total ?? 0)} шагов` +
       ` · ${Number(planProgress.percent) || 0}%</span>` +
       (planEta.text ? etaText(planEta) : "") +
       (planProgress.weights ? `<span title="${esc(planProgress.weights)}">веса</span>` : "")
-    : `<span class="muted">план не выбран</span>`;
-  $("flow").innerHTML = (flow.tiles || []).map(tileHtml).join("")
-    || `<div class="stage"><b>Нет шага</b><span>все закрыты или план не выбран</span></div>`;
+    : `<span class="muted">план не выбран</span>`);
+  paintSection("flow", (flow.tiles || []).map(tileHtml).join("")
+    || `<div class="stage"><b>Нет шага</b><span>все закрыты или план не выбран</span></div>`);
 
   // Контекст вкладки «Шаг»: ею управляет снимок, а не догадки страницы.
   window.__planId = plan.id || currentPlan || null;
@@ -3596,7 +3724,7 @@ function render(data) {
     ...(data.errors || []).map((e) => "! " + e),
   ].filter(Boolean).join("\n");
 
-  $("cards").innerHTML = (data.cards || []).map((c) => {
+  paintSection("cards", (data.cards || []).map((c) => {
     const cls = c.status === "done" ? "ok" : (["crashed", "blocked", "timed_out", "gave_up"].includes(c.status) ? "bad" : "run");
     // Начало и окончание работы карточки считает сервер (`start`/`end`): у карточки
     // в работе окончания нет, поэтому вторая метка остаётся пустой, а не «сейчас».
@@ -3609,14 +3737,14 @@ function render(data) {
       <span class="pill ${cls}">${esc(c.status)}</span></div>
       <div class="muted mono">${esc(c.assignee || "")} · ${esc(c.id)}</div>
       ${times ? `<div class="muted mono">${esc(times)}</div>` : ""}</li>`;
-  }).join("") || `<li class="muted">карточек нет</li>`;
+  }).join("") || `<li class="muted">карточек нет</li>`);
 
-  $("journal").innerHTML = (data.journal || []).map((row) => `
+  paintSection("journal", (data.journal || []).map((row) => `
     <li class="card"><div class="row1"><span class="title">${esc(row[1] || "")}</span>
       <span class="pill ${String(row[row.length - 1] || "").toUpperCase().includes("ЗАКРЫТ") ? "ok" : "wait"}">
       ${esc(row[row.length - 1] || "")}</span></div>
       <div class="muted">${esc(row[0] || "")} · ${esc(row[2] || "")} · ${esc(row[3] || "")}</div></li>`)
-    .join("") || `<li class="muted">журнал пуст</li>`;
+    .join("") || `<li class="muted">журнал пуст</li>`);
 
   $("log").textContent = (data.log || []).join("\n—\n") || "—";
 
@@ -3653,7 +3781,7 @@ async function refresh() {
   if (!res.ok && !data.error) data.error = "HTTP " + res.status;
   if (!data.ok) { toast(data.error || "не удалось получить состояние", true); return; }
   etag = res.headers.get("ETag") || etag;
-  render(data);   // окно вопроса открывает render(): список у него уже свой
+  scheduleRender(data);   // окно вопроса открывает render(): список у него уже свой
 
   if (!data.errors || !data.errors.length) {
     // форма настроек заполняется один раз — не перетираем ввод пользователя
@@ -3918,7 +4046,7 @@ function startEvents() {
     let data = null;
     try { data = JSON.parse(event.data); } catch (e) { return; }
     etag = null;   // следующий refresh обязан получить тело целиком, а не 304
-    render(data);
+    scheduleRender(data);
     notifyFromFrame(data, firstFrame);
     firstFrame = false;
   };
@@ -4213,6 +4341,7 @@ $("plans-add-path").addEventListener("keydown", (event) => {
 });
 bindPlanActionsFor($("plans-rows"));
 bindPlanActionsFor($("ov-closed-rows"));
+bindActionDelegation();
 $("close-hotkeys").onclick = () => $("hotkeys-help").close();
 applyTheme(currentTheme());   // подпись кнопки — по фактической теме
 
@@ -4433,7 +4562,7 @@ timer = setInterval(refresh, 30000);
 setInterval(tickTimes, 1000);
 document.addEventListener("visibilitychange", () => {
   clearInterval(timer);
-  if (!document.hidden) { startEvents(); refresh(); timer = setInterval(refresh, 30000); }
+  if (!document.hidden) { flushPendingRender(); startEvents(); refresh(); timer = setInterval(refresh, 30000); }
 });
 </script>
 </body>

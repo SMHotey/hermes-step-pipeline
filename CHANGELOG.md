@@ -3,6 +3,15 @@
 Формат: [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), версии — semver.
 Ломающее изменение поведения движка или формата `pipeline.json` — минимум минор.
 
+## 0.68.0 — не выпущено
+
+**Частичный рендер секций панели: неизменённые блоки не перезаписываются, фокус/выделение/скролл/открытые `<details>` сохраняются, скрытая вкладка копит данные, клики в перерисовываемых списках делегированы по `data-action`. Шаг 26-S1, риск `normal`; выпуск оформит S5.**
+
+- `step_pipeline/ui/index.html`: блок `// ── частичный рендер секций (план 26 S1)` — `sectionHash` (FNV-1a 32 бита), `sectionHashes`, `paintSection(id, html)` (сравнение хэша до записи `innerHTML`, возврат `true` только при записи), `saveSectionState`/`restoreSectionState`/`focusSelector` (фокус по id или селектору с индексом совпадения, выделение поля, скролл окна и узлов, открытые `details` по `data-key`/`id`), `scheduleRender` (один `requestAnimationFrame`-колбэк, `frameQueued`), `flushPendingRender` (`document.hidden` + `pendingData`), `ACTION_HANDLERS` и `bindActionDelegation`. Через `paintSection` идут шестнадцать секций: `plans`, `steps`, `flow-summary`, `flow`, `cards`, `journal`, `ov-bars`, `roles-rows`, `cy-grid`, `au-grid`, `load-grid`, `health-grid`, `rollout-rows`, `events-rows`, `step-cards`, `step-questions`; мёртвая запись `events-rows` в `renderEvents` убрана; у `details` в `renderStep` появился `data-key`; оба входа кадра (`onFrame`, `refresh`) идут через `scheduleRender`, `visibilitychange` при возврате зовёт `flushPendingRender()` до `startEvents()`.
+- Делегирование `data-action` на десять действий (`plan-select`, `plan-approve`, `event-open`, `event-goto`, `event-file`, `copy-trust`, `step-output`, `step-comments`, `project-select`, `project-remove`): сняты `bindApprove` и её вызовы, перевешивания `onclick` в `drawEvents`, `render(data)`, `renderRoles`, `renderStep`, `renderProjects`, лишний `bindPlanActionsFor(box)` в `renderClosedPlans`; слушатель один на `document` (по образцу `[data-disp-op]`).
+- Тесты: новый `tests/test_ui_render.py` (5 случаев T1–T5: хэш секции и `paintSection`, rAF-схлопывание, скрытая вкладка, сохранение `details`/фокуса/скролла, делегирование `data-action`); `tests/test_ui_plans_tab.py`, `tests/test_ui_plans_filter.py`, `tests/test_ui_overview_plans.py`, `tests/test_ui_server.py` — 261 passed, 1 skipped; соседние UI-тесты (гейт 3) — 156 passed; `ruff check step_pipeline` — clean.
+- Документы: пункт в `docs/CONTEXT.md` §8 о `paintSection`, `data-key` и `data-action`.
+
 ## 0.67.0 — не выпущено
 
 **Базовая линия панели: воспроизводимый замер «до» и цифры на хосте — `tools/panel_bench.py`, `tests/test_panel_bench.py`, отчёт `docs/reports/2026-12-15_panel-baseline.{md,json}`, команда в `docs/CONTEXT.md`. Шаг 25-S1, риск `low`; выпуск оформит S7.**
