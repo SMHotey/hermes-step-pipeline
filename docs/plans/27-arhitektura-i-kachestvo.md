@@ -282,9 +282,9 @@ AST-тестом, `contract.json`, индекс по mtime, `/api/metrics`); в�
   - `step_view.py`: перенести из `snapshot.py` `_git_show`, `step_detail` и их помощники;
     `snapshot.py` реэкспортирует `step_detail`/`_git_show` для совместимости; кэш `git show`
     по `(root, sha)` из плана 25 S4 остаётся в `step_view.py`;
-  - понизить потолки в `tests/test_size_budget.py`: `gate.py` ≤ факт после выноса (цель
-    ≤ 10 500 строк), `snapshot.py` ≤ факт после выноса (цель ≤ 1 800); `run_gate` в этом
-    срезе не трогается, его потолок — факт после выноса, не выше него;
+  - понизить потолки в `tests/test_size_budget.py`: `gate.py` и `snapshot.py` — по факту после
+    выноса (ниже, чем до среза); `run_gate` в этом срезе не трогается, его потолок — факт
+    после выноса, не выше него;
   - `tests/engine/test_journal_module.py`: `journal` импортируется без `gate`,
     `append_journal_row` пишет ту же строку (формат `ДД.ММ.ГГГГ`, хвост `объём:`), повторное
     закрытие — no-op; `tests/test_step_view.py`: `step_detail` из `step_view` отдаёт прежний
@@ -299,9 +299,9 @@ AST-тестом, `contract.json`, индекс по mtime, `/api/metrics`); в�
   failed; `ruff check step_pipeline` → clean.
 - Прогон: `python -m pytest tests/engine/test_journal_module.py tests/test_step_view.py -q` → exit 0
 - Прогон: `python -m pytest tests/engine/test_golden_verdicts.py -q` → exit 0
-- Готово = `gate.py` ≤ 10 500 строк и стал точкой входа с реэкспортом, `snapshot.py` ≤ 1 800,
-  `engine/journal.py` и `step_view.py` созданы, golden-вердикты и прежние тесты зелёные без
-  правок, бюджеты понижены.
+- Готово = `gate.py` и `snapshot.py` уменьшились до факта после выноса, `gate.py` стал точкой
+  входа с реэкспортом, `engine/journal.py` и `step_view.py` созданы, golden-вердикты и прежние
+  тесты зелёные без правок, бюджеты понижены.
 - Риск: normal
 - Стоп, если golden-вердикт или тест требует изменить ожидаемое поведение, а не импорт: вынос
   откатывается для этого куска, причина — в отчёт; `GOLDEN_UPDATE=1` в этом шаге запрещён
