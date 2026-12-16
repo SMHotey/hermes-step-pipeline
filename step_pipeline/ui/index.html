@@ -4241,6 +4241,21 @@ function fieldForError(line, scope) {
   return [];
 }
 
+// Поле ошибки ищется в своей области, а не по id всей страницы: `name="board"` формы
+// настроек совпадает с `id="board"` бейджа борды в шапке. Глобальный поиск ставил
+// `aria-invalid` чужому узлу, а поле оставалось без него.
+const FIELD_ERROR_SCOPES = {
+  config: "form-config",
+  setup: "tab-setup",
+  tg: "settings",
+};
+
+function fieldNode(name, scope) {
+  const root = $(FIELD_ERROR_SCOPES[scope] || "");
+  if (!root) return null;
+  return root.querySelector('[name="' + name + '"]') || root.querySelector('[id="' + name + '"]');
+}
+
 function showFieldErrors(text, scope) {
   String(text || "").split("\n").map((line) => line.trim()).filter(Boolean).forEach((line) => {
     const fields = fieldForError(line, scope);
@@ -4253,7 +4268,7 @@ function showFieldErrors(text, scope) {
     fields.forEach((name) => {
       const err = $("err-" + name);
       if (err) err.textContent = message;
-      const field = $(name) || document.querySelector('[name="' + name + '"]');
+      const field = fieldNode(name, scope);
       if (field) field.setAttribute("aria-invalid", "true");
     });
   });

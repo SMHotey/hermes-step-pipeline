@@ -129,6 +129,23 @@ def test_field_errors_have_aria_attributes():
         assert "showFieldErrors(" in body, name
     config_error = block(html, "function configError(")
     assert "config-error" in config_error
+    # F1 ревью: поле ошибки ищется в своей области, а не глобальным $(name):
+    # name="board" совпадает с id="board" бейджа борды в шапке.
+    show = block(html, "function showFieldErrors(")
+    assert "$(name)" not in show
+    assert "fieldNode(name, scope)" in show
+    scopes_at = html.index("const FIELD_ERROR_SCOPES =")
+    scopes = html[scopes_at:html.index("};", scopes_at)]
+    for root in ('config: "form-config"', 'setup: "tab-setup"', 'tg: "settings"'):
+        assert root in scopes, root
+    node = block(html, "function fieldNode(")
+    assert "root.querySelector('[name=\"' + name + '\"]')" in node
+    header_board = tag(html, 'id="board"')
+    assert "aria-invalid" not in header_board
+    assert "aria-describedby" not in header_board
+    start = html.index('id="form-config"')
+    form = html[start:html.index("</form>", start)]
+    assert '<input type="text" name="board" aria-describedby="err-board">' in form
 
 
 def test_snapshot_last_build_at_and_jobs_block(tmp_path: Path):
