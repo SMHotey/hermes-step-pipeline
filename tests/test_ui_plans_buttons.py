@@ -289,7 +289,10 @@ def test_add_plan_form_posts_plan_add_and_reports_statuses(
     assert 'placeholder="пусто — откроется окно выбора файла"' in panel
     # Кнопка не отправляет форму: перезагрузки страницы нет.
     assert '<button type="button" id="plans-add-btn" class="primary">Добавить план</button>' in panel
-    assert '<div class="clip" id="plans-status"></div>' in panel
+    assert 'id="plans-status"' in panel
+    _status = panel[panel.index('id="plans-status"') - 60:panel.index(">", panel.index('id="plans-status"')) + 1]
+    assert 'class="clip"' in _status
+    assert 'role="status"' in _status and 'aria-live="polite"' in _status
     # Кнопка отправки одна; вторая «Добавить план файлом» — переключатель формы, не отправка.
     assert html.count('id="plans-add-btn"') == 1
     assert 'id="plans-add-toggle"' in html

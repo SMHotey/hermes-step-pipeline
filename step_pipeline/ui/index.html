@@ -167,8 +167,14 @@
            border: 1px solid var(--line); border-left: 3px solid var(--accent);
            padding: 10px 14px; border-radius: 8px; max-width: 460px; font-size: 13px;
            opacity: 0; transition: opacity .25s; pointer-events: none; }
-  .toast.show { opacity: 1; }
+  .toast.show { opacity: 1; pointer-events: auto; }
   .toast.bad { border-left-color: var(--bad); }
+  .toast-close { background: transparent; border: none; color: var(--muted); cursor: pointer;
+                 font-size: 15px; line-height: 1; margin-left: 10px; padding: 0 2px; }
+  /* Скелетоны первой загрузки (план 26 S2): полосы без анимации, анимация — S3. */
+  .skeleton { background: var(--line); border-radius: 6px; height: 12px; margin: 6px 0; }
+  .field-error { color: var(--bad); font-size: 12px; margin: 3px 0 6px; }
+  .job-log { max-height: 120px; overflow: auto; margin: 4px 0 0; font-size: 12px; }
   dialog { background: var(--panel); color: var(--text); border: 1px solid var(--line);
            border-radius: 12px; padding: 18px 20px; width: min(560px, 92vw); }
   dialog::backdrop { background: rgba(4, 7, 12, .7); }
@@ -385,6 +391,8 @@
     <input type="checkbox" id="plan-mode"> Режим планировщика
   </label>
   <span class="muted" id="plan-mode-hint"></span>
+  <span class="badge" id="conn" role="status" aria-live="polite">переподключение</span>
+  <span class="muted" id="fresh">обновлено: —</span>
   <span class="spacer"></span>
   <button id="btn-tick" class="primary" aria-label="Тик: один шаг стража (клавиша T)">Тик</button>
   <button id="btn-stop" class="danger" aria-label="Стоп: остановиться после текущего шага (клавиша S)">Стоп</button>
@@ -447,8 +455,13 @@
         <div class="muted" id="projects-error"></div>
       </div>
     </section>
-    <section id="overview">
+    <section id="overview" aria-busy="true">
       <h2>Обзор</h2>
+      <div id="ov-skeleton">
+        <div class="skeleton"></div>
+        <div class="skeleton"></div>
+        <div class="skeleton"></div>
+      </div>
       <div class="ov-head" id="ov-tick">Тик: —</div>
       <div class="ov-reason" id="ov-reason">…</div>
       <div class="ov-badge" id="ov-badge" hidden></div>
@@ -510,6 +523,12 @@
       <h2>Здоровье</h2>
       <div class="ov-grid" id="health-grid"><span class="muted">данных нет</span></div>
       <div class="muted" id="health-note"></div>
+    </section>
+    <!-- Задания (план 26 S2): прогресс и хвост лога фоновых заданий из ключа `jobs` снимка.
+         Ключ наполнит шаг 25-S3; пока его нет, блок показывает «заданий нет». -->
+    <section id="jobs" style="margin-top:16px">
+      <h2>Задания</h2>
+      <div id="jobs-rows"><span class="muted">заданий нет</span></div>
     </section>
     <section style="margin-top:16px">
       <h2>Поток текущего шага</h2>
@@ -597,7 +616,7 @@
           <button type="button" id="plans-add-btn" class="primary">Добавить план</button>
         </div>
       </div>
-      <div class="clip" id="plans-status"></div>
+      <div class="clip" id="plans-status" role="status" aria-live="polite"></div>
 
       <!-- Блок ведомых планов (план 15 S4): порядок, пометка «следующий» и счётчик
            приходят готовыми из ответа `/api/projects` (ключ `plan_queue`) — страница
@@ -637,7 +656,10 @@
                  placeholder="номер, название, проект или стоп">
         </div>
       </div>
-      <div class="plan-list" id="plans-rows"></div>
+      <div class="plan-list" id="plans-rows" aria-busy="true">
+        <div class="skeleton"></div>
+        <div class="skeleton"></div>
+      </div>
       <div class="plans-empty" id="plans-empty" hidden>под фильтр ничего не подошло</div>
     </section>
   </div>
@@ -772,7 +794,7 @@
       </div>
       <div class="muted" id="events-count">показано 0 из 0</div>
       <div class="ov-reason" id="events-empty">истории ещё нет</div>
-      <ul class="events" id="events-rows"><li class="muted">—</li></ul>
+      <ul class="events" id="events-rows" aria-busy="true"><li class="skeleton"></li><li class="skeleton"></li></ul>
     </section>
   </div>
   <!-- Уведомления (план 3 S10): мастер-выключатель, таблица проектов реестра и тестовая
@@ -882,25 +904,25 @@
         <section>
           <h2>Значения и лог шага</h2>
           <label for="setup-board">Борда канбана</label>
-          <input type="text" id="setup-board">
+          <input type="text" id="setup-board" aria-describedby="err-setup-board"><div class="field-error" id="err-setup-board" role="alert"></div>
           <div class="row">
             <div><label for="setup-driver">Исполнитель</label>
-                 <input type="text" id="setup-driver"></div>
+                 <input type="text" id="setup-driver" aria-describedby="err-setup-driver"><div class="field-error" id="err-setup-driver" role="alert"></div></div>
             <div><label for="setup-prompter">Постановщик</label>
-                 <input type="text" id="setup-prompter"></div>
+                 <input type="text" id="setup-prompter" aria-describedby="err-setup-prompter"><div class="field-error" id="err-setup-prompter" role="alert"></div></div>
             <div><label for="setup-reviewer">Ревьюер</label>
-                 <input type="text" id="setup-reviewer"></div>
+                 <input type="text" id="setup-reviewer" aria-describedby="err-setup-reviewer"><div class="field-error" id="err-setup-reviewer" role="alert"></div></div>
             <div><label for="setup-scout">Разведка</label>
-                 <input type="text" id="setup-scout"></div>
+                 <input type="text" id="setup-scout" aria-describedby="err-setup-scout"><div class="field-error" id="err-setup-scout" role="alert"></div></div>
           </div>
           <label><input type="checkbox" id="setup-bot"> Подключить бота (необязательно)</label>
           <div class="muted">без бота: без уведомлений и команд из чата</div>
           <label for="setup-token">Токен бота — уходит в .env профиля, обратно не возвращается</label>
-          <input type="password" id="setup-token" placeholder="оставь пустым, чтобы не менять">
+          <input type="password" id="setup-token" placeholder="оставь пустым, чтобы не менять" aria-describedby="err-setup-token"><div class="field-error" id="err-setup-token" role="alert"></div>
           <label for="setup-chat">Chat id или @канал</label>
-          <input type="text" id="setup-chat">
+          <input type="text" id="setup-chat" aria-describedby="err-setup-chat"><div class="field-error" id="err-setup-chat" role="alert"></div>
           <label for="setup-owner">Твой Telegram user id — пусто: chat id</label>
-          <input type="text" id="setup-owner">
+          <input type="text" id="setup-owner" aria-describedby="err-setup-owner"><div class="field-error" id="err-setup-owner" role="alert"></div>
           <button type="button" id="setup-detect">Найти по /start</button>
           <div class="muted">напиши боту /start и нажми: ищу 15 секунд</div>
           <pre id="setup-log">—</pre>
@@ -910,41 +932,41 @@
   </div>
 </main>
 
-<div class="toast" id="toast"></div>
+<div class="toast" id="toast" role="status" aria-live="polite"><span id="toast-text"></span><button type="button" id="toast-close" aria-label="Закрыть уведомление">×</button></div>
 
 <dialog id="settings" aria-label="Настройки конвейера">
   <h2 style="margin-top:0">Настройки конвейера</h2>
   <form method="dialog" id="form-config">
-    <label>Борда</label><input type="text" name="board">
-    <label>Ведомые планы (через запятую, * — все)</label><input type="text" name="driven_plans">
+    <label>Борда</label><input type="text" name="board" aria-describedby="err-board"><div class="field-error" id="err-board" role="alert"></div>
+    <label>Ведомые планы (через запятую, * — все)</label><input type="text" name="driven_plans" aria-describedby="err-driven_plans"><div class="field-error" id="err-driven_plans" role="alert"></div>
     <div class="row">
-      <div><label>Таймаут шага</label><input type="text" name="step"></div>
-      <div><label>Таймаут ревью</label><input type="text" name="review"></div>
-      <div><label>Таймаут постановки</label><input type="text" name="prompt"></div>
+      <div><label>Таймаут шага</label><input type="text" name="step" aria-describedby="err-step"><div class="field-error" id="err-step" role="alert"></div></div>
+      <div><label>Таймаут ревью</label><input type="text" name="review" aria-describedby="err-review"><div class="field-error" id="err-review" role="alert"></div></div>
+      <div><label>Таймаут постановки</label><input type="text" name="prompt" aria-describedby="err-prompt"><div class="field-error" id="err-prompt" role="alert"></div></div>
     </div>
     <div class="row">
       <div><label for="answer-timeout">Ждать ответа на вопрос шага, мин</label>
-        <input type="text" id="answer-timeout" name="answer_timeout"></div>
+        <input type="text" id="answer-timeout" name="answer_timeout" aria-describedby="err-answer_timeout"><div class="field-error" id="err-answer_timeout" role="alert"></div></div>
       <div><label>&nbsp;</label>
         <div class="muted">0 — не выбирать за вас никогда; иначе по истечении срока
           принимается рекомендация автора вопроса</div></div>
     </div>
     <label>Каталоги проекта (пути относительно корня)</label>
     <div class="row">
-      <div><label for="path-plans">Планы</label><input type="text" id="path-plans" name="path_plans"></div>
-      <div><label for="path-reviews">Ревью</label><input type="text" id="path-reviews" name="path_reviews"></div>
+      <div><label for="path-plans">Планы</label><input type="text" id="path-plans" name="path_plans" aria-describedby="err-path_plans"><div class="field-error" id="err-path_plans" role="alert"></div></div>
+      <div><label for="path-reviews">Ревью</label><input type="text" id="path-reviews" name="path_reviews" aria-describedby="err-path_reviews"><div class="field-error" id="err-path_reviews" role="alert"></div></div>
     </div>
     <div class="row">
-      <div><label for="path-prompts">Постановки</label><input type="text" id="path-prompts" name="path_prompts"></div>
-      <div><label for="path-state">Состояние</label><input type="text" id="path-state" name="path_state"></div>
+      <div><label for="path-prompts">Постановки</label><input type="text" id="path-prompts" name="path_prompts" aria-describedby="err-path_prompts"><div class="field-error" id="err-path_prompts" role="alert"></div></div>
+      <div><label for="path-state">Состояние</label><input type="text" id="path-state" name="path_state" aria-describedby="err-path_state"><div class="field-error" id="err-path_state" role="alert"></div></div>
     </div>
     <label><input type="checkbox" name="require_prompt"> шаг без постановки не начинается</label>
     <label><input type="checkbox" name="pause_enabled"> пауза по расписанию: в заданные окна тики не работают</label>
     <div class="row">
-      <div><label for="pause-from-1">Окно 1: с</label><input type="time" id="pause-from-1" name="pause_from_1"></div>
-      <div><label for="pause-to-1">по</label><input type="time" id="pause-to-1" name="pause_to_1"></div>
-      <div><label for="pause-from-2">Окно 2: с</label><input type="time" id="pause-from-2" name="pause_from_2"></div>
-      <div><label for="pause-to-2">по</label><input type="time" id="pause-to-2" name="pause_to_2"></div>
+      <div><label for="pause-from-1">Окно 1: с</label><input type="time" id="pause-from-1" name="pause_from_1" aria-describedby="err-pause_from_1"><div class="field-error" id="err-pause_from_1" role="alert"></div></div>
+      <div><label for="pause-to-1">по</label><input type="time" id="pause-to-1" name="pause_to_1" aria-describedby="err-pause_to_1"><div class="field-error" id="err-pause_to_1" role="alert"></div></div>
+      <div><label for="pause-from-2">Окно 2: с</label><input type="time" id="pause-from-2" name="pause_from_2" aria-describedby="err-pause_from_2"><div class="field-error" id="err-pause_from_2" role="alert"></div></div>
+      <div><label for="pause-to-2">по</label><input type="time" id="pause-to-2" name="pause_to_2" aria-describedby="err-pause_to_2"><div class="field-error" id="err-pause_to_2" role="alert"></div></div>
     </div>
     <div class="muted" id="pause-hint">время системное (из ОС); окно через полночь задаётся
       как «с 23:00 по 07:00», конец окна не включается — в 07:00 тик уже работает</div>
@@ -952,51 +974,51 @@
     <label style="font-weight:600">Поведение движка</label>
     <div class="row">
       <div><label for="max-fix-rounds">Кругов правок, авто (≥ 1)</label>
-        <input type="text" inputmode="numeric" id="max-fix-rounds" name="max_fix_rounds"></div>
+        <input type="text" inputmode="numeric" id="max-fix-rounds" name="max_fix_rounds" aria-describedby="err-max_fix_rounds"><div class="field-error" id="err-max_fix_rounds" role="alert"></div></div>
       <div><label for="max-fix-rounds-high">Кругов правок, шаг «Риск: high» (≥ 1)</label>
-        <input type="text" inputmode="numeric" id="max-fix-rounds-high" name="max_fix_rounds_high"></div>
+        <input type="text" inputmode="numeric" id="max-fix-rounds-high" name="max_fix_rounds_high" aria-describedby="err-max_fix_rounds_high"><div class="field-error" id="err-max_fix_rounds_high" role="alert"></div></div>
     </div>
     <div class="row">
       <div><label for="max-stale-rebuilds">Пересборок протухшей постановки (≥ 0)</label>
-        <input type="text" inputmode="numeric" id="max-stale-rebuilds" name="max_stale_rebuilds"></div>
+        <input type="text" inputmode="numeric" id="max-stale-rebuilds" name="max_stale_rebuilds" aria-describedby="err-max_stale_rebuilds"><div class="field-error" id="err-max_stale_rebuilds" role="alert"></div></div>
       <div><label for="max-actions">Действий за тик (≥ 0; 0 — починки смотрителя выключены)</label>
-        <input type="text" inputmode="numeric" id="max-actions" name="max_actions"></div>
+        <input type="text" inputmode="numeric" id="max-actions" name="max_actions" aria-describedby="err-max_actions"><div class="field-error" id="err-max_actions" role="alert"></div></div>
     </div>
     <div class="row">
       <div><label for="risk-gate">Допуск шага «Риск: high»</label>
-        <select id="risk-gate" name="risk_gate">
+        <select id="risk-gate" name="risk_gate" aria-describedby="err-risk_gate">
           <option value="">как в движке</option>
           <option value="spec">spec — по спеке</option>
           <option value="hold">hold — ручной допуск</option>
-        </select></div>
+        </select><div class="field-error" id="err-risk_gate" role="alert"></div></div>
       <div><label for="prompt-review">Ревью постановок</label>
-        <select id="prompt-review" name="prompt_review">
+        <select id="prompt-review" name="prompt_review" aria-describedby="err-prompt_review">
           <option value="">как в движке</option>
           <option value="auto">auto — по риску шага</option>
           <option value="always">always — каждая постановка</option>
           <option value="never">never — не выполняется</option>
-        </select></div>
+        </select><div class="field-error" id="err-prompt_review" role="alert"></div></div>
     </div>
     <label><input type="checkbox" name="git_push"> пушить коммиты шага</label>
     <label><input type="checkbox" name="watchdog_enabled"> сторож пропускает этот проект</label>
     <div class="muted">Потолки попытки по роли: пусто — потолка нет</div>
     <div class="row">
       <div><label for="budget-step-calls">Шаг: вызовов</label>
-        <input type="text" inputmode="numeric" id="budget-step-calls" name="budget_step_calls"></div>
+        <input type="text" inputmode="numeric" id="budget-step-calls" name="budget_step_calls" aria-describedby="err-budget_step_calls"><div class="field-error" id="err-budget_step_calls" role="alert"></div></div>
       <div><label for="budget-step-tokens">Шаг: токенов вывода</label>
-        <input type="text" inputmode="numeric" id="budget-step-tokens" name="budget_step_tokens"></div>
+        <input type="text" inputmode="numeric" id="budget-step-tokens" name="budget_step_tokens" aria-describedby="err-budget_step_tokens"><div class="field-error" id="err-budget_step_tokens" role="alert"></div></div>
     </div>
     <div class="row">
       <div><label for="budget-review-calls">Ревью: вызовов</label>
-        <input type="text" inputmode="numeric" id="budget-review-calls" name="budget_review_calls"></div>
+        <input type="text" inputmode="numeric" id="budget-review-calls" name="budget_review_calls" aria-describedby="err-budget_review_calls"><div class="field-error" id="err-budget_review_calls" role="alert"></div></div>
       <div><label for="budget-review-tokens">Ревью: токенов вывода</label>
-        <input type="text" inputmode="numeric" id="budget-review-tokens" name="budget_review_tokens"></div>
+        <input type="text" inputmode="numeric" id="budget-review-tokens" name="budget_review_tokens" aria-describedby="err-budget_review_tokens"><div class="field-error" id="err-budget_review_tokens" role="alert"></div></div>
     </div>
     <div class="row">
       <div><label for="budget-prompt-calls">Постановка: вызовов</label>
-        <input type="text" inputmode="numeric" id="budget-prompt-calls" name="budget_prompt_calls"></div>
+        <input type="text" inputmode="numeric" id="budget-prompt-calls" name="budget_prompt_calls" aria-describedby="err-budget_prompt_calls"><div class="field-error" id="err-budget_prompt_calls" role="alert"></div></div>
       <div><label for="budget-prompt-tokens">Постановка: токенов вывода</label>
-        <input type="text" inputmode="numeric" id="budget-prompt-tokens" name="budget_prompt_tokens"></div>
+        <input type="text" inputmode="numeric" id="budget-prompt-tokens" name="budget_prompt_tokens" aria-describedby="err-budget_prompt_tokens"><div class="field-error" id="err-budget_prompt_tokens" role="alert"></div></div>
     </div>
     <div class="config-preview">
       <div class="config-preview-head">
@@ -1017,14 +1039,16 @@
   <hr style="border-color:var(--line);margin:18px 0">
   <h2>Telegram</h2>
   <label>Токен бота (хранится в .env профиля)</label>
-  <input type="password" id="tg-token" placeholder="оставь пустым, чтобы не менять">
-  <label>Chat id или @канал</label><input type="text" id="tg-chat">
+  <input type="password" id="tg-token" placeholder="оставь пустым, чтобы не менять" aria-describedby="err-tg-token"><div class="field-error" id="err-tg-token" role="alert"></div>
+  <label>Chat id или @канал</label><input type="text" id="tg-chat" aria-describedby="err-tg-chat"><div class="field-error" id="err-tg-chat" role="alert"></div>
   <label>Telegram user id владельца — пусто: оставить как есть</label>
-  <input type="text" id="tg-owner">
+  <input type="text" id="tg-owner" aria-describedby="err-tg-owner">
+  <div class="field-error" id="err-tg-owner" role="alert"></div>
   <div style="display:flex;gap:10px;margin-top:12px">
     <button type="button" class="primary" id="save-tg">Подключить</button>
     <button type="button" id="test-tg">Тест</button>
   </div>
+  <p id="tg-error" class="field-error" role="alert"></p>
   <hr style="border-color:var(--line);margin:18px 0">
   <!-- Автозагрузка (0.25.0): состояние читается с системы, а не из настроек панели. -->
   <h2>Автозагрузка</h2>
@@ -1088,11 +1112,20 @@ function esc(value) {
 
 function toast(text, bad) {
   const el = $("toast");
-  el.textContent = text;
+  const textEl = $("toast-text");
+  if (textEl) textEl.textContent = text; else el.textContent = text;
+  el.setAttribute("role", bad ? "alert" : "status");
+  el.setAttribute("aria-live", bad ? "assertive" : "polite");
   el.className = "toast show" + (bad ? " bad" : "");
   clearTimeout(el._t);
-  el._t = setTimeout(() => { el.className = "toast"; }, 5000);
+  el._t = setTimeout(() => { el.className = "toast"; }, 8000);
 }
+// Кнопка закрытия тоста (план 26 S2): тост живёт 8 с, но закрывается и вручную.
+$("toast-close").onclick = () => {
+  const el = $("toast");
+  clearTimeout(el._t);
+  el.className = "toast";
+};
 
 async function api(path, options) {
   const res = await fetch(path, options);
@@ -1331,6 +1364,29 @@ function tickRoles() {
   });
 }
 
+// Состояние связи и возраст снимка (план 26 S2): бейдж потока и «обновлено N сек назад»
+// в шапке. lastBuildAt — `last_build_at` снимка (целые секунды Unix), а не часы страницы.
+let lastBuildAt = 0;
+let connState = "reconnect";
+function renderConn() {
+  const el = $("conn");
+  if (!el) return;
+  const labels = {online: "онлайн", reconnect: "переподключение", offline: "нет связи"};
+  el.textContent = labels[connState] || labels.reconnect;
+  el.className = "badge" + (connState === "online" ? " on" : (connState === "offline" ? " stop" : ""));
+}
+function setConn(state) {
+  connState = state;
+  renderConn();
+}
+function tickFresh() {
+  const el = $("fresh");
+  if (!el) return;
+  if (!lastBuildAt) { el.textContent = "обновлено: —"; return; }
+  const age = Math.max(0, Math.floor(Date.now() / 1000) - lastBuildAt);
+  el.textContent = "обновлено " + age + " сек назад";
+}
+
 function tickTimes() {
   const now = Math.floor(Date.now() / 1000);
   document.querySelectorAll("[data-live]").forEach((node) => {
@@ -1341,6 +1397,7 @@ function tickTimes() {
     if (beat && now - beat > HEARTBEAT_STALE) text += " (молчит " + duration(now - beat) + ")";
     node.textContent = text;
   });
+  tickFresh();
   tickRoles();
 }
 
@@ -1448,6 +1505,7 @@ function renderPlansQueue(projects) {
 
 // Строки вкладки — из поля `plans` ответа `/api/projects`: страница ничего не досчитывает.
 function renderPlansTab(data) {
+  markLoaded("plans-rows");
   const rows = [];
   (data.projects || []).forEach((project) => {
     (project.plans || []).forEach((plan) => rows.push({project, plan}));
@@ -1566,6 +1624,8 @@ function planStatus(text, bad) {
   const el = $("plans-status");
   if (!el) return;
   el.textContent = text || "";
+  el.setAttribute("role", bad ? "alert" : "status");
+  el.setAttribute("aria-live", bad ? "assertive" : "polite");
   el.className = "clip" + (bad ? " bad" : "");
 }
 
@@ -2073,6 +2133,7 @@ async function openObserverReport(file) {
 }
 
 function drawEvents() {
+  markLoaded("events-rows");
   const rows = filterEvents(eventsRows, {
     plan: $("events-plan").value, step: $("events-step").value,
     kind: $("events-kind").value, search: $("events-search").value});
@@ -2346,6 +2407,43 @@ function renderAutonomy(data) {
     + (cycle.autonomy_base
       ? `<div class="ov-item aut-base"><span class="muted">${esc(cycle.autonomy_base)}</span></div>`
       : ""));
+}
+
+// Первый рендер контейнера снимает `aria-busy` и убирает скелетон (план 26 S2).
+function markLoaded(id) {
+  const el = $(id);
+  if (!el) return;
+  el.setAttribute("aria-busy", "false");
+  if (id === "overview") {
+    const box = $("ov-skeleton");
+    if (box) box.hidden = true;
+  }
+  el.querySelectorAll(".skeleton").forEach((node) => node.remove());
+}
+
+// Задания (план 26 S2): прогресс и хвост лога фоновых заданий из ключа `jobs` снимка.
+// Пока ключа нет (его наполнит шаг 25-S3), блок честно говорит «заданий нет».
+function renderJobs(data) {
+  const jobs = (data && data.jobs) || [];
+  let html = "";
+  if (!jobs.length) {
+    html = '<span class="muted">заданий нет</span>';
+  } else {
+    const pills = {running: "run", done: "ok", failed: "bad"};
+    html = jobs.map((job) => {
+      const status = String(job.status || "");
+      const title = job.label || job.action || job.id || "задание";
+      const pill = `<span class="pill ${pills[status] || "wait"}">${esc(status || "—")}</span>`;
+      const progress = job.progress ? `<div class="muted">${esc(job.progress)}</div>` : "";
+      const outcome = (job.error || job.result)
+        ? `<div class="muted">${esc(job.error || job.result)}</div>` : "";
+      const log = (job.log || []).slice(-20).join("\n");
+      const logHtml = log ? `<pre class="job-log">${esc(log)}</pre>` : "";
+      return `<div class="card"><div class="row1"><span class="title">${esc(title)}</span>${pill}</div>` +
+        progress + outcome + logHtml + "</div>";
+    }).join("");
+  }
+  paintSection("jobs-rows", html);
 }
 
 function renderLoad(data) {
@@ -3023,6 +3121,7 @@ function renderSetup(data) {
 }
 
 async function runSetupStep(step, extra) {
+  clearFieldErrors("setup");
   const values = {
     board: $("setup-board").value.trim(),
     driver: $("setup-driver").value.trim(),
@@ -3051,6 +3150,7 @@ async function runSetupStep(step, extra) {
     if (data.found.owner) $("setup-owner").value = data.found.owner;
   }
   setupState.errors[step] = data.ok ? "" : (data.error || "шаг не выполнен");
+  if (!data.ok) showFieldErrors(data.error || "шаг не выполнен", "setup");
   // Лог мастера накапливается: строки шагов дописываются, а не затирают друг друга.
   const logEl = $("setup-log");
   const lines = (data.log || []).join("\n") || data.error || "—";
@@ -3553,6 +3653,9 @@ function bindActionDelegation() {
 }
 
 function render(data) {
+  lastBuildAt = Number(data.last_build_at) || 0;
+  tickFresh();
+  markLoaded("overview");
   $("project").textContent = data.project || "—";
   $("board").textContent = "борда: " + (data.board || "—");
   // Версия плагина в шапке. Когда вышел новый релиз, бейдж становится кнопкой
@@ -3651,6 +3754,7 @@ function render(data) {
   renderOverview(data);
   renderCycle(data);
   renderAutonomy(data);
+  renderJobs(data);
   renderLoad(data);
   renderHealth(data);
   renderRollout(data);
@@ -3791,7 +3895,8 @@ async function refresh() {
   try {
     res = await fetch(withProject("/api/snapshot" + query),
                       {headers: etag ? {"If-None-Match": etag} : {}});
-  } catch (err) { toast(String(err), true); return; }
+  } catch (err) { setConn("offline"); toast(String(err), true); return; }
+  if (connState === "offline") setConn("reconnect");
   if (requestedPlan !== currentPlan || requestedProject !== currentProject) return;
   if (res.status === 304) return;
   let data = null;
@@ -4075,7 +4180,9 @@ function startEvents() {
   // onmessage оставлен на случай кадра без имени.
   stream.addEventListener("snapshot", onFrame);
   stream.onmessage = onFrame;
-  stream.onerror = () => {};   // переподключение делает браузер, резервный опрос работает
+  stream.onopen = () => setConn("online");
+  // Обрыв потока: браузер переподключается сам, но владелец обязан видеть это.
+  stream.onerror = () => setConn(stream.readyState === 2 ? "offline" : "reconnect");
 }
 
 // ── правка конфигурации (план 3 S7): дифф, проверка, откат ──
@@ -4083,6 +4190,92 @@ function configError(text) {
   // Причина отказа живёт в диалоге, а не в тосте: тост исчезает, а рядом с диффом
   // объяснение остаётся, пока пользователь не поправит форму.
   $("config-error").textContent = text || "";
+}
+
+// Ошибки у поля (план 26 S2): строка отказа `ключ: сообщение` (настройки), строка шага
+// мастера или отказ Telegram превращается в id поля с разметкой `err-поле`. Строки без
+// распознанного поля остаются в общей сводке (`#config-error`, `#tg-error`, карточка шага).
+const CONFIG_ERROR_FIELDS = {
+  board: "board",
+  driven_plans: "driven_plans",
+  "runtimes.step": "step",
+  "runtimes.review": "review",
+  "runtimes.prompt": "prompt",
+  "notify.answer_timeout": "answer_timeout",
+  "paths.plans": "path_plans",
+  "paths.reviews": "path_reviews",
+  "paths.prompts": "path_prompts",
+  "paths.state": "path_state",
+  max_fix_rounds: "max_fix_rounds",
+  max_fix_rounds_high: "max_fix_rounds_high",
+  max_stale_rebuilds: "max_stale_rebuilds",
+  max_actions: "max_actions",
+  risk_gate: "risk_gate",
+  prompt_review: "prompt_review",
+};
+
+function fieldForError(line, scope) {
+  const raw = String(line || "").trim();
+  if (!raw) return [];
+  const text = raw.toLowerCase();
+  if (scope === "setup") {
+    if (text.includes("борд")) return ["setup-board"];
+    if (text.includes("токен")) return ["setup-token"];
+    if (text.includes("chat")) return ["setup-chat"];
+    if (text.includes("владел")) return ["setup-owner"];
+    return [];
+  }
+  if (scope === "tg") {
+    if (text.includes("токен") && text.includes("chat")) return ["tg-token", "tg-chat"];
+    if (text.includes("telegram не настроен")) return ["tg-token"];
+    return [];
+  }
+  const key = text.split(":")[0].trim();
+  if (CONFIG_ERROR_FIELDS[key]) return [CONFIG_ERROR_FIELDS[key]];
+  // Чекбоксы формы (require_prompt, pause_enabled, git_push, watchdog_enabled) своей
+  // разметки ошибки не имеют: строка остаётся только в общей сводке.
+  const win = key.match(/^quiet_hours\.windows\[(\d+)\](?:\.(from|to))?$/);
+  if (win) return [win[2] === "to" ? "pause_to_" + win[1] : "pause_from_" + win[1]];
+  const budget = key.match(/^budgets\.(step|review|prompt)\.(max_calls|max_output_tokens)$/);
+  if (budget) return ["budget_" + budget[1] + (budget[2] === "max_calls" ? "_calls" : "_tokens")];
+  return [];
+}
+
+function showFieldErrors(text, scope) {
+  String(text || "").split("\n").map((line) => line.trim()).filter(Boolean).forEach((line) => {
+    const fields = fieldForError(line, scope);
+    if (!fields.length) {
+      if (scope === "tg" && $("tg-error")) $("tg-error").textContent = line;
+      return;
+    }
+    const message = scope === "config" && line.includes(":")
+      ? line.slice(line.indexOf(":") + 1).trim() : line;
+    fields.forEach((name) => {
+      const err = $("err-" + name);
+      if (err) err.textContent = message;
+      const field = $(name) || document.querySelector('[name="' + name + '"]');
+      if (field) field.setAttribute("aria-invalid", "true");
+    });
+  });
+}
+
+function clearFieldErrors(scope) {
+  const roots = [];
+  if (!scope || scope === "config") roots.push($("form-config"));
+  if (!scope || scope === "setup") roots.push($("tab-setup"));
+  roots.filter(Boolean).forEach((root) => {
+    root.querySelectorAll(".field-error").forEach((el) => { el.textContent = ""; });
+    root.querySelectorAll('[aria-invalid="true"]').forEach((el) => el.removeAttribute("aria-invalid"));
+  });
+  if (!scope || scope === "tg") {
+    ["tg-token", "tg-chat", "tg-owner"].forEach((name) => {
+      const field = $(name);
+      if (field) field.removeAttribute("aria-invalid");
+      const err = $("err-" + name);
+      if (err) err.textContent = "";
+    });
+    if ($("tg-error")) $("tg-error").textContent = "";
+  }
 }
 
 // Версия формы: растёт при каждой правке поля и при перезагрузке формы из файла.
@@ -4196,6 +4389,7 @@ function renderConfigDiff(data) {
 }
 
 async function loadConfigForm() {
+  clearFieldErrors("config");
   // Значения формы — из файла, а не из снимка: `paths` в снимок не попадают (факт 7).
   let data;
   try {
@@ -4279,7 +4473,9 @@ async function loadConfigForm() {
   clearConfigDiff();
   // Ошибок файла на форме не скрываем: пользователь должен понимать, что правка
   // не пройдёт и почему (D7).
-  configError((data.errors || []).join("\n"));
+  const cfgErrors = (data.errors || []).join("\n");
+  configError(cfgErrors);
+  showFieldErrors(cfgErrors, "config");
   const backup = data.backup || {};
   const revert = $("config-revert");
   revert.disabled = !backup.exists;
@@ -4440,6 +4636,7 @@ $("form-config").addEventListener("input", () => {
   configVersion += 1;   // проверка, отправленная до этой правки, устарела
   clearConfigDiff();
   configError("");
+  clearFieldErrors("config");
 });
 $("config-check").onclick = async () => {
   // Проверка — не действие: через api(), без тоста «готово» и без перезагрузки
@@ -4447,6 +4644,7 @@ $("config-check").onclick = async () => {
   const button = $("config-check");
   button.disabled = true;
   configError("");
+  clearFieldErrors("config");
   const version = configVersion;   // версия на момент отправки патча
   try {
     const data = await configAction("preview_config", {config: configPatch()});
@@ -4457,7 +4655,9 @@ $("config-check").onclick = async () => {
     }
     if (!data.ok) {
       clearConfigDiff();
-      configError(data.error || "не удалось проверить конфигурацию");
+      const reason = data.error || "не удалось проверить конфигурацию";
+      configError(reason);
+      showFieldErrors(reason, "config");
       return;
     }
     renderConfigDiff(data);
@@ -4467,6 +4667,7 @@ $("config-check").onclick = async () => {
     if (version !== configVersion) return;   // ответ устарел — и ошибка тоже
     clearConfigDiff();
     configError(String(err));
+    showFieldErrors(String(err), "config");
   } finally {
     button.disabled = false;
   }
@@ -4475,12 +4676,14 @@ $("save-config").onclick = async () => {
   const button = $("save-config");
   button.disabled = true;
   configError("");
+  clearFieldErrors("config");
   let data;
   try {
     data = await configAction("save_config", {config: configPatch(),
                                               base_sha256: configBaseSha});
   } catch (err) {
     configError(String(err));
+    showFieldErrors(String(err), "config");
     button.disabled = false;
     return;
   }
@@ -4489,7 +4692,9 @@ $("save-config").onclick = async () => {
     // Форма не менялась, проверка ещё верна — кнопку возвращаем, причину оставляем.
     // Устаревшая проверка — исключение: файл уже другой, дифф к нему не относится,
     // и «Сохранить» зажигать нельзя, пока не нажата «Проверить» (§3.5 анализа).
-    configError(data.error || "не удалось сохранить");
+    const reason = data.error || "не удалось сохранить";
+    configError(reason);
+    showFieldErrors(reason, "config");
     if (data.stale) {
       configBaseSha = "";
       button.disabled = true;
@@ -4511,16 +4716,20 @@ $("config-revert").onclick = async () => {
   const button = $("config-revert");
   button.disabled = true;
   configError("");
+  clearFieldErrors("config");
   let data;
   try {
     data = await configAction("revert_config", {});
   } catch (err) {
     configError(String(err));
+    showFieldErrors(String(err), "config");
     button.disabled = false;
     return;
   }
   if (!data.ok) {
-    configError(data.error || "не удалось вернуть прежний файл");
+    const reason = data.error || "не удалось вернуть прежний файл";
+    configError(reason);
+    showFieldErrors(reason, "config");
     button.disabled = false;
     return;
   }
@@ -4532,14 +4741,69 @@ $("config-revert").onclick = async () => {
   await refresh();
   await loadConfigForm();
 };
-$("save-tg").onclick = () => {
+$("save-tg").onclick = async () => {
   const token = $("tg-token").value.trim();
   const chat = $("tg-chat").value.trim();
   const owner = $("tg-owner").value.trim();
-  if (!token && !chat) { toast("нужны токен и chat id", true); return; }
-  act("save_telegram", {token, chat, owner}).then(() => { $("tg-token").value = ""; });
+  clearFieldErrors("tg");
+  if (!token && !chat) {
+    toast("нужны токен и chat id", true);
+    showFieldErrors("нужны токен и chat id", "tg");
+    return;
+  }
+  setBusy(true);
+  let data;
+  try {
+    data = await api("/api/action", {
+      method: "POST",
+      headers: PANEL_HEADERS,
+      body: JSON.stringify({action: "save_telegram", token, chat, owner,
+                            ...(currentProject ? {project: currentProject} : {})}),
+    });
+  } catch (err) {
+    data = {ok: false, error: String(err)};
+  }
+  setBusy(false);
+  const who = data.project && data.project.name ? " · " + data.project.name : "";
+  if (data.ok) {
+    toast((data.message || "Telegram подключён") + who);
+    $("tg-token").value = "";
+  } else {
+    const reason = data.error || data.stderr || "ошибка";
+    toast(reason + who, true);
+    showFieldErrors(reason, "tg");
+  }
+  etag = null;
+  startEvents();
+  await refresh();
 };
-$("test-tg").onclick = () => act("test_telegram");
+$("test-tg").onclick = async () => {
+  clearFieldErrors("tg");
+  setBusy(true);
+  let data;
+  try {
+    data = await api("/api/action", {
+      method: "POST",
+      headers: PANEL_HEADERS,
+      body: JSON.stringify({action: "test_telegram",
+                            ...(currentProject ? {project: currentProject} : {})}),
+    });
+  } catch (err) {
+    data = {ok: false, error: String(err)};
+  }
+  setBusy(false);
+  const who = data.project && data.project.name ? " · " + data.project.name : "";
+  if (data.ok) {
+    toast((data.message || "тестовое уведомление доставлено") + who);
+  } else {
+    const reason = data.error || data.stderr || "ошибка";
+    toast(reason + who, true);
+    showFieldErrors(reason, "tg");
+  }
+  etag = null;
+  startEvents();
+  await refresh();
+};
 // Уведомления (S10): мастер-выключатель пишется сразу, галочки видов — тем же POST.
 $("notify-master").onchange = (event) => saveNotify({global: true, enabled: event.target.checked});
 $("notify-permission").onclick = requestPermission;

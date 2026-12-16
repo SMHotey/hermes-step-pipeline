@@ -2472,6 +2472,9 @@ def _build_snapshot(root: Path, plan: str | None, preview: bool, board: str | No
         out["health"] = _health_block(root, cfg)
     except Exception as exc:                                    # noqa: BLE001 - показываем в UI
         out["errors"].append(f"здоровье: {exc}")
+    # Время сборки снимка (план 26 S2): целые секунды Unix, едут в кэше вместе со снимком —
+    # возраст данных на странице растёт, пока снимок не пересобран, и переживает переподключение.
+    out["last_build_at"] = int(time.time())
     return out
 
 
