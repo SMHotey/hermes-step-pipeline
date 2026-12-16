@@ -26,6 +26,7 @@ import json
 import os
 import re
 import sqlite3
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -52,6 +53,11 @@ TOKEN_WINDOW = 24 * 3600
 #: кнопка «обновить» видела свежий статус, но перерисовка вкладки не читала борды заново.
 CACHE_TTL = 15.0
 _CACHE: dict[str, tuple[float, dict]] = {}
+# Счётчики витрины `/api/metrics` (план 27 S1): попадания и промахи кэша диспетчера.
+# Живут с начала процесса: `clear_cache` их не обнуляет; свой замок — `_CACHE` без него.
+_HITS = 0
+_MISSES = 0
+_STATS_LOCK = threading.Lock()
 #: Ключ карточки: `planloop:<план>:<шаг>:<вид>[:<круг>]`.
 CARD_KEY_RE = re.compile(r"^planloop:(?P<plan>[^:]+):(?P<step>[^:]+):(?P<kind>[^:]+)")
 
@@ -59,6 +65,22 @@ CARD_KEY_RE = re.compile(r"^planloop:(?P<plan>[^:]+):(?P<step>[^:]+):(?P<kind>[^
 def clear_cache() -> None:
     """Сбросить собранный ответ: действие панели могло изменить борду."""
     _CACHE.clear()
+
+
+def cache_stats() -> dict:
+    """Счётчики кэша диспетчера для витрины `/api/metrics` (копия под замком)."""
+    with _STATS_LOCK:
+        return {"hits": _HITS, "misses": _MISSES}
+
+
+def _bump(hit: bool) -> None:
+    """Записать попадание или промах кэша в счётчики витрины."""
+    global _HITS, _MISSES
+    with _STATS_LOCK:
+        if hit:
+            _HITS += 1
+        else:
+            _MISSES += 1
 
 
 def _int(value: Any) -> int:
@@ -299,6 +321,7 @@ def build(projects: list[dict], now: float | None = None) -> dict:
     key = "|".join(f"{row.get('id')}:{row.get('root')}" for row in projects)
     cached = _CACHE.get(key)
     if cached and time.monotonic() - cached[0] <= CACHE_TTL:
+        _bump(hit=True)
         return cached[1]
     profiles_out: list[dict] = []
     processes: list[dict] = []
@@ -401,4 +424,5 @@ def build(projects: list[dict], now: float | None = None) -> dict:
         "totals": totals,
     }
     _CACHE[key] = (time.monotonic(), payload)
+    _bump(hit=False)
     return payload

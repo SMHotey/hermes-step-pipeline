@@ -542,6 +542,14 @@ def test_snapshot_etag_and_304_do_not_touch_engine(server, monkeypatch):
     url = server["url"] + "/api/snapshot?plan=1"
     status, headers, body = get_raw(url)
     assert status == 200
+    assert body
+    assert headers["cache-control"] == "no-cache"
+    assert len(calls) == 3
+    # Первый GET холодный и медленный: после ответа в журнал State ложится строка
+    # «медленный запрос: …», а журнал входит в тело снимка и его ETag. Тёплый повтор
+    # даёт ETag уже с этой строкой — по нему и проверяем 304.
+    status, headers, body = get_raw(url)
+    assert status == 200
     tag = headers["etag"]
     assert tag and tag.startswith('"') and tag.endswith('"')
     assert body
@@ -1049,7 +1057,7 @@ def test_step_screen_cards_results_and_hold(server):
     # Допуск идёт с номером плана: иначе записался бы плану по умолчанию.
     status, payload = post(server["url"], {"action": "hold", "step": "S1", "plan": "1"})
     assert status == 200 and payload["ok"]
-    assert "--plan 1" in server["state"].tail()[-1]
+    assert any("--plan 1" in line for line in server["state"].tail())
     status, data = get(server["url"] + "/api/step?plan=1&id=S1")
     assert data["hold"] == {"steps": ["S1"], "held": True, "allowed": False, "stop": "",
                             "stop_reason": ""}

@@ -87,6 +87,7 @@ import webbrowser
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from time import perf_counter
 from typing import Any
 from urllib.parse import unquote
 import urllib.request
@@ -222,6 +223,9 @@ EVENTS_MIN_BUILD = 3.0
 # срок. Сроки в тексте («простой», время попытки) могут отставать на минуту — страница
 # тикает ими сама (`tickTimes`).
 SNAPSHOT_MAX_AGE = 60.0
+# Витрина `/api/metrics` (план 27 S1): порог «медленного запроса», миллисекунды. Константа
+# модуля, а не ключ `pipeline.json`: значение отдаётся в ответе вместе со счётчиками.
+METRICS_SLOW_MS = 500
 
 # Уведомления панели (план 3 S10). Это не канал Telegram из `pipeline.json`: здесь только
 # то, что всплывает в браузере и зеркалится в уже настроенный канал.
@@ -259,6 +263,11 @@ def _allowed_origins(port: int) -> set[str]:
     return {f"http://127.0.0.1:{port}", f"http://localhost:{port}", f"http://[::1]:{port}"}
 
 
+def _host_allowed(host: str, port: int) -> bool:
+    """Разрешённые формы `Host` панели: петля и её порт (правило плана 25 S5)."""
+    return host in (f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}")
+
+
 def _json_bytes(payload: dict) -> bytes:
     """Байтовое тело JSON: по нему же считается ETag, поэтому сериализация одна."""
     return json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
@@ -286,6 +295,105 @@ def _redact(text: str, secret: str) -> str:
     if not secret:
         return text
     return text.replace(secret, "***")
+
+
+class Metrics:
+    """Потокобезопасные счётчики работы панели для витрины `/api/metrics` (план 27 S1).
+
+    Один объект на сервер (`make_server`), общий для состояний реестра; `State(...)`,
+    созданный напрямую в тестах, получает свой. Счётчики кэшей `snapshot` и `dispatcher`
+    здесь не хранятся — они читаются у самих модулей в момент сборки ответа, а суммы по
+    четырём видам считаются там же (`payload`).
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._routes: dict[str, dict[str, int]] = {}
+        self._caches: dict[str, dict[str, int]] = {
+            "step": {"hits": 0, "misses": 0},
+            "projects": {"hits": 0, "misses": 0},
+        }
+        self.engine_runs = 0
+        self.sse_clients = 0
+        self.sse_clients_peak = 0
+        self.slow_requests = 0
+
+    def record(self, key: str, ms: int) -> bool:
+        """Записать длительность маршрута; True — запрос дольше `METRICS_SLOW_MS`."""
+        with self._lock:
+            row = self._routes.get(key)
+            if row is None:
+                row = self._routes[key] = {"count": 0, "total_ms": 0, "max_ms": 0, "last_ms": 0}
+            row["count"] += 1
+            row["total_ms"] += ms
+            if ms > row["max_ms"]:
+                row["max_ms"] = ms
+            row["last_ms"] = ms
+            if ms > METRICS_SLOW_MS:
+                self.slow_requests += 1
+                return True
+            return False
+
+    def cache(self, kind: str, hit: bool) -> None:
+        """Записать попадание или промах кэша панели (`projects`, `step`)."""
+        with self._lock:
+            row = self._caches.setdefault(kind, {"hits": 0, "misses": 0})
+            row["hits" if hit else "misses"] += 1
+
+    def engine_run(self, count: int = 1) -> None:
+        """Записать запуск движка панелью (вызовы `_run_engine`)."""
+        if count <= 0:
+            return
+        with self._lock:
+            self.engine_runs += count
+
+    def sse_open(self) -> None:
+        """Открыт поток `/api/events`: текущее число растёт, пик обновляется."""
+        with self._lock:
+            self.sse_clients += 1
+            if self.sse_clients > self.sse_clients_peak:
+                self.sse_clients_peak = self.sse_clients
+
+    def sse_close(self) -> None:
+        """Поток `/api/events` закрыт (срок, разрыв соединения или `close_server`)."""
+        with self._lock:
+            if self.sse_clients > 0:
+                self.sse_clients -= 1
+
+    def payload(self, jobs_active: int = 0, jobs_total: int = 0) -> dict:
+        """Снимок витрины: ровно ключи схемы ответа `GET /api/metrics` (план 27 S1)."""
+        snap_stats = snap.cache_stats()
+        disp_stats = disp.cache_stats()
+        with self._lock:
+            caches = {
+                "snapshot": {"hits": int(snap_stats.get("hits", 0)),
+                             "misses": int(snap_stats.get("misses", 0))},
+                "step": dict(self._caches["step"]),
+                "projects": dict(self._caches["projects"]),
+                "dispatcher": {"hits": int(disp_stats.get("hits", 0)),
+                               "misses": int(disp_stats.get("misses", 0))},
+            }
+            cache_hits = sum(row["hits"] for row in caches.values())
+            cache_misses = sum(row["misses"] for row in caches.values())
+            routes = {key: dict(row) for key, row in self._routes.items()}
+            engine_runs = self.engine_runs + int(snap_stats.get("engine_runs", 0))
+            sse_clients = self.sse_clients
+            sse_clients_peak = self.sse_clients_peak
+            slow_requests = self.slow_requests
+        return {
+            "ok": True,
+            "slow_threshold_ms": METRICS_SLOW_MS,
+            "routes": routes,
+            "cache_hits": cache_hits,
+            "cache_misses": cache_misses,
+            "caches": caches,
+            "engine_runs": engine_runs,
+            "sse_clients": sse_clients,
+            "sse_clients_peak": sse_clients_peak,
+            "jobs_active": int(jobs_active),
+            "jobs_total": int(jobs_total),
+            "slow_requests": slow_requests,
+        }
 
 
 class State:
@@ -334,6 +442,11 @@ class State:
         self.autostart: dict[str, Any] = {}
         # Порт, который слушает панель: автозагрузке нужно записать именно его.
         self.port: int = 0
+        # Витрина работы панели (план 27 S1): свой объект метрик, пока состояние не
+        # привязано к серверу (`make_server` подменяет его общим на сервер).
+        self.metrics = Metrics()
+        # TTL-кэш экрана шага `/api/step` (план 27 S1): ключ → (monotonic, ответ).
+        self.step_cache: dict[tuple, tuple[float, dict]] = {}
 
     def note(self, text: str) -> None:
         with self.lock:
@@ -345,6 +458,7 @@ class State:
 
 
 def _run_engine(state: State, *args: str, timeout: int = 900) -> dict:
+    state.metrics.engine_run()
     res = proj.run_engine(state.project, "gate.py", *args, timeout=timeout)
     out = (res.stdout or "").strip()
     err = (res.stderr or "").strip()
@@ -2461,6 +2575,7 @@ class Handler(BaseHTTPRequestHandler):
             state = State(row["root"], preview=self.state.preview, board=self.state.board,
                           project_id=row["id"], name=row["name"])
             state.port = getattr(self.state, "port", 0)
+            state.metrics = self.state.metrics
             self.states[row["id"]] = state
             row["state"] = state
         return state
@@ -2473,10 +2588,13 @@ class Handler(BaseHTTPRequestHandler):
         """
         wanted = str(raw or "").strip()
         if not wanted:
+            self._request_state = self.state
             return self.state
         for row in self.registry:
             if str(row["id"]) == wanted:
-                return self._state_of(row)
+                state = self._state_of(row)
+                self._request_state = state
+                return state
         ids = ", ".join(str(row["id"]) for row in self.registry) or "—"
         self._json(400, {"ok": False, "error": f"неизвестный проект: {wanted}; доступные: {ids}",
                          "projects": [str(row["id"]) for row in self.registry]})
@@ -2602,13 +2720,16 @@ class Handler(BaseHTTPRequestHandler):
 
     def _projects_payload(self) -> dict:
         """Сводка реестра с кэшем на CACHE_TTL: один `State` сервера держит его (D8)."""
+        metrics = self.state.metrics
         cached = self.state.projects_cache
         if cached is not None and time.monotonic() - cached[0] <= snap.CACHE_TTL:
+            metrics.cache("projects", hit=True)
             return cached[1]
         payload = {"ok": True, "default": self.state.id,
                    "preview": bool(self.state.preview),
                    "projects": [self._project_summary(row) for row in self.registry]}
         self.state.projects_cache = (time.monotonic(), payload)
+        metrics.cache("projects", hit=False)
         return payload
 
     def _get_dispatcher(self) -> None:
@@ -2936,6 +3057,9 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
         except (BrokenPipeError, ConnectionResetError, OSError):
             return
+        metrics = getattr(state, "metrics", None)
+        if metrics is not None:
+            metrics.sse_open()
         try:
             stamp = snap.fingerprint(state.project, plan, state.preview,
                                      state.board)
@@ -2981,10 +3105,39 @@ class Handler(BaseHTTPRequestHandler):
             # сборки тоже глушим — поток просто закрывается, клиент переподключится.
             return
         finally:
+            if metrics is not None:
+                metrics.sse_close()
             self.close_connection = True
 
     # ── GET ──
     def do_GET(self) -> None:                                   # noqa: N802 - stdlib API
+        self._measure("GET", self._dispatch_get)
+
+    def _measure(self, method: str, run) -> None:
+        """Замерить запрос и записать метрику маршрута; `/api/events` не меряется (C4).
+
+        Время меряется `perf_counter()` дважды и округляется в целые миллисекунды один раз:
+        этой же величиной пишутся метрика, строка журнала и `last_ms`. Запись идёт после
+        ответа (`finally`), поэтому сам `GET /api/metrics` попадает в `routes` со следующего
+        вызова. Исключение не перехватывается: коды, тело и заголовки не меняются. Поток
+        событий не меряется и обёрткой не ждётся — он идёт своим путём.
+        """
+        path = self.path.split("?")[0]
+        if path == "/api/events":
+            run()
+            return
+        self._request_state = self.state
+        started = perf_counter()
+        try:
+            run()
+        finally:
+            ms = int(round((perf_counter() - started) * 1000))
+            state = getattr(self, "_request_state", None) or self.state
+            metrics = getattr(state, "metrics", None) or getattr(self.state, "metrics", None)
+            if metrics is not None and metrics.record(f"{method} {path}", ms):
+                state.note(f"медленный запрос: {method} {path} {ms} мс")
+
+    def _dispatch_get(self) -> None:
         path = self.path.split("?")[0]
         if path in ("/", "/index.html"):
             try:
@@ -3042,11 +3195,55 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/novice":
             self._get_novice()
             return
+        if path == "/api/metrics":
+            self._get_metrics()
+            return
         if path == "/api/health":
             self._json(200, {"ok": True, "root": str(self.state.project),
                                    "version": plugin_version(), "ui_sha": ui_sha()})
             return
         self._json(404, {"ok": False, "error": "нет такого маршрута"})
+
+    # ── витрина работы панели (план 27 S1) ──
+    def _jobs_counts(self) -> tuple[int, int]:
+        """Очередь заданий для витрины: реестра заданий 25-S3 в дереве нет — 0/0 (Д5).
+
+        Поля обязательны в ответе всегда. Если реестр (`State.jobs`/`start_job`) появится
+        в дереве, считаем по нему: `running` — активные, все записи — всего.
+        """
+        active = total = 0
+        seen: list[State] = [self.state]
+        for state in self.states.values():
+            if state is not self.state:
+                seen.append(state)
+        for state in seen:
+            registry = getattr(state, "jobs", None)
+            if not registry:
+                continue
+            entries = registry.values() if isinstance(registry, dict) else registry
+            for job in entries:
+                total += 1
+                status = job.get("status") if isinstance(job, dict) else getattr(job, "status", "")
+                if str(status or "") == "running":
+                    active += 1
+        return active, total
+
+    def _get_metrics(self) -> None:
+        """Витрина работы панели: латентность маршрутов, кэши, движок, SSE, задания.
+
+        Guard локальный до общего `_guard_request` (план 25 S5): только петля и три
+        разрешённые формы `Host`; при чужом `Host` счётчики в тело не утекают (Д4).
+        """
+        if not self._local_only():
+            self._json(403, {"ok": False, "error": "только localhost"})
+            return
+        port = int(self.server.server_address[1])
+        host = (self.headers.get("Host") or "").strip()
+        if not _host_allowed(host, port):
+            self._json(403, {"ok": False, "error": "чужой Host"})
+            return
+        active, total = self._jobs_counts()
+        self._json(200, self.state.metrics.payload(jobs_active=active, jobs_total=total))
 
     # ── экран «Шаг» и файлы проекта (план 3 S3) ──
     def _get_step(self) -> None:
@@ -3063,20 +3260,31 @@ class Handler(BaseHTTPRequestHandler):
         if not plan_id or not step_id:
             self._json(400, {"ok": False, "error": "нужны параметры plan и id (например, ?plan=3&id=S3)"})
             return
+        # Короткий TTL-кэш экрана шага (план 27 S1, Д2): попадание отдаётся из памяти,
+        # 400/404 не кэшируются, сохранённый ответ не мутируется.
+        limit = self._line_limit(query)
+        key = (state.id, plan_id, step_id, limit, state.board or "")
+        cached = state.step_cache.get(key)
+        if cached is not None and time.monotonic() - cached[0] <= snap.CACHE_TTL:
+            state.metrics.cache("step", hit=True)
+            self._json(200, cached[1])
+            return
         try:
             data = snap.step_detail(state.project, plan_id, step_id,
-                                    limit=self._line_limit(query), board=state.board)
+                                    limit=limit, board=state.board)
         except ValueError as exc:
             self._json(400, {"ok": False, "error": str(exc)})
             return
         except Exception as exc:                                # noqa: BLE001
             self._json(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
             return
+        state.metrics.cache("step", hit=False)
         if not (data.get("contract") or {}).get("found"):
             self._json(404, {"ok": False,
                              "error": (data.get("contract") or {}).get("error")
                              or f"шаг {step_id} не найден в плане {plan_id}"})
             return
+        state.step_cache[key] = (time.monotonic(), data)
         self._json(200, data)
 
     def _get_file(self) -> None:
@@ -3358,6 +3566,9 @@ class Handler(BaseHTTPRequestHandler):
 
     # ── POST ──
     def do_POST(self) -> None:                                  # noqa: N802 - stdlib API
+        self._measure("POST", self._dispatch_post)
+
+    def _dispatch_post(self) -> None:
         if not self._local_only():
             self._drain_body()
             self._json(403, {"ok": False, "error": "только localhost"})
@@ -3450,6 +3661,11 @@ class Handler(BaseHTTPRequestHandler):
         snap.clear_cache()
         self.state.projects_cache = None      # сводка живёт на состоянии сервера (D8)
         panel_pause.clear_cache()             # строки планов тоже устарели (план 6 S2)
+        # Экран шага не отдаёт состояние «до» действия (план 27 S1): TTL-кэш шага
+        # сбрасывается тем же жестом, что и кэш снимка.
+        self.state.step_cache.clear()
+        for other in self.states.values():
+            other.step_cache.clear()
         # 409 — жест паузы уже идёт: это не кривой ввод, а занятость фоновой работы.
         code = 200 if result.get("ok") else (409 if result.get("busy") else 400)
         self._json(code, result)
@@ -3733,6 +3949,8 @@ def make_server(project: Path, host: str = "127.0.0.1", port: int = 8770,
     state = State(rows[0]["root"], preview=preview, board=board,
                   project_id=rows[0]["id"], name=rows[0]["name"])
     state.port = int(port or 0)
+    # Один объект метрик на сервер: состояния реестра получают ссылку в `_state_of` (Д3).
+    state.metrics = Metrics()
     rows[0]["state"] = state
     handler = type("BoundHandler", (Handler,),
                    {"state": state, "registry": rows, "states": {state.id: state},

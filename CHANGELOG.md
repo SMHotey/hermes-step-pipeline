@@ -3,6 +3,16 @@
 Формат: [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), версии — semver.
 Ломающее изменение поведения движка или формата `pipeline.json` — минимум минор.
 
+## 0.69.0 — не выпущено
+
+**Витрина панели: `GET /api/metrics` со счётчиками по маршрутам, четырём кэшам, запускам движка, SSE-клиентам и заданиям; медленный запрос дольше 500 мс пишется в журнал сервера и считается в метриках. Шаг 27-S1, риск `normal`; выпуск оформит S8.**
+
+- `step_pipeline/ui_server.py`: потокобезопасный класс `Metrics` (один объект на сервер), константа `METRICS_SLOW_MS = 500`, маршрут `GET /api/metrics` (схема ответа: `ok`, `slow_threshold_ms`, `routes` с `count`/`total_ms`/`max_ms`/`last_ms`, `cache_hits`/`cache_misses`, `caches` по четырём видам `snapshot`/`step`/`projects`/`dispatcher`, `engine_runs`, `sse_clients`/`sse_clients_peak`, `jobs_active`/`jobs_total`, `slow_requests`), обёртка `_measure` над `do_GET`/`do_POST` (все маршруты кроме `/api/events`; запрос дольше порога — строка «медленный запрос: МЕТОД путь N мс» в журнале состояния), локальная проверка `Host` у `/api/metrics` (`_host_allowed`: только `127.0.0.1:порт`, `localhost:порт`, `[::1]:порт`, иначе 403 «чужой Host»), TTL-кэш `/api/step` `State.step_cache` (2,5 с, ключ с проектом, планом, шагом, лимитом строк и бордой; кэшируются только успешные ответы), счётчики SSE-клиентов в `_events`, счётчики кэшей `projects`/`step`, `engine_runs` на вызовы `_run_engine`.
+- `step_pipeline/snapshot.py`: модульные счётчики попаданий/промахов `_CACHE` и накопитель `engine_runs` (запуски движка сборкой по `proj.calls()`) под существующим `_CACHE_LOCK`; `cache_stats()` отдаёт копию под замком; поведение и ключи снимка не изменены.
+- `step_pipeline/dispatcher.py`: счётчики попаданий/промахов `_CACHE` под своим замком и `cache_stats()`; ответ `build()` не изменён.
+- Тесты: новый `tests/test_ui_metrics.py` — пять случаев T1–T5 (состав витрины и рост `count`, попадания TTL-кэша `/api/step`, рост `engine_runs` на тик, медленный запрос в метриках и журнале через подмену `ui_server.perf_counter`, чужой `Host` → 403); `tests/test_ui_metrics.py` — 5 passed; `tests/test_ui_server.py tests/test_dispatcher.py` — 255 passed, 1 skipped; `ruff check step_pipeline` — clean. Переведены две существующие проверки панели: `test_step_screen_cards_results_and_hold` (`tail()[-1]` → `any(...)`, медленный POST дописывает строку в журнал), `test_snapshot_etag_and_304_do_not_touch_engine` (тёплый повтор снимка перед 304: медленный первый GET пишет в журнал строку «медленный запрос», а журнал входит в тело снимка и его ETag).
+- Пометка: шаг 27-S1, риск `normal`; выпуск оформит S8.
+
 ## 0.68.0 — не выпущено
 
 **Частичный рендер секций панели: неизменённые блоки не перезаписываются, фокус/выделение/скролл/открытые `<details>` сохраняются, скрытая вкладка копит данные, клики в перерисовываемых списках делегированы по `data-action`. Шаг 26-S1, риск `normal`; выпуск оформит S5.**

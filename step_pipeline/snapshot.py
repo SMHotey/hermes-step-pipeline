@@ -121,6 +121,18 @@ _GENERATION = 0
 # Секунд: сколько ждать чужую сборку прежде чем перепроверить кэш.
 BUILD_WAIT_SECONDS = 30.0
 
+# Счётчики витрины `/api/metrics` (план 27 S1): попадания и промахи кэша снимка и число
+# запусков движка сборками. Живут с начала процесса: `clear_cache` их не обнуляет.
+_CACHE_HITS = 0
+_CACHE_MISSES = 0
+_ENGINE_RUNS = 0
+
+
+def cache_stats() -> dict:
+    """Счётчики кэша снимка и запусков движка для витрины `/api/metrics` (копия под замком)."""
+    with _CACHE_LOCK:
+        return {"hits": _CACHE_HITS, "misses": _CACHE_MISSES, "engine_runs": _ENGINE_RUNS}
+
 
 def _ro(path: Path) -> sqlite3.Connection | None:
     if not path.is_file():
@@ -2293,6 +2305,7 @@ def _health_block(root: Path, cfg: dict) -> dict:
 
 def _build_snapshot(root: Path, plan: str | None, preview: bool, board: str | None) -> dict:
     """Собрать снимок с нуля: три запуска движка, борда и хвост журнала."""
+    global _ENGINE_RUNS
     started = time.monotonic()
     # Счётчик запусков движка обнуляется началом сборки: на выходе в нём ровно число
     # процессов этой сборки, остаток прошлых сборок в этом потоке не влияет (19-S11).
@@ -2445,9 +2458,14 @@ def _build_snapshot(root: Path, plan: str | None, preview: bool, board: str | No
     # Нагрузка (19-S11): время последнего тика, длительность этой сборки, число запусков
     # движка за неё и оценка cron профиля в сутки. Счётчик читается последним — после него
     # движок в этой сборке уже не зовётся.
+    # Число запусков движка этой сборки читается один раз: оно же ложится в накопитель
+    # витрины `/api/metrics` (план 27 S1), а не считается вторым вызовом.
+    calls = proj.calls()
+    with _CACHE_LOCK:
+        _ENGINE_RUNS += calls
     out["load"] = _load_block(root, cfg,
                               build_ms=int(round((time.monotonic() - started) * 1000)),
-                              engine_calls=proj.calls())
+                              engine_calls=calls)
     # Блок «Здоровье» (24-S5): данные витрины `health.json`, которую пишет тик. Сбой чтения
     # роняет не снимок, а только этот блок — причина строкой в `errors`, как у ролей.
     try:
@@ -2499,6 +2517,7 @@ def snapshot(project: Path | str | None = None, plan: str | None = None,
     снимок с нуля, хотя источники не менялись.
     """
     root = Path(project).resolve() if project else proj.find_project()
+    global _CACHE_HITS, _CACHE_MISSES
     key = (str(root), str(plan or ""), bool(preview), str(board or ""))
     limit = CACHE_TTL if max_age is None else max(0.0, float(max_age))
     stamp = fingerprint(root, plan, preview, board)
@@ -2508,6 +2527,8 @@ def snapshot(project: Path | str | None = None, plan: str | None = None,
             if cached is not None:
                 built, cached_stamp, value = cached
                 if cached_stamp == stamp and time.monotonic() - built <= limit:
+                    with _CACHE_LOCK:
+                        _CACHE_HITS += 1
                     return dict(value)
             else:
                 value = None
@@ -2515,6 +2536,7 @@ def snapshot(project: Path | str | None = None, plan: str | None = None,
             if flight is None:
                 flight = _INFLIGHT[key] = threading.Event()
                 generation = _GENERATION
+                _CACHE_MISSES += 1
                 break                       # эту сборку делаем сами
             stale = dict(value) if value is not None else None
         # Сборку делает кто-то другой. Панель прошлым снимком отвечает сразу: иначе одна
@@ -2523,6 +2545,8 @@ def snapshot(project: Path | str | None = None, plan: str | None = None,
         # --plans` соседнего проекта провисел двадцать минут. Агент и тесты ждут: им нужен
         # свежий ответ, а не прошлый.
         if stale is not None and max_age is not None:
+            with _CACHE_LOCK:
+                _CACHE_HITS += 1
             return stale
         flight.wait(timeout=BUILD_WAIT_SECONDS)
     try:
