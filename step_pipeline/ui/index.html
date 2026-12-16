@@ -4051,6 +4051,9 @@ async function testNotify() {
 }
 
 function startEvents() {
+  // Скрытая вкладка поток не держит: его закроет visibilitychange, а любое действие,
+  // зовущее startEvents() в фоне, не должно открыть поток заново (план 25 S2).
+  if (document.hidden) return;
   // Поток зависит от проекта и плана: при их смене старый закрываем и открываем новый.
   if (stream) { stream.close(); stream = null; }
   const planAtOpen = currentPlan;
@@ -4580,6 +4583,7 @@ timer = setInterval(refresh, 30000);
 setInterval(tickTimes, 1000);
 document.addEventListener("visibilitychange", () => {
   clearInterval(timer);
+  if (document.hidden) { if (stream) { stream.close(); stream = null; } return; }
   if (!document.hidden) { flushPendingRender(); startEvents(); refresh(); timer = setInterval(refresh, 30000); }
 });
 </script>

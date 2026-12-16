@@ -356,6 +356,21 @@ python tools/panel_bench.py --root . --out docs/reports/2026-12-15_panel-baselin
 
 ## 8. Грабли, уже пойманные (не наступать снова)
 
+- **Поток SSE сам отпечаток не считает — один watcher на сервер — 15.12.2026 (план 25 S2).**
+  `_FingerprintWatcher` (`server.fingerprints`, поднимает `make_server`, останавливает
+  `close_server`) раз в `FINGERPRINT_WATCH_SECONDS = 1.0` считает `snap.fingerprint` по
+  активным ключам и будит подписчиков `Condition`-ом; соединение ждёт `wait(key, EVENTS_POLL)`
+  и сравнивает отпечаток ключа. Первый кадр и кадр изменения собираются с
+  `ttl=SNAPSHOT_MAX_AGE` (60 с), а не `ttl=None`: иначе reconnect EventSource пересобирал
+  снимок и запускал движок трижды; изменение источников кэш снимает отпечатком, а не сроком.
+  Перед кадром изменения `_await_snapshot_build` ждёт чужую сборку снимка: при занятой
+  сборке `snapshot(max_age=...)` отдаёт прошлую запись кэша (stale-while-revalidate), и кадр
+  терял изменение насовсем.
+  Поток живёт `EVENTS_MAX_SECONDS = 300`; `startEvents()` не открывает поток при
+  `document.hidden`, а `visibilitychange` на скрытой вкладке его закрывает (на возврате —
+  `flushPendingRender()` до `startEvents()`, 26-S1). Проверки —
+  `tests/test_ui_events_lifecycle.py` (T1–T5).
+
 - **Витрина `/api/metrics` — счётчики на процесс — 15.12.2026 (план 27 S1).** Модульные
   счётчики `snapshot` и `dispatcher` копятся с начала процесса (в тестах — приращения, не
   абсолют); поток `/api/events` исключён из замера длительности (иначе 25-секундный поток

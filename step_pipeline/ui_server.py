@@ -203,11 +203,17 @@ CSP = ("default-src 'none'; script-src 'self' 'unsafe-inline'; "
 # процесс метку подделает — от него защищает шаг 1-S7, здесь такой цели нет).
 PANEL_HEADER = "X-Pipeline-Panel"
 PANEL_HEADER_VALUE = "1"
-# Поток событий: опрос отпечатка, пинг и потолок жизни соединения. Короткая жизнь — это
-# норма: клиент (EventSource) переподключается сам, вечных держателей не заводим.
+# Поток событий: шаг ожидания сигнала watcher-а, пинг и потолок жизни соединения.
+# Пять минут — потолок (план 25 S2): дольше держать соединение незачем, переподключение —
+# забота EventSource, а первый кадр после него берётся из кэша снимка (SNAPSHOT_MAX_AGE),
+# так что reconnect не пересобирает снимок и не запускает движок.
 EVENTS_POLL = 0.5
 EVENTS_PING_SECONDS = 10
-EVENTS_MAX_SECONDS = 25
+EVENTS_MAX_SECONDS = 300
+# Секунд между тиками одного фонового watcher-а отпечатка на сервер (план 25 S2): он
+# считает отпечаток по каждому активному ключу раз в тик и будит подписчиков Condition-ом.
+# Соединение в простое отпечаток само не считает.
+FINGERPRINT_WATCH_SECONDS = 1.0
 # Секунд: не чаще одной пересборки снимка на поток событий. Цикл проверяет отпечаток раз в
 # `EVENTS_POLL` (0.5 с), а сборка стоит три запуска движка: на работающем конвейере источник
 # меняется чаще, чем успевает собраться снимок, и поток превращался в непрерывную очередь
@@ -216,12 +222,13 @@ EVENTS_MAX_SECONDS = 25
 # на ближайшем витке после паузы.
 EVENTS_MIN_BUILD = 3.0
 # Секунд: сколько живёт собранный снимок, если отпечаток источников не сходится. Страница
-# опрашивает сервер раз в 30 с, поток событий переподключается раз в 25 с — сборка (три
-# запуска движка, секунды) дороже, чем перерыв между вопросами, поэтому при прежних 2.5 с
-# каждый кадр и каждый опрос строили снимок заново, и панель стояла в очереди на замке
-# сборки. Изменение источников по-прежнему видно сразу: кэш снимает отпечаток, а не только
-# срок. Сроки в тексте («простой», время попытки) могут отставать на минуту — страница
-# тикает ими сама (`tickTimes`).
+# опрашивает сервер раз в 30 с, поток событий переподключается раз в 300 с (`EVENTS_MAX_SECONDS`)
+# — сборка (три запуска движка, секунды) дороже, чем перерыв между вопросами, поэтому при
+# прежних 2.5 с каждый кадр и каждый опрос строили снимок заново, и панель стояла в очереди на
+# замке сборки. Изменение источников по-прежнему видно сразу: кэш снимает отпечаток, а не
+# только срок. Первый кадр потока событий тоже берётся с этим сроком (план 25 S2), иначе
+# reconnect раз в 25 с пересобирал снимок и запускал движок трижды. Сроки в тексте («простой»,
+# время попытки) могут отставать на минуту — страница тикает ими сама (`tickTimes`).
 SNAPSHOT_MAX_AGE = 60.0
 # Витрина `/api/metrics` (план 27 S1): порог «медленного запроса», миллисекунды. Константа
 # модуля, а не ключ `pipeline.json`: значение отдаётся в ответе вместе со счётчиками.
@@ -2467,6 +2474,146 @@ def watch_pause(server, interval: float = PAUSE_WATCH) -> threading.Thread:
     return thread
 
 
+def _await_snapshot_build(plan: str | None, state: "State", timeout: float = 60.0) -> None:
+    """Дождаться чужой сборки снимка по ключу перед кадром изменения (план 25 S2).
+
+    `snap.snapshot(max_age=SNAPSHOT_MAX_AGE)` при сборке, начатой другим запросом (действие
+    панели строит снимок в ответе), отдаёт прошлую запись кэша — stale-while-revalidate.
+    Кадр изменения с прошлыми данными терял изменение насовсем: отпечаток ключа уже
+    совпадал с отправленным, и нового повода слать кадр не было (`test_tick_pushes_event_
+    with_new_card`, 16.12.2026). Ждём чужую сборку и только потом берём снимок: её
+    результат ляжет в кэш, и наш вызов получит свежие данные без лишней сборки.
+    """
+    inflight = getattr(snap, "_INFLIGHT", None)
+    lock = getattr(snap, "_CACHE_LOCK", None)
+    if inflight is None or lock is None:
+        return
+    key = (str(Path(state.project).resolve()), str(plan or ""), bool(state.preview),
+           str(state.board or ""))
+    deadline = time.monotonic() + timeout
+    while True:
+        with lock:
+            flight = inflight.get(key)
+        if flight is None:
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        flight.wait(min(remaining, 0.1))
+
+
+class _FingerprintWatcher:
+    """Один фоновый watcher отпечатка источников на сервер (план 25 S2).
+
+    Тик раз в `FINGERPRINT_WATCH_SECONDS` считает `snap.fingerprint` по каждому активному
+    ключу `(проект, план, предпросмотр, борда)` и будит подписчиков `Condition`-ом, если
+    отпечаток изменился. Соединения SSE в простое отпечаток сами не считают: ждут сигнала
+    и сравнивают выданный ключ со своим `stamp`. Подписка ленивая: поток
+    `pipeline-fingerprint` поднимается при первом подписчике и выходит, когда подписчиков
+    не осталось или watcher остановлен.
+    """
+
+    def __init__(self, closing, interval: float | None = None):
+        self._closing = closing
+        # `None` — интервал читается из `FINGERPRINT_WATCH_SECONDS` в момент ожидания,
+        # чтобы подмена модульной константы в тестах действовала.
+        self._interval = interval
+        self._cond = threading.Condition()
+        self._subs: dict[tuple, int] = {}
+        self._stamps: dict[tuple, tuple] = {}
+        self._thread: threading.Thread | None = None
+        self._stopped = False
+
+    def _interval_value(self) -> float:
+        return self._interval if self._interval is not None else FINGERPRINT_WATCH_SECONDS
+
+    def _stopping(self) -> bool:
+        return self._stopped or (self._closing is not None and self._closing.is_set())
+
+    @staticmethod
+    def _probe(key: tuple) -> tuple:
+        # Ключ: `(проект, план или "", предпросмотр, борда или "")`.
+        return snap.fingerprint(key[0], key[1] or None, key[2], key[3] or None)
+
+    def subscribe(self, key: tuple) -> tuple:
+        """Подписать ключ и вернуть текущий отпечаток (новый ключ — первый замер здесь)."""
+        with self._cond:
+            self._subs[key] = self._subs.get(key, 0) + 1
+            if key not in self._stamps:
+                try:
+                    self._stamps[key] = self._probe(key)
+                except Exception:                               # noqa: BLE001 — Д4
+                    self._stamps[key] = ()
+            stamp = self._stamps[key]
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(target=self._run, daemon=True,
+                                                name="pipeline-fingerprint")
+                self._thread.start()
+            self._cond.notify_all()
+            return stamp
+
+    def wait(self, key: tuple, timeout: float) -> tuple | None:
+        """Ждать сигнала не дольше `timeout`; вернуть отпечаток ключа или `None` — стоп."""
+        with self._cond:
+            if self._stopping():
+                return None
+            self._cond.wait(float(timeout))
+            if self._stopping():
+                return None
+            return self._stamps.get(key)
+
+    def unsubscribe(self, key: tuple) -> None:
+        """Снять подписчика; на нуле подписчиков разбудить поток — он выйдет и очистит карту."""
+        with self._cond:
+            count = self._subs.get(key, 0)
+            if count <= 1:
+                self._subs.pop(key, None)
+            else:
+                self._subs[key] = count - 1
+            self._cond.notify_all()
+
+    def stop(self) -> None:
+        """Остановить watcher и разбудить ожидающих (зовётся из `close_server`)."""
+        with self._cond:
+            self._stopped = True
+            self._cond.notify_all()
+            thread = self._thread
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+
+    def _finish_locked(self) -> None:
+        """Поток выходит: карта отпечатков очищается, следующая подписка снова мерит первый."""
+        self._stamps.clear()
+        self._thread = None
+        self._cond.notify_all()
+
+    def _run(self) -> None:
+        while True:
+            with self._cond:
+                if self._stopping() or not self._subs:
+                    self._finish_locked()
+                    return
+                self._cond.wait(self._interval_value())
+                if self._stopping() or not self._subs:
+                    self._finish_locked()
+                    return
+                keys = list(self._subs)
+            changed = False
+            for key in keys:
+                try:
+                    stamp = self._probe(key)
+                except Exception as exc:                       # noqa: BLE001 — Д4: файл исчез
+                    proj.debug_note("ui_watch", exc)
+                    continue
+                with self._cond:
+                    if key in self._subs and self._stamps.get(key) != stamp:
+                        self._stamps[key] = stamp
+                        changed = True
+            if changed:
+                with self._cond:
+                    self._cond.notify_all()
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "StepPipelineUI/1.0"
     state: State  # задаётся в serve()
@@ -2957,8 +3104,9 @@ class Handler(BaseHTTPRequestHandler):
                               ttl: float | None = SNAPSHOT_MAX_AGE) -> bytes:
         """Снимок + версия UI: панель показывает, что именно ей отдал сервер.
 
-        *ttl* — срок жизни кэша для запроса. `None` — ждать свежий ответ (так делает поток
-        событий: кадр с изменением обязан нести изменённые данные, а не прошлые).
+        *ttl* — срок жизни кэша для запроса. `None` — ждать свежий ответ; поток событий так
+        больше не делает: он идёт с `ttl=SNAPSHOT_MAX_AGE`, а изменение источников кэш снимает
+        отпечатком (план 25 S2).
         """
         body = self._snapshot_body(plan, state, ttl=ttl)
         try:
@@ -3060,41 +3208,46 @@ class Handler(BaseHTTPRequestHandler):
         metrics = getattr(state, "metrics", None)
         if metrics is not None:
             metrics.sse_open()
+        watcher = getattr(self.server, "fingerprints", None)
+        if watcher is None:
+            watcher = _FingerprintWatcher(getattr(self.server, "closing", None))
+            setattr(self.server, "fingerprints", watcher)
+        key = (state.project, plan or "", bool(state.preview), state.board or "")
+        subscribed = False
         try:
-            stamp = snap.fingerprint(state.project, plan, state.preview,
-                                     state.board)
-            # Поток событий ждёт свежий снимок (`ttl=None`): кадр, отправленный как «изменение»,
-            # обязан нести изменённые данные. С прошлым снимком изменение терялось — поток
-            # запоминал отпечаток и больше не пересобирал (регресс 25.11.2026,
-            # `test_tick_pushes_event_with_new_card`).
-            body = self._snapshot_with_version(plan, state, ttl=None)
+            # Первый отпечаток ключа даёт подписка (Д3): изменение между подпиской и первым
+            # кадром не теряется, а в простое отпечаток считает только поток watcher-а.
+            stamp = watcher.subscribe(key)
+            subscribed = True
+            # Оба кадра — из кэша снимка с `SNAPSHOT_MAX_AGE`: reconnect в пределах срока не
+            # пересобирает снимок и не запускает движок, а изменение источников кэш снимает
+            # отпечатком (план 25 S2, C1).
+            body = self._snapshot_with_version(plan, state, ttl=SNAPSHOT_MAX_AGE)
             self._event_frame(body)
             self._deliver_frame(state, body)
             started = last_ping = last_build = time.monotonic()
             closing = getattr(self.server, "closing", None)
             while time.monotonic() - started < EVENTS_MAX_SECONDS:
-                # Закрытый сервер не держит поток: `close_server` ставит флаг, и ожидание
-                # выходит сразу. Без флага поток доживал свои EVENTS_MAX_SECONDS после остановки
-                # сервера и пересобирал снимок по чужому изменению файлов — запуски движка
-                # попадали в счётчики соседних тестов (F03 прогонов 14-S2).
-                if closing is not None:
-                    if closing.wait(EVENTS_POLL):
-                        break
-                else:
-                    time.sleep(EVENTS_POLL)
+                # Закрытый сервер не держит поток: `close_server` ставит флаг и останавливает
+                # watcher, `wait` возвращает None, и поток выходит сразу (F03 прогонов 14-S2).
+                current = watcher.wait(key, EVENTS_POLL)
+                if current is None:
+                    break
+                if closing is not None and closing.is_set():
+                    break
                 now = time.monotonic()
-                current = snap.fingerprint(state.project, plan, state.preview,
-                                           state.board)
                 if current != stamp:
                     # Пересборка — не чаще EVENTS_MIN_BUILD: отпечаток остаётся прежним,
                     # поэтому изменение не теряется и кадр уходит на следующем витке.
                     if now - last_build >= EVENTS_MIN_BUILD:
                         stamp = current
-                        body = self._snapshot_with_version(plan, state, ttl=None)
+                        _await_snapshot_build(plan, state)
+                        body = self._snapshot_with_version(plan, state, ttl=SNAPSHOT_MAX_AGE)
                         self._event_frame(body)
                         self._deliver_frame(state, body)
                         last_build = last_ping = now
-                elif now - last_ping >= EVENTS_PING_SECONDS:
+                # Пинг — отдельным условием, не `elif`: отложенная пересборка его не глушит.
+                if now - last_ping >= EVENTS_PING_SECONDS:
                     self.wfile.write(b": ping\n\n")
                     self.wfile.flush()
                     last_ping = now
@@ -3105,6 +3258,8 @@ class Handler(BaseHTTPRequestHandler):
             # сборки тоже глушим — поток просто закрывается, клиент переподключится.
             return
         finally:
+            if subscribed:
+                watcher.unsubscribe(key)
             if metrics is not None:
                 metrics.sse_close()
             self.close_connection = True
@@ -3961,6 +4116,9 @@ def make_server(project: Path, host: str = "127.0.0.1", port: int = 8770,
     # Флаг жизни сервера: длинные обработчики (поток событий) ждут его внутри цикла и
     # выходят сразу после `close_server`, а не доживают свой срок.
     setattr(server, "closing", threading.Event())
+    # Один watcher отпечатка на сервер (план 25 S2): подписчики SSE делят его тик, а не
+    # считают отпечаток каждый в своём соединении.
+    setattr(server, "fingerprints", _FingerprintWatcher(getattr(server, "closing", None)))
     return server
 
 
@@ -3974,6 +4132,9 @@ def close_server(server) -> None:
     closing = getattr(server, "closing", None)
     if closing is not None:
         closing.set()
+    watcher = getattr(server, "fingerprints", None)
+    if watcher is not None:
+        watcher.stop()
     server.shutdown()
     server.server_close()
 
