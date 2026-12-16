@@ -73,6 +73,7 @@
   button:disabled { opacity: .45; cursor: default; }
   main { padding: 16px 20px 28px; }
   .tabs { display: flex; gap: 8px; margin-bottom: 14px; }
+  #tabs-toggle { display: none; }
   .tab { background: transparent; border-color: transparent; color: var(--muted); }
   .tab.active { background: var(--panel); border-color: var(--accent); color: var(--accent); }
   .tab-panel { display: none; }
@@ -348,8 +349,34 @@
   .attempts summary { cursor: pointer; font-size: 11.5px; color: var(--accent); }
   .attempt { border-left: 2px solid var(--line); padding: 4px 8px; margin: 5px 0; }
   .attempt pre { max-height: 120px; margin: 4px 0 0; }
-  @media (max-width: 980px) { .cols { grid-template-columns: 1fr; } .flow { grid-template-columns: 1fr 1fr; }
-                              .ov-grid { grid-template-columns: 1fr 1fr; } }
+  /* Брейкпоинты 1200 / 900 / 600 (план 26 S3): прежний 980 заменён блоком 900. */
+  @media (max-width: 1200px) {
+    .ov-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  }
+  @media (max-width: 900px) {
+    .cols { grid-template-columns: 1fr; }
+    .flow { grid-template-columns: 1fr 1fr; }
+    .ov-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  /* Узкий экран (план 26 S3): навигация скроллится и сворачивается, таблицы — карточками,
+     touch-цели не меньше 44 px. */
+  @media (max-width: 600px) {
+    .cols, .flow, .ov-grid, .events-filters, .step-times { grid-template-columns: 1fr; }
+    .plan-card { grid-template-columns: 1fr; }
+    #tabs-toggle { display: inline-block; }
+    .tabs { overflow-x: auto; flex-wrap: nowrap; -webkit-overflow-scrolling: touch; }
+    .tab { flex: 0 0 auto; }
+    .tabs.collapsed { display: none; }
+    button, .tab, select, input:not([type=checkbox]) { min-height: 44px; }
+    table { display: block; }
+    thead { display: none; }
+    tr { display: block; margin-bottom: 10px; border: 1px solid var(--line); border-radius: 8px;
+         padding: 6px 8px; }
+    td { display: block; border-bottom: 0; padding: 2px 0; }
+    td::before { content: attr(data-label); display: block; font-size: 10.5px; color: var(--muted);
+                 text-transform: uppercase; letter-spacing: .05em; }
+    td:first-child { font-weight: 600; }
+  }
   /* Узкий экран (S8, D11): без горизонтального скролла страницы — таблицы скроллятся сами. */
   @media (max-width: 380px) {
     .cols, .flow, .ov-grid, .events-filters, .step-times { grid-template-columns: 1fr; }
@@ -358,6 +385,10 @@
     table { display: block; overflow-x: auto; }
     pre { max-height: 180px; overflow-x: auto; }
     .row { flex-wrap: wrap; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation: none !important; transition: none !important;
+                             scroll-behavior: auto !important; }
   }
 </style>
 <script>
@@ -404,24 +435,25 @@
 </header>
 
 <main>
-  <nav class="tabs" role="tablist" aria-label="Разделы панели">
-    <button class="tab active" data-tab="overview" id="tab-btn-overview" role="tab"
+  <button type="button" id="tabs-toggle" aria-controls="tabs-nav" aria-expanded="true">Разделы</button>
+  <nav class="tabs" id="tabs-nav" role="tablist" aria-label="Разделы панели">
+    <button class="tab active" data-tab="overview" id="tab-btn-overview" role="tab" tabindex="0"
             aria-selected="true" aria-controls="tab-overview">Обзор</button>
-    <button class="tab" data-tab="novice" id="tab-btn-novice" role="tab"
+    <button class="tab" data-tab="novice" id="tab-btn-novice" role="tab" tabindex="-1"
             aria-selected="false" aria-controls="tab-novice">Наставник</button>
-    <button class="tab" data-tab="plans" id="tab-btn-plans" role="tab"
+    <button class="tab" data-tab="plans" id="tab-btn-plans" role="tab" tabindex="-1"
             aria-selected="false" aria-controls="tab-plans">Планы</button>
-    <button class="tab" data-tab="step" id="tab-btn-step" role="tab"
+    <button class="tab" data-tab="step" id="tab-btn-step" role="tab" tabindex="-1"
             aria-selected="false" aria-controls="tab-step">Шаг</button>
-    <button class="tab" data-tab="events" id="tab-btn-events" role="tab"
+    <button class="tab" data-tab="events" id="tab-btn-events" role="tab" tabindex="-1"
             aria-selected="false" aria-controls="tab-events">Лента</button>
-    <button class="tab" data-tab="checks" id="tab-btn-checks" role="tab"
+    <button class="tab" data-tab="checks" id="tab-btn-checks" role="tab" tabindex="-1"
             aria-selected="false" aria-controls="tab-checks">Проверки</button>
-    <button class="tab" data-tab="setup" id="tab-btn-setup" role="tab"
+    <button class="tab" data-tab="setup" id="tab-btn-setup" role="tab" tabindex="-1"
             aria-selected="false" aria-controls="tab-setup">Установка</button>
-    <button class="tab" data-tab="notify" id="tab-btn-notify" role="tab"
+    <button class="tab" data-tab="notify" id="tab-btn-notify" role="tab" tabindex="-1"
             aria-selected="false" aria-controls="tab-notify">Уведомления</button>
-    <button class="tab" data-tab="dispatcher" id="tab-btn-dispatcher" role="tab"
+    <button class="tab" data-tab="dispatcher" id="tab-btn-dispatcher" role="tab" tabindex="-1"
             aria-selected="false" aria-controls="tab-dispatcher">Диспетчер</button>
   </nav>
 
@@ -1461,6 +1493,7 @@ function renderProjects(data, current) {
                     aria-label="Отключить проект ${esc(p.name)}">✕</button></td>
       </tr>`;
     }).join("") + `</tbody></table>`;
+  labelTables(box);
 }
 
 // Вкладка «Планы» (план 6 S5): фильтры по проекту, состоянию и тексту строки.
@@ -2129,7 +2162,7 @@ async function openObserverReport(file) {
   } catch (err) {
     $("observer-dialog-text").textContent = "файл не открылся: " + err;
   }
-  dialog.showModal();
+  showDialog(dialog);
 }
 
 function drawEvents() {
@@ -2215,6 +2248,7 @@ function renderRunning(data) {
       <td class="mono">${idle}</td>
     </tr>`;
   }).join("") + '</tbody></table>';
+  labelTables(body);
 }
 
 // Вторая строка под числом кругов (13-S5, §4.5): причина и медиана — из снимка
@@ -2616,6 +2650,9 @@ function renderDispatcher(data) {
           + `<td class="step-actions">${acts}</td></tr>`;
       }).join("") + `</tbody></table>`
     : `<span class="muted">процессов нет: все карточки закрыты</span>`;
+  labelTables($("disp-problems"));
+  labelTables($("disp-profiles"));
+  labelTables($("disp-processes"));
 }
 
 async function dispAction(button) {
@@ -2710,6 +2747,7 @@ function renderNovice(data) {
       + "</tbody></table>"
     : `<div class="muted">${journal.exists ? "решений пока не было"
         : "журнала решений нет — приёмов не было"}</div>`;
+  labelTables($("novice-journal"));
 }
 
 function undoNovice() {
@@ -2723,12 +2761,22 @@ function undoNovice() {
 $("novice-undo").addEventListener("click", undoNovice);
 
 function showTab(name) {
+  let current = null;
   document.querySelectorAll(".tab").forEach((tab) => {
     const active = tab.dataset.tab === name;
     tab.classList.toggle("active", active);
     // aria-selected держим в согласии с классом: скринридер читает именно его (S8, D8).
     tab.setAttribute("aria-selected", active ? "true" : "false");
+    // Roving tabindex (план 26 S3): в порядке табуляции только активная вкладка.
+    tab.setAttribute("tabindex", active ? "0" : "-1");
+    if (active) current = tab;
   });
+  // На узком экране меню сворачивается: кнопка «Разделы» называет активную вкладку.
+  const toggler = $("tabs-toggle");
+  if (toggler) toggler.textContent = "Разделы: " + (current ? current.textContent : "");
+  if (current && current.scrollIntoView) {
+    current.scrollIntoView({block: "nearest", inline: "nearest"});
+  }
   document.querySelectorAll(".tab-panel").forEach((panel) => {
     panel.classList.toggle("active", panel.id === "tab-" + name);
   });
@@ -2741,6 +2789,31 @@ function showTab(name) {
     loadNotify();
   }
   if (name === "dispatcher") loadDispatcher();
+}
+
+function toggleTabs() {
+  const nav = $("tabs-nav");
+  const toggler = $("tabs-toggle");
+  if (!nav || !toggler) return;
+  const collapsed = nav.classList.toggle("collapsed");
+  toggler.setAttribute("aria-expanded", collapsed ? "false" : "true");
+}
+
+// Стрелки на вкладках (план 26 S3): переключают с переходом по кругу и переносят фокус.
+function tabsKeydown(event) {
+  const tabs = Array.from(document.querySelectorAll(".tab"));
+  const index = tabs.indexOf(event.target);
+  if (index < 0) return;
+  let next = -1;
+  if (event.key === "ArrowRight") next = (index + 1) % tabs.length;
+  else if (event.key === "ArrowLeft") next = (index - 1 + tabs.length) % tabs.length;
+  else if (event.key === "Home") next = 0;
+  else if (event.key === "End") next = tabs.length - 1;
+  if (next < 0) return;
+  event.preventDefault();
+  const target = tabs[next];
+  target.focus();
+  showTab(target.dataset.tab);
 }
 
 function fillStepPicker() {
@@ -3442,7 +3515,7 @@ function showQuestionDialog(rows) {
   if (key === questionsShown) return;
   questionsShown = key;
   renderQuestions(rows);
-  if (!dialog.open) dialog.showModal();
+  showDialog(dialog);
 }
 
 // ── частичный рендер секций (план 26 S1) ──
@@ -3462,6 +3535,23 @@ function sectionHash(text) {
 
 const sectionHashes = Object.create(null);
 
+// Таблицы-карточки (план 26 S3): подпись столбца каждой ячейке кладётся из текста шапки,
+// иначе на ширине до 600 px карточка не говорит, чьё это значение. Повторный вызов идемпотентен.
+function labelTables(root) {
+  const scope = root || document;
+  scope.querySelectorAll("table").forEach((table) => {
+    const heads = Array.from(table.querySelectorAll("thead th")).map((cell) => cell.textContent.trim());
+    if (!heads.length) return;
+    table.querySelectorAll("tbody tr").forEach((row) => {
+      Array.from(row.children).forEach((cell, index) => {
+        if (cell.tagName !== "TD") return;
+        const label = heads[index] || "";
+        if (label) cell.setAttribute("data-label", label);
+      });
+    });
+  });
+}
+
 function paintSection(id, html) {
   const node = $(id);
   if (!node) return false;
@@ -3472,6 +3562,7 @@ function paintSection(id, html) {
   node.innerHTML = next;
   sectionHashes[id] = hash;
   restoreSectionState(node, state);
+  labelTables(node);
   return true;
 }
 
@@ -4103,6 +4194,7 @@ function renderNotify(data) {
       <div class="detail">${esc(row.text || "")}</div></li>`).join("")
     || '<li class="muted">доставок ещё не было</li>';
   drawNotifyEvents();
+  labelTables($("notify-projects"));
 }
 
 async function loadNotify() {
@@ -4576,6 +4668,52 @@ bindPlanActionsFor($("ov-closed-rows"));
 bindActionDelegation();
 $("close-hotkeys").onclick = () => $("hotkeys-help").close();
 applyTheme(currentTheme());   // подпись кнопки — по фактической теме
+$("tabs-toggle").onclick = toggleTabs;
+$("tabs-nav").addEventListener("keydown", tabsKeydown);
+
+// Диалоги (план 26 S3): фокус не выходит за пределы открытого <dialog> и возвращается
+// на кнопку-открыватель. Открытие — только через showDialog, он и запоминает `_opener`.
+function focusableIn(dialog) {
+  const selector = 'button:not([disabled]), [href], input:not([disabled]), '
+    + 'select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  return Array.from(dialog.querySelectorAll(selector)).filter((node) =>
+    node.offsetParent !== null || node.getClientRects().length > 0);
+}
+
+function trapFocus(event) {
+  if (event.key !== "Tab") return;
+  const dialog = document.querySelector("dialog[open]");
+  if (!dialog) return;
+  const items = focusableIn(dialog);
+  if (!items.length) { event.preventDefault(); return; }
+  const first = items[0];
+  const last = items[items.length - 1];
+  const active = document.activeElement;
+  const inside = dialog.contains(active);
+  if (event.shiftKey) {
+    if (!inside || active === first) { event.preventDefault(); last.focus(); }
+  } else if (!inside || active === last) {
+    event.preventDefault();
+    first.focus();
+  }
+}
+
+function showDialog(dialog) {
+  if (!dialog || dialog.open) return;
+  const opener = document.activeElement;
+  if (opener && typeof opener.focus === "function") dialog._opener = opener;
+  dialog.showModal();
+}
+
+function restoreDialogFocus(dialog) {
+  const opener = dialog._opener;
+  dialog._opener = null;
+  if (opener && opener.isConnected) opener.focus();
+}
+
+document.querySelectorAll("dialog").forEach((dialog) => {
+  dialog.addEventListener("close", () => restoreDialogFocus(dialog));
+});
 
 // Один обработчик на всю страницу (D8): клавиши не срабатывают внутри полей ввода.
 document.addEventListener("keydown", (event) => {
@@ -4584,6 +4722,7 @@ document.addEventListener("keydown", (event) => {
   const typing = tag === "input" || tag === "textarea" || tag === "select"
                  || Boolean(node && node.isContentEditable);
   const modal = document.querySelector("dialog[open]");
+  if (modal) trapFocus(event);
   if (event.key === "Escape") {
     if (modal) { modal.close(); return; }
     if (typing && node.blur) node.blur();
@@ -4592,7 +4731,7 @@ document.addEventListener("keydown", (event) => {
   if (typing || event.ctrlKey || event.metaKey || event.altKey) return;
   if (event.key === "?") {
     event.preventDefault();
-    if (!modal) $("hotkeys-help").showModal();
+    if (!modal) showDialog($("hotkeys-help"));
     return;
   }
   // Пока открыт диалог, действия «под» ним не запускаются (D8).
@@ -4644,7 +4783,7 @@ $("btn-resume").onclick = () => act("resume");
 // действие текущим проектом.
 $("btn-pause-all").onclick = togglePauseAll;
 $("autostart").onchange = (event) => toggleAutostart(event.target.checked);
-$("btn-settings").onclick = () => { $("settings").showModal(); loadConfigForm(); };
+$("btn-settings").onclick = () => { showDialog($("settings")); loadConfigForm(); };
 $("close-settings").onclick = () => $("settings").close();
 // Любая правка поля обнуляет проверку: сохранён будет ровно тот дифф, что видели.
 $("form-config").addEventListener("input", () => {

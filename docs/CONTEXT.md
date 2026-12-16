@@ -356,6 +356,15 @@ python tools/panel_bench.py --root . --out docs/reports/2026-12-15_panel-baselin
 
 ## 8. Грабли, уже пойманные (не наступать снова)
 
+- **Адаптивность и клавиатура панели — 16.12.2026 (план 26 S3).** Брейкпоинты 1200/900/600,
+  старый 980 заменён, 380 сохранён последним (его держит `test_index_responsive_380_markup`);
+  таблицы на 600 — карточки: `data-label` ставит `labelTables` после `paintSection` и после
+  прямых `innerHTML`-записей таблиц (`renderProjects`, `renderRunning`, `renderDispatcher`,
+  `renderNovice`, `renderNotify`), иначе карточка без подписи столбца; вкладки — roving
+  `tabindex` и стрелки `tabsKeydown`; диалог открывается только через `showDialog` (запоминает
+  `_opener`) и держит фокус `trapFocus`; `prefers-reduced-motion` снимает transition/animation
+  и плавный скролл.
+
 - **Поток SSE сам отпечаток не считает — один watcher на сервер — 15.12.2026 (план 25 S2).**
   `_FingerprintWatcher` (`server.fingerprints`, поднимает `make_server`, останавливает
   `close_server`) раз в `FINGERPRINT_WATCH_SECONDS = 1.0` считает `snap.fingerprint` по
