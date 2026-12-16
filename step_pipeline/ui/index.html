@@ -2865,6 +2865,9 @@ async function loadStep() {
     return;
   }
   renderStep(data);
+  // Три таблицы экрана шага пишутся прямым `innerHTML` (`renderTimes`), а не `paintSection`:
+  // подписи столбцов доводим после полной отрисовки шага (план 26 S3, C3).
+  labelTables($("tab-step"));
 }
 
 // Экран шага обновляется сам (0.33): отчёты, карточки и вопросы меняет тик, а не выбор
@@ -2951,6 +2954,10 @@ function renderTimes(data) {
   $("step-roles").innerHTML = roleRows(data.step_roles);
   $("plan-roles").innerHTML = roleRows(data.roles);
   $("plan-roles-title").textContent = `Этапы по ролям за план ${data.plan || "—"}`;
+  // Три таблицы пишутся прямым `innerHTML`, мимо `paintSection`: метки столбцов — здесь.
+  labelTables($("step-stages"));
+  labelTables($("step-roles"));
+  labelTables($("plan-roles"));
 }
 
 function renderStepProgress(data) {
@@ -3539,7 +3546,15 @@ const sectionHashes = Object.create(null);
 // иначе на ширине до 600 px карточка не говорит, чьё это значение. Повторный вызов идемпотентен.
 function labelTables(root) {
   const scope = root || document;
-  scope.querySelectorAll("table").forEach((table) => {
+  // Корнем бывает сама таблица или её часть (`tbody`/`tr`): `#roles-rows` и `#steps`
+  // приходят из `paintSection` как `<tbody>`, а `querySelectorAll("table")` внутри него пуст.
+  const tables = new Set(scope.querySelectorAll ? scope.querySelectorAll("table") : []);
+  if (scope.tagName === "TABLE") tables.add(scope);
+  else if (scope.closest) {
+    const owner = scope.closest("table");
+    if (owner) tables.add(owner);
+  }
+  tables.forEach((table) => {
     const heads = Array.from(table.querySelectorAll("thead th")).map((cell) => cell.textContent.trim());
     if (!heads.length) return;
     table.querySelectorAll("tbody tr").forEach((row) => {

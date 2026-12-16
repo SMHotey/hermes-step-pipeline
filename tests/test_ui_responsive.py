@@ -89,10 +89,16 @@ def test_tables_become_cards_with_data_label():
     assert 'setAttribute("data-label"' in label or "dataset.label" in label
     assert "thead" in label
     assert "tbody" in label
+    # Корень-`tbody`/`tr`/сама `table`: подпись доходит до своей таблицы (F1).
+    assert 'closest("table")' in label
+    assert 'tagName === "TABLE"' in label
     for name in ("paintSection", "renderProjects", "renderRunning", "renderDispatcher",
-                 "renderNovice", "renderNotify"):
+                 "renderNovice", "renderNotify", "renderTimes", "loadStep"):
         body = block(html, f"function {name}(", "\n}\n")
         assert "labelTables(" in body, name
+    render_times = block(html, "function renderTimes(", "\n}\n")
+    for table_id in ("step-stages", "step-roles", "plan-roles"):
+        assert f'labelTables($("{table_id}"))' in render_times, table_id
     narrow = media(html, "@media (max-width: 600px)")
     assert "thead" in narrow
     assert "display: none" in narrow
