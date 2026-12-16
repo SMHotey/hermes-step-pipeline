@@ -2530,8 +2530,7 @@ def snapshot(project: Path | str | None = None, plan: str | None = None,
             if cached is not None:
                 built, cached_stamp, value = cached
                 if cached_stamp == stamp and time.monotonic() - built <= limit:
-                    with _CACHE_LOCK:
-                        _CACHE_HITS += 1
+                    _CACHE_HITS += 1
                     return dict(value)
             else:
                 value = None

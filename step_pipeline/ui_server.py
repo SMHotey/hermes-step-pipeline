@@ -5,6 +5,8 @@
     GET  /                 одностраничный интерфейс (ui/index.html)
     GET  /api/snapshot     JSON состояния: планы, шаги, карточки, журнал, решение
                            (отдаёт ETag и 304 при неизменённом снимке)
+    GET  /api/metrics      витрина работы панели: латентность маршрутов, кэши, запуски
+                           движка, SSE-клиенты, задания, медленные запросы; только localhost
     GET  /api/events       поток событий (Server-Sent Events): снимок сразу и на изменение
     GET  /api/step         экран шага: контракт из плана, постановка, отчёт ревью,
                            `git show` коммита шага, карточки шага (?plan=<N>&id=<S>)
@@ -2592,6 +2594,10 @@ class Handler(BaseHTTPRequestHandler):
     # Реестр проектов (S6) задаётся в make_server: записи реестра и их состояния.
     registry: list[dict] = []
     states: dict[str, State] = {}
+    # Замок общего словаря состояний (план 27 S1, F2): `_state_of` дописывает в него из
+    # потока запроса, обход делается по снимку под этим замком. В `make_server` — свой
+    # замок на сервер, чтобы тесты не делили один.
+    states_lock: Any = threading.Lock()
     # Аргументы сборки реестра (S8, D4): без них пересборка после add/remove невозможна.
     _base_project: Path | None = None
     _extra_projects: list[str | Path] = []
@@ -2689,14 +2695,15 @@ class Handler(BaseHTTPRequestHandler):
     # ── реестр проектов: выбор адресата (план 3 S6) ──
     def _state_of(self, row: dict) -> State:
         """Состояние проекта реестра: создаётся при первом обращении (D6)."""
-        state = self.states.get(row["id"])
-        if state is None:
-            state = State(row["root"], preview=self.state.preview, board=self.state.board,
-                          project_id=row["id"], name=row["name"])
-            state.port = getattr(self.state, "port", 0)
-            state.metrics = self.state.metrics
-            self.states[row["id"]] = state
-            row["state"] = state
+        with self.states_lock:
+            state = self.states.get(row["id"])
+            if state is None:
+                state = State(row["root"], preview=self.state.preview, board=self.state.board,
+                              project_id=row["id"], name=row["name"])
+                state.port = getattr(self.state, "port", 0)
+                state.metrics = self.state.metrics
+                self.states[row["id"]] = state
+        row["state"] = state
         return state
 
     def _choose_project(self, raw: Any) -> State | None:
@@ -3004,7 +3011,8 @@ class Handler(BaseHTTPRequestHandler):
         base = self._base_project or self.state.project
         rows = _registry_rows(base, self._extra_projects)
         for row in rows:
-            state = self.states.get(row["id"])
+            with self.states_lock:
+                state = self.states.get(row["id"])
             if state is not None:
                 row["state"] = state
         self.registry[:] = rows
@@ -3390,7 +3398,9 @@ class Handler(BaseHTTPRequestHandler):
         """
         active = total = 0
         seen: list[State] = [self.state]
-        for state in self.states.values():
+        with self.states_lock:
+            others = list(self.states.values())
+        for state in others:
             if state is not self.state:
                 seen.append(state)
         for state in seen:
@@ -3446,6 +3456,7 @@ class Handler(BaseHTTPRequestHandler):
             state.metrics.cache("step", hit=True)
             self._json(200, cached[1])
             return
+        state.metrics.cache("step", hit=False)
         try:
             data = snap.step_detail(state.project, plan_id, step_id,
                                     limit=limit, board=state.board)
@@ -3455,7 +3466,6 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:                                # noqa: BLE001
             self._json(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
             return
-        state.metrics.cache("step", hit=False)
         if not (data.get("contract") or {}).get("found"):
             self._json(404, {"ok": False,
                              "error": (data.get("contract") or {}).get("error")
@@ -3841,7 +3851,9 @@ class Handler(BaseHTTPRequestHandler):
         # Экран шага не отдаёт состояние «до» действия (план 27 S1): TTL-кэш шага
         # сбрасывается тем же жестом, что и кэш снимка.
         self.state.step_cache.clear()
-        for other in self.states.values():
+        with self.states_lock:
+            others = list(self.states.values())
+        for other in others:
             other.step_cache.clear()
         # 409 — жест паузы уже идёт: это не кривой ввод, а занятость фоновой работы.
         code = 200 if result.get("ok") else (409 if result.get("busy") else 400)
@@ -4131,6 +4143,7 @@ def make_server(project: Path, host: str = "127.0.0.1", port: int = 8770,
     rows[0]["state"] = state
     handler = type("BoundHandler", (Handler,),
                    {"state": state, "registry": rows, "states": {state.id: state},
+                    "states_lock": threading.Lock(),
                     "_base_project": rows[0]["root"],
                     "_extra_projects": list(extra_projects or [])})
     server = ThreadingHTTPServer((host, port), handler)
