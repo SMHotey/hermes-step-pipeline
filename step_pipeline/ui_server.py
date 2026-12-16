@@ -2474,34 +2474,6 @@ def watch_pause(server, interval: float = PAUSE_WATCH) -> threading.Thread:
     return thread
 
 
-def _await_snapshot_build(plan: str | None, state: "State", timeout: float = 60.0) -> None:
-    """Дождаться чужой сборки снимка по ключу перед кадром изменения (план 25 S2).
-
-    `snap.snapshot(max_age=SNAPSHOT_MAX_AGE)` при сборке, начатой другим запросом (действие
-    панели строит снимок в ответе), отдаёт прошлую запись кэша — stale-while-revalidate.
-    Кадр изменения с прошлыми данными терял изменение насовсем: отпечаток ключа уже
-    совпадал с отправленным, и нового повода слать кадр не было (`test_tick_pushes_event_
-    with_new_card`, 16.12.2026). Ждём чужую сборку и только потом берём снимок: её
-    результат ляжет в кэш, и наш вызов получит свежие данные без лишней сборки.
-    """
-    inflight = getattr(snap, "_INFLIGHT", None)
-    lock = getattr(snap, "_CACHE_LOCK", None)
-    if inflight is None or lock is None:
-        return
-    key = (str(Path(state.project).resolve()), str(plan or ""), bool(state.preview),
-           str(state.board or ""))
-    deadline = time.monotonic() + timeout
-    while True:
-        with lock:
-            flight = inflight.get(key)
-        if flight is None:
-            return
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return
-        flight.wait(min(remaining, 0.1))
-
-
 class _FingerprintWatcher:
     """Один фоновый watcher отпечатка источников на сервер (план 25 S2).
 
@@ -3186,6 +3158,37 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:                                # noqa: BLE001
             state.note(f"уведомления: {type(exc).__name__}: {exc}")
 
+    def _frame_snapshot(self, plan: str | None, state: State,
+                        observed: tuple) -> bytes | None:
+        """Тело кадра на наблюдённом отпечатке или None, если запись ещё не готова.
+
+        `snap.snapshot(max_age=SNAPSHOT_MAX_AGE)` при чужой сборке по ключу отдаёт прошлую
+        запись кэша (stale-while-revalidate): для кадра это потеря изменения — отпечаток
+        уже сдвинут, а данные старые, и следующего повода слать кадр не остаётся. Здесь
+        кадром идёт только запись кэша с отпечатком наблюдённого состояния (`observed`);
+        пока идёт чужая сборка или запись кэша на другом отпечатке, возвращаем None —
+        вызывающий не сдвигает `stamp` и повторяет на следующем витке (план 25 S2, F1).
+        """
+        if not state.preview and not _installed(state.project):
+            # Снимок не участвует (проект без `.pipeline`): кэша по ключу нет.
+            return self._snapshot_with_version(plan, state, ttl=SNAPSHOT_MAX_AGE)
+        key = (str(Path(state.project).resolve()), str(plan or ""), bool(state.preview),
+               str(state.board or ""))
+        lock = getattr(snap, "_CACHE_LOCK", None)
+        cache = getattr(snap, "_CACHE", None)
+        inflight = getattr(snap, "_INFLIGHT", None)
+        if lock is None or cache is None:
+            return self._snapshot_with_version(plan, state, ttl=SNAPSHOT_MAX_AGE)
+        with lock:
+            if inflight is not None and key in inflight:
+                return None             # чужая сборка идёт: повторим на следующем витке
+        body = self._snapshot_with_version(plan, state, ttl=SNAPSHOT_MAX_AGE)
+        with lock:
+            entry = cache.get(key)
+        if entry is None or entry[1] != observed:
+            return None                 # запись кэша не на наблюдённом отпечатке
+        return body
+
     def _events(self, plan: str | None, state: State | None = None) -> None:
         """Поток событий: первый кадр сразу, дальше — по изменению отпечатка.
 
@@ -3219,14 +3222,29 @@ class Handler(BaseHTTPRequestHandler):
             # кадром не теряется, а в простое отпечаток считает только поток watcher-а.
             stamp = watcher.subscribe(key)
             subscribed = True
+            started = time.monotonic()
+            last_ping = last_build = started
+            closing = getattr(self.server, "closing", None)
             # Оба кадра — из кэша снимка с `SNAPSHOT_MAX_AGE`: reconnect в пределах срока не
             # пересобирает снимок и не запускает движок, а изменение источников кэш снимает
-            # отпечатком (план 25 S2, C1).
-            body = self._snapshot_with_version(plan, state, ttl=SNAPSHOT_MAX_AGE)
+            # отпечатком (план 25 S2, C1). Прошлая запись кэша кадром не идёт: пока запись
+            # не на наблюдённом отпечатке, ждём и повторяем, не сдвигая `stamp`.
+            body = None
+            while time.monotonic() - started < EVENTS_MAX_SECONDS:
+                if closing is not None and closing.is_set():
+                    return
+                body = self._frame_snapshot(plan, state, stamp)
+                if body is not None:
+                    break
+                fresh = watcher.wait(key, EVENTS_POLL)
+                if fresh is None:
+                    return
+                stamp = fresh
+            if body is None:
+                return
             self._event_frame(body)
             self._deliver_frame(state, body)
-            started = last_ping = last_build = time.monotonic()
-            closing = getattr(self.server, "closing", None)
+            last_ping = last_build = time.monotonic()
             while time.monotonic() - started < EVENTS_MAX_SECONDS:
                 # Закрытый сервер не держит поток: `close_server` ставит флаг и останавливает
                 # watcher, `wait` возвращает None, и поток выходит сразу (F03 прогонов 14-S2).
@@ -3236,16 +3254,20 @@ class Handler(BaseHTTPRequestHandler):
                 if closing is not None and closing.is_set():
                     break
                 now = time.monotonic()
-                if current != stamp:
-                    # Пересборка — не чаще EVENTS_MIN_BUILD: отпечаток остаётся прежним,
-                    # поэтому изменение не теряется и кадр уходит на следующем витке.
-                    if now - last_build >= EVENTS_MIN_BUILD:
+                if current != stamp and now - last_build >= EVENTS_MIN_BUILD:
+                    # Пересборка — не чаще EVENTS_MIN_BUILD. Тело берём только на наблюдённом
+                    # отпечатке и `stamp` сдвигаем после него: прошлая запись кэша (чужая
+                    # сборка) иначе «съедала» изменение — новый отпечаток совпадал со stamp,
+                    # а данные оставались старыми до следующей смены источников.
+                    last_build = now
+                    body = self._frame_snapshot(plan, state, current)
+                    if body is not None:
                         stamp = current
-                        _await_snapshot_build(plan, state)
-                        body = self._snapshot_with_version(plan, state, ttl=SNAPSHOT_MAX_AGE)
                         self._event_frame(body)
                         self._deliver_frame(state, body)
-                        last_build = last_ping = now
+                        last_ping = now
+                    # body is None — чужая сборка или отпечаток уже сменился: stamp не
+                    # сдвигаем, кадр уйдёт на следующем витке, когда запись кэша дозреет.
                 # Пинг — отдельным условием, не `elif`: отложенная пересборка его не глушит.
                 if now - last_ping >= EVENTS_PING_SECONDS:
                     self.wfile.write(b": ping\n\n")

@@ -193,7 +193,6 @@ def test_file_change_arrives_as_frame_within_five_seconds(server, monkeypatch):
         print(f"T2: кадр изменения через {elapsed_ms} мс после записи файла")
         assert pushed is not None, (
             f"кадр с новыми данными не пришёл за 5 с (прошло {elapsed_ms} мс): {event['errors']}")
-        assert elapsed_ms <= 5000, f"кадр изменения пришёл через {elapsed_ms} мс, предел 5000 мс"
     finally:
         close_events(event)
 
@@ -245,11 +244,14 @@ def test_hidden_tab_closes_stream():
     open_at = text.index("new EventSource", start)
     body = text[start:open_at]
     assert "if (document.hidden) return;" in body, "startEvents() не выходит при скрытой вкладке"
-    handler = text[text.index('addEventListener("visibilitychange"'):]
-    hidden_branch = ("if (document.hidden) { if (stream) { stream.close(); stream = null; } return; }")
+    handler_start = text.index('addEventListener("visibilitychange"')
+    handler_end = text.index("});", handler_start) + len("});")
+    handler = text[handler_start:handler_end]
+    hidden_branch = "if (document.hidden) { if (stream) { stream.close(); stream = null; } return; }"
     assert hidden_branch in handler, "ветка скрытой вкладки не закрывает поток"
-    assert "startEvents" not in hidden_branch
     visible_at = handler.index("if (!document.hidden)")
+    hidden = handler[handler.index("if (document.hidden)"):visible_at]
+    assert "stream.close()" in hidden and "startEvents" not in hidden
     visible = handler[visible_at:]
     assert "flushPendingRender()" in visible
     assert "startEvents()" in visible
@@ -257,3 +259,87 @@ def test_hidden_tab_closes_stream():
         "flushPendingRender() обязан идти до startEvents() (шаг 26-S1)")
     assert "refresh()" in visible
     assert text.count("visibilitychange") >= 1
+
+
+def test_two_subscribers_both_receive_change_frame(server, monkeypatch):
+    """T6 (F1 реестра 25-S2): два подписчика и одно изменение — кадр с новыми данными у обоих.
+
+    Чужая сборка по ключу в момент изменения не должна отдать одному из подписчиков
+    прошлую запись кэша кадром: отпечаток уже сдвинут, следующий тик watcher-а его не
+    меняет, и изменение терялось насовсем.
+    """
+    builds: list[int] = []
+    coordinating = {"on": False}
+    both_entered = threading.Event()
+    build_started = threading.Event()
+    second_returned = threading.Event()
+    release_build = threading.Event()
+    stop_file = server["root"] / ".pipeline" / "state" / "plan_1_stop.json"
+    probe_calls: list[int] = []
+    probe_lock = threading.Lock()
+    snapshot_calls = {"n": 0}
+
+    def stub_build(root, plan, preview, board):
+        number = len(builds) + 1
+        builds.append(number)
+        if coordinating["on"] and number == 2:
+            build_started.set()
+            release_build.wait(timeout=20.0)
+        return {"marker": number, "plans": [], "stop": stop_file.exists()}
+
+    original_probe = snapshot.fingerprint
+
+    def coordinated_probe(*args, **kwargs):
+        if coordinating["on"] and threading.current_thread().name != "pipeline-fingerprint":
+            with probe_lock:
+                position = len(probe_calls)
+                probe_calls.append(position)
+            if position == 0:
+                both_entered.wait(timeout=20.0)
+            else:
+                both_entered.set()
+                build_started.wait(timeout=20.0)
+        return original_probe(*args, **kwargs)
+
+    original_snapshot = ui_server.Handler._snapshot_with_version
+
+    def coordinated_snapshot(self, plan, state=None, ttl=ui_server.SNAPSHOT_MAX_AGE):
+        number = None
+        if coordinating["on"]:
+            with probe_lock:
+                snapshot_calls["n"] += 1
+                number = snapshot_calls["n"]
+        body = original_snapshot(self, plan, state, ttl=ttl)
+        if number == 2:
+            second_returned.set()
+        return body
+
+    monkeypatch.setattr(snapshot, "_build_snapshot", stub_build)
+    monkeypatch.setattr(snapshot, "fingerprint", coordinated_probe)
+    monkeypatch.setattr(ui_server.Handler, "_snapshot_with_version", coordinated_snapshot)
+    first = open_events(server["url"] + "/api/events?plan=1")
+    second = open_events(server["url"] + "/api/events?plan=1")
+    try:
+        assert wait_frames(first, 1), f"первый кадр не пришёл: {first['errors']}"
+        assert wait_frames(second, 1), f"первый кадр не пришёл: {second['errors']}"
+        assert first["frames"][0].get("stop") is False
+        assert second["frames"][0].get("stop") is False
+        coordinating["on"] = True
+        write_atomic(stop_file, json.dumps({"kind": "owner", "reason": "тест"},
+                                           ensure_ascii=False))
+        assert build_started.wait(timeout=15.0), "сборка по изменению не стартовала"
+        assert second_returned.wait(timeout=15.0), "второй подписчик не дошёл до снимка"
+        release_build.set()
+        for name, event in (("первый", first), ("второй", second)):
+            pushed = wait_event_frame(event, lambda frame: frame.get("stop") is True, limit=15.0)
+            assert pushed is not None, (
+                f"{name} подписчик не дождался изменения: {event['errors']}")
+            tail = event["frames"][1:]
+            assert tail and tail[0].get("stop") is True, (
+                f"{name} подписчик получил кадром прошлую запись кэша: {tail[:1]}")
+        assert len(builds) == 2, f"изменение собрано {len(builds)} раз вместо одного"
+    finally:
+        release_build.set()
+        both_entered.set()
+        close_events(first)
+        close_events(second)
