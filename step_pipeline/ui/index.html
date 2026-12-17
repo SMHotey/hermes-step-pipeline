@@ -769,10 +769,7 @@
               <div id="step-findings"></div>
               <div class="clip" id="step-findings-note"></div>
               <!-- Реестр находок шага (план 26 S4): строки, статус и кнопка «Закрыть фактом». -->
-              <div id="step-findings-registry">
-                <div id="step-findings-rows" class="muted">—</div>
-                <div class="clip" id="step-findings-registry-note"></div>
-              </div>
+              <div id="step-findings-registry"></div>
               <pre id="step-review-text">—</pre>
               <div class="clip" id="step-review-note"></div>
             </div>
@@ -4046,7 +4043,7 @@ function renderAttention(data) {
   const items = at.items || [];
   let html;
   if (at.available === false) {
-    html = `<span class="muted">${esc(at.note || "нет данных")}</span>`;
+    html = `<span class="muted">${esc(at.note || "блок внимания недоступен")}</span>`;
   } else if (!items.length) {
     html = `<span class="muted">требует внимания ничего</span>`;
   } else {

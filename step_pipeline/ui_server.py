@@ -2969,8 +2969,8 @@ def attention_block(rows: list[dict]) -> dict:
                 else f"проектов в реестре: {len(simple)}, требует внимания ничего")
     else:
         note = "нет данных: диспетчер недоступен (" + dispatcher_error + ")"
-    return {"available": dispatcher_ok, "items": items, "total": len(items),
-            "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"), "note": note}
+    # Времени в теле снимка нет: per-request метка ломает ETag/304 (план 26 S4, F1).
+    return {"available": dispatcher_ok, "items": items, "total": len(items), "note": note}
 
 
 def _step_findings_view(root: Path, cfg: dict, plan_id: str, step_id: str) -> dict:
@@ -3653,7 +3653,6 @@ class Handler(BaseHTTPRequestHandler):
                 for row in self.registry])
         except Exception as exc:                                # noqa: BLE001
             data["attention"] = {"available": False, "items": [], "total": 0,
-                                 "generated_at": "",
                                  "note": f"нет данных: {type(exc).__name__}: {exc}"}
         data["ok"] = True
         return _json_bytes(data)
