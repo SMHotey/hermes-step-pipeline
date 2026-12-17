@@ -29,7 +29,7 @@
                            заголовок X-Pipeline-Panel; токен уходит в .env профиля
                            и обратно в браузер не возвращается
     POST /api/action       действия: tick, stop, resume, hold, unhold, answer,
-                           pause_all, resume_all, autostart,
+                           close_finding, pause_all, resume_all, autostart,
                            preview_config, save_config, revert_config,
                            save_telegram, test_telegram, novice_undo
     POST /api/plan-mode    режим планировщика: {"on": true|false}, заголовок X-Pipeline-Panel
@@ -77,8 +77,10 @@
 """
 from __future__ import annotations
 
+import contextlib
 import difflib
 import hashlib
+import io
 import json
 import os
 import re
@@ -99,6 +101,7 @@ try:
     from . import brief
     from . import dispatcher as disp
     from . import doctor
+    from . import findings_view
     from . import novice
     from . import panel_pause
     from . import plan_accept
@@ -116,6 +119,7 @@ except ImportError:  # pragma: no cover
     import brief  # type: ignore
     import dispatcher as disp  # type: ignore
     import doctor  # type: ignore
+    import findings_view  # type: ignore
     import novice  # type: ignore
     import panel_pause  # type: ignore
     import plan_accept  # type: ignore
@@ -175,6 +179,13 @@ RUNTIME_KEYS = ("step", "review", "prompt")
 # тестом паритета — как шаблон окон паузы выше.
 RISK_GATE_MODES = ("spec", "hold")
 PROMPT_REVIEW_MODES = ("auto", "always", "never")
+# Остальные ключи конфига (план 26 S4): шаблон ключа маршрута и режим доверия — зеркала
+# движка (`engine/config.py::ROUTING_KEY_RE`, `::TRUST_CHECK_MODES`), стерегутся паритетом.
+ROUTING_KEY_RE = re.compile(r"[a-z][a-z0-9_-]{1,30}")
+TRUST_CHECK_MODES = ("warn", "enforce")
+# Ключи владельца: их правка из панели — жест владельца, сохранение только с `confirm: true`
+# (AGENTS.md, границы; допущение 2 плана 26).
+OWNER_KEYS = ("driven_plans", "profiles")
 # Белые списки потолков попытки (`engine/config.py::BUDGET_ROLES`, `::BUDGET_FIELDS`):
 # роли и поля те же и в том же порядке, расхождение ловит тот же тест.
 BUDGET_ROLES = ("step", "review", "prompt")
@@ -903,6 +914,52 @@ def _merged_block(cfg: dict, key: str) -> dict:
     return dict(old) if isinstance(old, dict) else {}
 
 
+def _unknown_error(prefix: str, value: dict, allowed: tuple[str, ...]) -> str:
+    """Отказ про неизвестные поля блока: имя ключа и список допустимых (план 26 S4)."""
+    unknown = sorted(str(name) for name in value if name not in allowed)
+    if not unknown:
+        return ""
+    return f"{prefix}: неизвестные поля {unknown}, допустимы {sorted(allowed)}"
+
+
+def _factor_value(raw: object) -> float | None:
+    """Множитель `runtime_guard.factor`: число строго больше 1.0, не `bool`."""
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        value = float(raw)
+    elif isinstance(raw, str):
+        try:
+            value = float(raw.strip().replace(",", "."))
+        except ValueError:
+            return None
+    else:
+        return None
+    if not (1.0 < value < float("inf")):
+        return None
+    return value
+
+
+# Допустимые поля блоков конфига (план 26 S4): те же наборы, что разбирает движок
+# (`engine/config.py::DEFAULTS` и их разборы `::_plan_growth`, `::_step_runs`, `::_tools`,
+# `::_runtime_guard`). Дублируются рядом с правилами, чтобы отказ называл поля.
+GROWTH_FIELDS = ("chars_per_finding", "enforce", "percent")
+TOOLS_FIELDS = ("stall_repeats", "stall_seconds")
+GUARD_FIELDS = ("enabled", "escalations", "factor")
+RUNS_FIELDS = ("budget", "path", "timeout")
+SKILLS_LIST_FIELDS = ("step", "review", "prompt")
+NOTIFY_FIELDS = ("enabled", "token_env", "chat_env", "prefix", "watchdog_hours", "digest_at",
+                 "answer_timeout", "commands", "dialog", "stop_age_minutes", "repeat_minutes",
+                 "blocked_age_minutes")
+NOTIFY_COMMANDS_FIELDS = ("enabled", "wait")
+NOTIFY_DIALOG_FIELDS = ("enabled", "max_turns", "run_budget", "timeout",
+                        "session_max_messages", "session_max_tokens", "tokens_per_char",
+                        "toolsets")
+NOTIFY_DIALOG_INTS = ("max_turns", "run_budget", "timeout", "session_max_messages",
+                      "session_max_tokens")
+NOTIFY_MINUTE_FIELDS = ("stop_age_minutes", "repeat_minutes", "blocked_age_minutes")
+
+
 def _validate_patch(cfg: dict, patch: dict, root: Path) -> tuple[dict, list[str], list[str]]:
     """Кандидат конфигурации под патч формы: (словарь, ошибки, заметки) (D1, §6.1).
 
@@ -1021,34 +1078,356 @@ def _validate_patch(cfg: dict, patch: dict, root: Path) -> tuple[dict, list[str]
             if parsed and not enabled:
                 notes.append("интервалы заданы, но пауза выключена — тики идут круглосуточно")
         elif key == "notify":
-            # Ожидание ответа на вопрос шага: панель правит один ключ канала, остальные
-            # (`token_env`, `chat_env`, `prefix`, `enabled`) остаются как были — иначе правка
-            # одного числа стёрла бы настройки бота.
+            # Уведомления и ответ на вопрос шага (план 26 S4): судятся все поля движка,
+            # вложенные блоки `commands`/`dialog` сливаются по полям со старыми, чужие
+            # поля верхнего уровня — отказ с именем ключа.
             if not isinstance(value, dict):
                 errors.append('notify: нужен объект вида {"answer_timeout": 3600}')
                 continue
-            old = candidate.get("notify")
-            merged = dict(old) if isinstance(old, dict) else {}
+            unknown = _unknown_error("notify", value, NOTIFY_FIELDS)
+            if unknown:
+                errors.append(unknown)
+                continue
+            merged = _merged_block(candidate, "notify")
             bad = False
             for name, raw in value.items():
-                if name != "answer_timeout":
+                if name == "answer_timeout":
+                    try:
+                        seconds = int(float(raw if raw is not None else ""))
+                    except (TypeError, ValueError):
+                        errors.append("notify.answer_timeout: секунды числом (0 — автовыбора нет)")
+                        bad = True
+                        continue
+                    if seconds < 0:
+                        errors.append("notify.answer_timeout: ноль или больше")
+                        bad = True
+                        continue
+                    merged[name] = seconds
+                    if seconds == 0:
+                        notes.append("автовыбор рекомендации выключен — вопрос ждёт ответа человека")
+                elif name == "enabled":
+                    if not isinstance(raw, bool):
+                        errors.append("notify.enabled: true или false (JSON)")
+                        bad = True
+                        continue
                     merged[name] = raw
-                    continue
-                try:
-                    seconds = int(float(raw if raw is not None else ""))
-                except (TypeError, ValueError):
-                    errors.append("notify.answer_timeout: секунды числом (0 — автовыбора нет)")
-                    bad = True
-                    continue
-                if seconds < 0:
-                    errors.append("notify.answer_timeout: ноль или больше")
-                    bad = True
-                    continue
-                merged[name] = seconds
-                if seconds == 0:
-                    notes.append("автовыбор рекомендации выключен — вопрос ждёт ответа человека")
+                elif name in ("token_env", "chat_env"):
+                    if not isinstance(raw, str) or not raw.strip():
+                        errors.append(f"notify.{name}: непустая строка")
+                        bad = True
+                        continue
+                    merged[name] = raw.strip()
+                elif name == "prefix":
+                    if not isinstance(raw, str):
+                        errors.append("notify.prefix: строка")
+                        bad = True
+                        continue
+                    merged[name] = raw
+                elif name == "watchdog_hours":
+                    number = _int_value(raw, 1)
+                    if number is None:
+                        errors.append("notify.watchdog_hours: целое ≥ 1")
+                        bad = True
+                        continue
+                    merged[name] = number
+                elif name == "digest_at":
+                    text = str(raw if raw is not None else "").strip()
+                    if not PAUSE_TIME_RE.match(text):
+                        errors.append("notify.digest_at: ожидается время ЧЧ:ММ (например, 09:00)")
+                        bad = True
+                        continue
+                    merged[name] = text
+                elif name in NOTIFY_MINUTE_FIELDS:
+                    number = _int_value(raw, 1)
+                    if number is None:
+                        errors.append(f"notify.{name}: целое ≥ 1")
+                        bad = True
+                        continue
+                    merged[name] = number
+                elif name == "commands":
+                    if not isinstance(raw, dict):
+                        errors.append('notify.commands: нужен объект вида {"enabled": true, "wait": 0}')
+                        bad = True
+                        continue
+                    unknown = _unknown_error("notify.commands", raw, NOTIFY_COMMANDS_FIELDS)
+                    if unknown:
+                        errors.append(unknown)
+                        bad = True
+                        continue
+                    old = merged.get("commands")
+                    block = dict(old) if isinstance(old, dict) else {}
+                    for field, item in raw.items():
+                        if field == "enabled":
+                            if not isinstance(item, bool):
+                                errors.append("notify.commands.enabled: true или false (JSON)")
+                                bad = True
+                                continue
+                            block[field] = item
+                        else:
+                            number = _int_value(item, 0)
+                            if number is None:
+                                errors.append("notify.commands.wait: целое ≥ 0")
+                                bad = True
+                                continue
+                            block[field] = number
+                    if not bad:
+                        merged["commands"] = block
+                elif name == "dialog":
+                    if not isinstance(raw, dict):
+                        errors.append('notify.dialog: нужен объект вида {"enabled": true}')
+                        bad = True
+                        continue
+                    unknown = _unknown_error("notify.dialog", raw, NOTIFY_DIALOG_FIELDS)
+                    if unknown:
+                        errors.append(unknown)
+                        bad = True
+                        continue
+                    old = merged.get("dialog")
+                    block = dict(old) if isinstance(old, dict) else {}
+                    for field, item in raw.items():
+                        if field == "enabled":
+                            if not isinstance(item, bool):
+                                errors.append("notify.dialog.enabled: true или false (JSON)")
+                                bad = True
+                                continue
+                            block[field] = item
+                        elif field in NOTIFY_DIALOG_INTS:
+                            number = _int_value(item, 1)
+                            if number is None:
+                                errors.append(f"notify.dialog.{field}: целое ≥ 1")
+                                bad = True
+                                continue
+                            block[field] = number
+                        elif field == "tokens_per_char":
+                            factor = None
+                            if not isinstance(item, bool) and isinstance(item, (int, float, str)):
+                                try:
+                                    factor = (float(item) if isinstance(item, (int, float))
+                                              else float(item.strip().replace(",", ".")))
+                                except ValueError:
+                                    factor = None
+                            if factor is None or not (0 < factor < float("inf")):
+                                errors.append("notify.dialog.tokens_per_char: число больше 0")
+                                bad = True
+                                continue
+                            block[field] = factor
+                        else:  # toolsets
+                            if not isinstance(item, str) or not item.strip():
+                                errors.append("notify.dialog.toolsets: непустая строка")
+                                bad = True
+                                continue
+                            block[field] = item.strip()
+                    if not bad:
+                        merged["dialog"] = block
             if not bad:
                 candidate["notify"] = merged
+        elif key == "routing":
+            # Маршрут «предметка → профиль» (план 26 S4): замена целиком, чтобы правило
+            # можно было снять, только прислав карту без него. Правила — как у движка
+            # (`engine/config.py::routing_map`).
+            if not isinstance(value, dict):
+                errors.append('routing: нужен объект вида {"ключ": "профиль"}')
+                continue
+            routes: dict[str, str] = {}
+            bad = False
+            for name, raw in value.items():
+                item = str(name).strip()
+                if not ROUTING_KEY_RE.fullmatch(item):
+                    errors.append(f"routing: ключ {item!r} не подходит под шаблон "
+                                  "[a-z][a-z0-9_-]{1,30}")
+                    bad = True
+                    continue
+                if not isinstance(raw, str) or not raw.strip():
+                    errors.append(f"routing.{item}: значение — непустая строка")
+                    bad = True
+                    continue
+                routes[item] = raw.strip()
+            if not bad:
+                candidate["routing"] = routes
+        elif key == "skills":
+            # Навыки ролей и режим доверия: блок сливается по полям, списки — строго
+            # списки непустых строк (`engine/config.py::load`, `::TRUST_CHECK_MODES`).
+            if not isinstance(value, dict):
+                errors.append('skills: нужен объект вида {"step": ["pipeline-next-step"]}')
+                continue
+            merged = _merged_block(candidate, "skills")
+            bad = False
+            for name, raw in value.items():
+                if name in SKILLS_LIST_FIELDS:
+                    if not isinstance(raw, list) or not all(
+                            isinstance(item, str) and item.strip() for item in raw):
+                        errors.append(f"skills.{name}: список непустых строк")
+                        bad = True
+                        continue
+                    merged[name] = [item.strip() for item in raw]
+                elif name == "trust_check":
+                    mode = _mode_value(raw, TRUST_CHECK_MODES)
+                    if mode is None:
+                        errors.append("skills.trust_check: неизвестный режим "
+                                      f"{str(raw)!r} — допустимо warn | enforce")
+                        bad = True
+                        continue
+                    merged[name] = mode
+                else:
+                    merged[name] = raw
+            if not bad:
+                candidate["skills"] = merged
+        elif key == "profiles":
+            # Профили ролей — owner-ключ (подтверждение в `act_save_config`), блок
+            # сливается по полям: правка одной роли не стирает соседние.
+            if not isinstance(value, dict):
+                errors.append('profiles: нужен объект вида {"driver": "default"}')
+                continue
+            merged = _merged_block(candidate, "profiles")
+            bad = False
+            for name, raw in value.items():
+                if not isinstance(raw, str) or not raw.strip():
+                    errors.append(f"profiles.{name}: непустая строка")
+                    bad = True
+                    continue
+                merged[str(name)] = raw.strip()
+            if not bad:
+                candidate["profiles"] = merged
+        elif key == "max_plan_growth":
+            if not isinstance(value, dict):
+                errors.append('max_plan_growth: нужен объект вида {"percent": 10}')
+                continue
+            unknown = _unknown_error("max_plan_growth", value, GROWTH_FIELDS)
+            if unknown:
+                errors.append(unknown)
+                continue
+            merged = _merged_block(candidate, "max_plan_growth")
+            bad = False
+            for name, raw in value.items():
+                if name == "enforce":
+                    if not isinstance(raw, bool):
+                        errors.append("max_plan_growth.enforce: true или false (JSON)")
+                        bad = True
+                        continue
+                    merged[name] = raw
+                else:
+                    number = _int_value(raw, 0)
+                    if number is None:
+                        errors.append(f"max_plan_growth.{name}: целое ≥ 0")
+                        bad = True
+                        continue
+                    merged[name] = number
+            if not bad:
+                candidate["max_plan_growth"] = merged
+        elif key == "tools":
+            if not isinstance(value, dict):
+                errors.append('tools: нужен объект вида {"stall_seconds": 300}')
+                continue
+            unknown = _unknown_error("tools", value, TOOLS_FIELDS)
+            if unknown:
+                errors.append(unknown)
+                continue
+            merged = _merged_block(candidate, "tools")
+            bad = False
+            for name, raw in value.items():
+                number = _int_value(raw, 1)
+                if number is None:
+                    errors.append(f"tools.{name}: целое ≥ 1")
+                    bad = True
+                    continue
+                merged[name] = number
+            if not bad:
+                candidate["tools"] = merged
+        elif key == "runtime_guard":
+            if not isinstance(value, dict):
+                errors.append('runtime_guard: нужен объект вида {"enabled": true}')
+                continue
+            unknown = _unknown_error("runtime_guard", value, GUARD_FIELDS)
+            if unknown:
+                errors.append(unknown)
+                continue
+            merged = _merged_block(candidate, "runtime_guard")
+            bad = False
+            for name, raw in value.items():
+                if name == "enabled":
+                    if not isinstance(raw, bool):
+                        errors.append("runtime_guard.enabled: true или false (JSON)")
+                        bad = True
+                        continue
+                    merged[name] = raw
+                elif name == "escalations":
+                    number = _int_value(raw, 0)
+                    if number is None:
+                        errors.append("runtime_guard.escalations: целое ≥ 0")
+                        bad = True
+                        continue
+                    merged[name] = number
+                else:
+                    factor = _factor_value(raw)
+                    if factor is None:
+                        errors.append("runtime_guard.factor: число больше 1.0")
+                        bad = True
+                        continue
+                    merged[name] = factor
+            if not bad:
+                candidate["runtime_guard"] = merged
+        elif key == "step_runs":
+            if not isinstance(value, dict):
+                errors.append('step_runs: нужен объект вида {"timeout": 120}')
+                continue
+            unknown = _unknown_error("step_runs", value, RUNS_FIELDS)
+            if unknown:
+                errors.append(unknown)
+                continue
+            merged = _merged_block(candidate, "step_runs")
+            bad = False
+            for name, raw in value.items():
+                if name == "path":
+                    mode = str(raw if raw is not None else "").strip().lower()
+                    if mode not in ("venv", "off"):
+                        errors.append(f"step_runs.path: допустимо venv | off (получено: {raw!r})")
+                        bad = True
+                        continue
+                    merged[name] = mode
+                elif name == "budget" and raw is None:
+                    merged[name] = None
+                else:
+                    number = _int_value(raw, 1)
+                    if number is None:
+                        errors.append(f"step_runs.{name}: целое ≥ 1")
+                        bad = True
+                        continue
+                    merged[name] = number
+            if not bad:
+                candidate["step_runs"] = merged
+        elif key == "plans":
+            # `plans.legacy`: движок это правило не валидирует вовсе
+            # (`engine/plan_lint.py::_legacy_plans` молча выключает его при мусоре), панель
+            # строже — осознанное исключение из «теми же правилами, что у движка» (Д3).
+            if not isinstance(value, dict):
+                errors.append('plans: нужен объект вида {"legacy": ["1", "2"]}')
+                continue
+            merged = _merged_block(candidate, "plans")
+            bad = False
+            if "legacy" in value:
+                raw = value["legacy"]
+                legacy: list[str] = []
+                if not isinstance(raw, list):
+                    errors.append('plans.legacy: список номеров планов (например, ["1", "2"])')
+                    bad = True
+                else:
+                    for item in raw:
+                        if isinstance(item, bool):
+                            bad = True
+                            break
+                        if isinstance(item, int) and item >= 0:
+                            legacy.append(str(item))
+                        elif isinstance(item, str) and item.strip().isdigit():
+                            legacy.append(item.strip())
+                        else:
+                            bad = True
+                            break
+                    if bad:
+                        errors.append('plans.legacy: список номеров планов (например, ["1", "2"])')
+                if not bad:
+                    merged["legacy"] = legacy
+            if not bad:
+                candidate["plans"] = merged
         elif key == "paths":
             if not isinstance(value, dict):
                 errors.append("paths: нужен объект вида {\"plans\": \"docs/plans\"}")
@@ -1206,8 +1585,9 @@ def _validate_patch(cfg: dict, patch: dict, root: Path) -> tuple[dict, list[str]
                 else:
                     candidate.pop("budgets", None)
         else:
-            # Судятся только перечисленные выше ключи: остальное (profiles, skills,
-            # tools, runtime_guard, one_step_per_repo, ...) панель не судит и не теряет (D1).
+            # Судятся только перечисленные выше ключи: остальное (one_step_per_repo,
+            # queue_wait_limit, rollout, pause, novice и прочее, чего форма не шлёт) панель
+            # не судит и не теряет (D1).
             candidate[key] = value
     if "project" not in patch and not str(cfg.get("project") or "").strip():
         notes.append("project не задан ни в файле, ни в патче")
@@ -1240,6 +1620,15 @@ def _config_diff(current_text: str, content: str) -> str:
     return "".join(lines[:CONFIG_DIFF_LINES]) + f"\nдифф обрезан: всего {len(lines)} строк\n"
 
 
+def _owner_changed(cfg: dict, candidate: dict) -> list[str]:
+    """Изменённые owner-ключи (план 26 S4): сравнение значений, а не наличия в патче.
+
+    Неизменённый `profiles`, присланный формой вместе с бейджем борды, подтверждения не
+    требует, а изменённый — требует при любом виде патча (Д1).
+    """
+    return [key for key in OWNER_KEYS if candidate.get(key) != cfg.get(key)]
+
+
 def act_preview_config(state: State, payload: dict) -> dict:
     """Предпросмотр правки: дифф и точный текст файла после сохранения, без записи.
 
@@ -1257,11 +1646,17 @@ def act_preview_config(state: State, payload: dict) -> dict:
         return {"ok": False, "error": "\n".join(errors)}
     content = json.dumps(candidate, ensure_ascii=False, indent=2) + "\n"
     diff = _config_diff(raw.decode("utf-8"), content)
+    # Owner-ключи (план 26 S4, Д1): предпросмотр называет их в ответе и заметкой, а
+    # сохранение без явного `confirm: true` откажет (409).
+    owner = _owner_changed(cfg, candidate)
+    if owner:
+        notes.append("решение владельца: изменённые owner-ключи — сохранение только с "
+                     "confirm: true")
     # Версия файла на момент проверки: сохранение сверит её с файлом и откажет, если
     # между проверкой и записью файл правили (чужое сохранение, `config --set`, владелец
     # руками). Иначе форма молча затирала бы правку, которой не видела (§3.5 анализа).
     return {"ok": True, "changed": list(patch), "diff": diff, "content": content,
-            "notes": notes, "base_sha256": _config_sha(raw)}
+            "notes": notes, "owner": owner, "base_sha256": _config_sha(raw)}
 
 
 def act_save_config(state: State, payload: dict) -> dict:
@@ -1297,6 +1692,15 @@ def act_save_config(state: State, payload: dict) -> dict:
         if errors:
             return {"ok": False, "error": "\n".join(errors)}
         content = json.dumps(candidate, ensure_ascii=False, indent=2) + "\n"
+        # Owner-ключи (план 26 S4, Д1): проверка после валидации и расчёта диффа, но строго
+        # до записи — без `confirm: true` файл остаётся нетронутым, а ответ несёт 409,
+        # список ключей и дифф. `confirm` — только настоящий JSON-bool.
+        owner = _owner_changed(cfg, candidate)
+        if owner and payload.get("confirm") is not True:
+            return {"ok": False, "confirm_required": True, "owner_keys": owner,
+                    "error": f"решение владельца: подтвердите изменение {', '.join(owner)} — "
+                             "дифф ниже, пришлите confirm: true",
+                    "diff": _config_diff(current_bytes.decode("utf-8"), content)}
         new_bytes = _as_written(content).encode("utf-8")
         backup = _backup_path(root)
         if new_bytes == current_bytes:
@@ -1568,6 +1972,38 @@ def act_update(state: State, payload: dict) -> dict:
     return result
 
 
+def act_close_finding(state: State, payload: dict) -> dict:
+    """Закрыть находку шага фактом из панели (план 26 S4, Д5).
+
+    Факт обязателен и проверяется до вызова движка: пустой факт — отказ 400. Движок
+    (`plan_accept.close_step_finding`) печатает итог в stdout/stderr, а не возвращает
+    словарь, поэтому вывод перехватывается, а код возврата 2 становится отказом 400.
+    """
+    plan = str(payload.get("plan") or "").strip()
+    step = str(payload.get("step") or "").strip().upper()
+    finding = str(payload.get("finding") or "").strip().upper()
+    fact = " ".join(str(payload.get("fact") or "").split())
+    status = str(payload.get("status") or "закрыто").strip().lower()
+    if not fact:
+        return {"ok": False, "error": "факт обязателен: пустой факт закрытия запрещён"}
+    if not plan.isdecimal() or not step or not finding:
+        return {"ok": False, "error": "нужны поля plan (номер), step (например, S4) и "
+                                      "finding (например, F1)"}
+    if status not in ("закрыто", "принято"):
+        return {"ok": False, "error": "статус вне словаря: допустимо закрыто | принято"}
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        rc = plan_accept.close_step_finding(state.project, f"{plan}-{step}", finding, fact,
+                                            status=status)
+    text = err.getvalue().strip() or out.getvalue().strip()
+    if rc != 0:
+        return {"ok": False, "error": text or "движок отклонил закрытие находки"}
+    root = Path(state.project)
+    cfg = proj.read_config(root)
+    return {"ok": True, "findings": _step_findings_view(root, cfg, plan, step),
+            "message": text or f"находка {finding} закрыта ({status})"}
+
+
 ACTIONS = {
     "tick": act_tick,
     "dispatcher": act_dispatcher,
@@ -1583,6 +2019,7 @@ ACTIONS = {
     "preview_config": act_preview_config,
     "save_config": act_save_config,
     "revert_config": act_revert_config,
+    "close_finding": act_close_finding,
     "save_telegram": act_save_telegram,
     "test_telegram": act_test_telegram,
     "novice_undo": act_novice_undo,
@@ -2476,6 +2913,80 @@ def watch_pause(server, interval: float = PAUSE_WATCH) -> threading.Thread:
     return thread
 
 
+def attention_block(rows: list[dict]) -> dict:
+    """«Требует внимания» по всем проектам реестра (план 26 S4, Д7).
+
+    Источник первый — `problems` диспетчера (`disp.build`, его же 15-секундный кэш:
+    своего кэша и второго сканера нет). Второй — стопы `health.json` проектов: стоп,
+    который диспетчер уже показал строкой `kind == "stop"`, второй раз не дублируется.
+    Сбой диспетчера не роняет снимок: `available: false` и заметка «нет данных».
+    """
+    simple = [{"id": row.get("id"), "name": row.get("name"), "root": str(row.get("root") or ".")}
+              for row in rows or []]
+    items: list[dict] = []
+    dispatcher_ok = True
+    dispatcher_error = ""
+    try:
+        problems = disp.build(simple).get("problems") or []
+    except Exception as exc:                                # noqa: BLE001
+        dispatcher_ok = False
+        dispatcher_error = f"{type(exc).__name__}: {exc}"
+        problems = []
+    for row in problems:
+        item = dict(row)
+        item["card"] = str(row.get("address") or "") if row.get("kind") == "card" else ""
+        if not item.get("project_name"):
+            item["project_name"] = item.get("project") or ""
+        items.append(item)
+    for row in simple:
+        root = Path(row["root"])
+        try:
+            raw = (proj.state_dir(root) / snap.HEALTH_FILE).read_text(encoding="utf-8")
+            payload = json.loads(raw)
+        except (OSError, ValueError):
+            continue
+        stops = payload.get("stops") if isinstance(payload, dict) else None
+        if not isinstance(stops, list):
+            continue
+        for stop in stops:
+            if not isinstance(stop, dict) or not stop.get("plan"):
+                continue
+            plan_id = str(stop.get("plan"))
+            duplicate = any(str(item.get("project")) == str(row["id"])
+                            and item.get("kind") == "stop"
+                            and str(item.get("address") or "") == plan_id for item in items)
+            if duplicate:
+                continue
+            items.append({
+                "project": row["id"], "project_name": row["name"], "kind": "health",
+                "severity": "high" if str(stop.get("kind") or "") == "incident" else "normal",
+                "code": str(stop.get("code") or ""),
+                "text": str(stop.get("reason") or f"стоп плана {plan_id}"),
+                "address": plan_id, "at": str(stop.get("at") or ""), "actions": [], "card": "",
+            })
+    if dispatcher_ok:
+        note = (f"проектов в реестре: {len(simple)}, строк: {len(items)}" if items
+                else f"проектов в реестре: {len(simple)}, требует внимания ничего")
+    else:
+        note = "нет данных: диспетчер недоступен (" + dispatcher_error + ")"
+    return {"available": dispatcher_ok, "items": items, "total": len(items),
+            "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"), "note": note}
+
+
+def _step_findings_view(root: Path, cfg: dict, plan_id: str, step_id: str) -> dict:
+    """Реестр находок шага для панели: тем же разбором `findings_view.load` (Д4).
+
+    Шапка шага без колонки «Шаг», поэтому `row.step` пустое — это норма. Фраза
+    `findings_view` про реестр плана для шага заменяется своей.
+    """
+    rel = str((cfg.get("paths") or {}).get("reviews") or "docs/reviews")
+    path = Path(root) / rel / f"step-{plan_id}-{str(step_id).strip().upper()}-findings.md"
+    view = findings_view.load(path)
+    if not view.get("exists"):
+        view["note"] = "реестра находок шага нет"
+    return view
+
+
 class _FingerprintWatcher:
     """Один фоновый watcher отпечатка источников на сервер (план 25 S2).
 
@@ -3134,6 +3645,16 @@ class Handler(BaseHTTPRequestHandler):
         # События внимания (S10): считаются по уже собранному снимку — движок здесь
         # не запускается второй раз (D6), а отметки доставки в тело не попадают (D5).
         data["notify"] = notify_feed(state, plan, data=data)
+        # «Требует внимания» по всем проектам реестра (план 26 S4, Д7): сбой внимания
+        # снимок не роняет — блок остаётся с `available: false` и заметкой.
+        try:
+            data["attention"] = attention_block([
+                {"id": row["id"], "name": row["name"], "root": str(row["root"])}
+                for row in self.registry])
+        except Exception as exc:                                # noqa: BLE001
+            data["attention"] = {"available": False, "items": [], "total": 0,
+                                 "generated_at": "",
+                                 "note": f"нет данных: {type(exc).__name__}: {exc}"}
         data["ok"] = True
         return _json_bytes(data)
 
@@ -3471,6 +3992,16 @@ class Handler(BaseHTTPRequestHandler):
                              "error": (data.get("contract") or {}).get("error")
                              or f"шаг {step_id} не найден в плане {plan_id}"})
             return
+        # Реестр находок шага (план 26 S4, Д4): собирается поверх ответа снимка, без правки
+        # `snapshot.py`; ошибка чтения реестра шаг не роняет.
+        try:
+            cfg_view = proj.read_config(Path(state.project))
+            data["step_findings"] = _step_findings_view(Path(state.project), cfg_view,
+                                                        plan_id, step_id)
+        except Exception:                                       # noqa: BLE001
+            data["step_findings"] = {
+                "exists": False, "path": "", "rows": [], "open": 0, "blocking": 0,
+                "closed": 0, "shown": 0, "total": 0, "note": "реестр находок шага не прочитан"}
         state.step_cache[key] = (time.monotonic(), data)
         self._json(200, data)
 
@@ -3807,8 +4338,14 @@ class Handler(BaseHTTPRequestHandler):
         if payload is None:
             return
         # Отказ предпросмотра не зависит от проекта (D10): сначала «только чтение»,
-        # потом выбор проекта и проверка установки.
+        # потом выбор проекта и проверка установки. Закрытие находки пишет на диск,
+        # поэтому в предпросмотре — 403 (план 26 S4, Д5); прочие действия — прежний 400.
         if getattr(self.state, "preview", False):
+            preview_action = str(payload.get("action") or "").strip()
+            if preview_action == "close_finding":
+                self._json(403, {"ok": False, "error": "предпросмотр только читает: "
+                                                       "закрытие находки недоступно"})
+                return
             self._json(400, {"ok": False, "error": "режим предпросмотра: действия выключены — "
                                                    "поставь конвейер (hermes pipeline setup)"})
             return
@@ -3855,8 +4392,10 @@ class Handler(BaseHTTPRequestHandler):
             others = list(self.states.values())
         for other in others:
             other.step_cache.clear()
-        # 409 — жест паузы уже идёт: это не кривой ввод, а занятость фоновой работы.
-        code = 200 if result.get("ok") else (409 if result.get("busy") else 400)
+        # 409 — занятость фоновой работы или подтверждение owner-ключа (план 26 S4, Д1):
+        # это не кривой ввод, а решение владельца «покажите дифф и подтвердите».
+        code = 200 if result.get("ok") else (
+            409 if result.get("busy") or result.get("confirm_required") else 400)
         self._json(code, result)
 
     def _post_rollout_plugin(self) -> None:

@@ -357,7 +357,7 @@ def test_answer_in_preview_is_refused(tmp_path: Path, hermes_stub: Path):
 def test_save_config(server):
     status, data = post(server["url"], {"action": "save_config", "config": {
         "board": "newboard", "driven_plans": "1,2", "require_prompt": False,
-        "runtimes": {"step": "5h"}}})
+        "runtimes": {"step": "5h"}}, "confirm": True})
     assert status == 200 and data["ok"]
     cfg = json.loads((server["root"] / "pipeline.json").read_text(encoding="utf-8"))
     assert cfg["board"] == "newboard"

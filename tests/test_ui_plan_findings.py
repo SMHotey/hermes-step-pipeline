@@ -64,3 +64,17 @@ def test_empty_registry_shows_note_not_silence():
     """Нет реестра — подпись; пустой блок читался бы как «находок нет»."""
     body = block(page(), "function planFindingsHtml(", "function renderPlanReview(")
     assert "pf.note" in body
+
+
+def test_step_findings_block_has_close_fact_button():
+    """Реестр находок шага (план 26 S4): блок, кнопка «Закрыть фактом» и диалог факта."""
+    html = page()
+    for needle in ('id="step-findings-registry"', 'id="finding-dialog"', 'id="finding-fact"',
+                   'id="finding-status"', "Закрыть фактом", 'data-action="finding-close"',
+                   'action: "close_finding"', "stepFindingsHtml(", "step_findings",
+                   "window.__preview"):
+        assert needle in html, needle
+    step = block(html, "function renderStep(", "\n}\n")
+    assert "stepFindingsHtml(data.step_findings" in step
+    findings = block(html, "function stepFindingsHtml(", "function planFindingsHtml(")
+    assert "finding-close" in findings and "preview" in findings

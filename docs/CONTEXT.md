@@ -938,6 +938,20 @@ python tools/panel_bench.py --root . --out docs/reports/2026-12-15_panel-baselin
   `local-…`); журнал не читается — `worker=skipped`, скан не падает; починки нет (`healable`
   False), вид уходит владельцу; при мёртвом heartbeat остаётся `card_stuck`.
 
+- **Панель сама правит `pipeline.json` и закрывает находки шага — 16.12.2026 (план 26 S4).**
+  Правила движка для `routing`/`skills`/`profiles`/`max_plan_growth`/`tools`/`runtime_guard`/
+  `step_runs`/`plans.legacy`/`notify` продублированы в `ui_server._validate_patch` и держатся
+  паритетом констант (`ROUTING_KEY_RE`, `TRUST_CHECK_MODES`, `OWNER_KEYS`) в
+  `tests/test_ui_control_extra.py` (T1); owner-ключи `driven_plans`/`profiles` сохраняются
+  только с `confirm: true` (иначе 409, список ключей и дифф, файл не тронут — T2); `close_finding`
+  зовёт `plan_accept.close_step_finding`, который печатает итог, поэтому вывод перехватывается,
+  пустой факт — 400, в предпросмотре — 403 (T3/T4); `step_findings` и `attention` собираются
+  `ui_server.py` поверх `snap.snapshot`/`snap.step_detail` без правки `snapshot.py`;
+  `sortPlansTab` объявлена вне блока `filterPlansTab` (там нельзя `classList`); дифф коммита —
+  `diffHtml` с `diff-add`/`diff-del`, ссылки на карточки — `#dispatcher?card=…` из
+  `profiles[].current`, форма шлёт только изменённое и JSON-ошибку `ключ: не JSON — …`.
+  §8 документа `docs/CONTEXT.md` дополнен этим пунктом.
+
 ## 9. Что осталось
 
 - **План 22 закрывается выпуском `0.54.1`** (шаг S4 — документация и раскатка — на приёмке

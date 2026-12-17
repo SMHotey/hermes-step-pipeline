@@ -247,6 +247,16 @@
   #config-diff .add { color: var(--ok); }
   #config-diff .del { color: var(--bad); }
   #config-diff .plain { color: var(--muted); }
+  /* Дифф коммита (план 26 S4): построчная подсветка своими классами, без библиотек. */
+  .diff-line { display: block; }
+  .diff-add { color: var(--ok); }
+  .diff-del { color: var(--bad); }
+  .diff-hunk { color: var(--muted); }
+  .diff-plain { color: var(--muted); }
+  .disp-card-current { outline: 1px solid var(--warn); background: rgba(255, 190, 0, 0.12); }
+  .disp-card-link { margin-right: 6px; }
+  #config-owner { margin: 6px 0 0; color: var(--warn); font-size: 12.5px; }
+  #config-owner:empty { display: none; }
   #config-notes { margin: 6px 0 0; padding-left: 20px; color: var(--warn); font-size: 12.5px; }
   #config-notes li { list-style: disc; }
   #config-error { color: var(--bad); font-size: 12.5px; white-space: pre-wrap; margin: 8px 0 0; }
@@ -531,6 +541,12 @@
       <!-- Строки планов (S2A): статус, причина и одно действие — данные только из снимка. -->
       <div class="plans" id="plans"></div>
     </section>
+    <!-- «Требует внимания» (план 26 S4): проблемы всех проектов реестра, не только этого. -->
+    <section id="attention" style="margin-top:16px">
+      <h2>Требует внимания</h2>
+      <div class="clip" id="attention-note"></div>
+      <div id="attention-body"><div id="attention-rows" class="muted">—</div></div>
+    </section>
     <!-- Цикл плана (S8): работает ли разведка и ревью плана — числа приходят из снимка. -->
     <section id="cycle" style="margin-top:16px">
       <h2>Цикл плана</h2>
@@ -687,6 +703,15 @@
           <input type="text" id="plans-text" autocomplete="off"
                  placeholder="номер, название, проект или стоп">
         </div>
+        <div>
+          <label for="plans-sort">Сортировка</label>
+          <select id="plans-sort">
+            <option value="number">по номеру плана</option>
+            <option value="closed-desc">сначала больше закрытых</option>
+            <option value="state">по состоянию</option>
+            <option value="project">по проекту</option>
+          </select>
+        </div>
       </div>
       <div class="plan-list" id="plans-rows" aria-busy="true">
         <div class="skeleton"></div>
@@ -743,6 +768,11 @@
               <div class="muted mono" id="step-review-path">—</div>
               <div id="step-findings"></div>
               <div class="clip" id="step-findings-note"></div>
+              <!-- Реестр находок шага (план 26 S4): строки, статус и кнопка «Закрыть фактом». -->
+              <div id="step-findings-registry">
+                <div id="step-findings-rows" class="muted">—</div>
+                <div class="clip" id="step-findings-registry-note"></div>
+              </div>
               <pre id="step-review-text">—</pre>
               <div class="clip" id="step-review-note"></div>
             </div>
@@ -885,6 +915,10 @@
     </section>
     <section style="margin-top:16px">
       <h2>Профили и роли</h2>
+      <div class="step-actions" id="disp-card-note" hidden>
+        <span class="muted" id="disp-card-note-text"></span>
+        <button type="button" id="disp-card-clear" data-action="card-clear">Сбросить фильтр</button>
+      </div>
       <div id="disp-profiles"><span class="muted">загрузка…</span></div>
     </section>
     <section style="margin-top:16px">
@@ -1052,11 +1086,112 @@
       <div><label for="budget-prompt-tokens">Постановка: токенов вывода</label>
         <input type="text" inputmode="numeric" id="budget-prompt-tokens" name="budget_prompt_tokens" aria-describedby="err-budget_prompt_tokens"><div class="field-error" id="err-budget_prompt_tokens" role="alert"></div></div>
     </div>
+    <hr style="border-color:var(--line);margin:14px 0">
+    <details class="block" id="cfg-extra" open>
+      <summary>Остальные ключи (валидация движка)</summary>
+      <div class="body">
+        <label for="cfg-routing">Маршрут предметка → профиль (JSON-объект)</label>
+        <textarea rows="3" class="mono" id="cfg-routing" name="routing" aria-describedby="err-cfg-routing"></textarea>
+        <div class="field-error" id="err-cfg-routing" role="alert"></div>
+        <label for="cfg-skills">Навыки ролей и режим доверия (JSON)</label>
+        <textarea rows="3" class="mono" id="cfg-skills" name="skills" aria-describedby="err-cfg-skills"></textarea>
+        <div class="field-error" id="err-cfg-skills" role="alert"></div>
+        <label for="cfg-profiles">Профили ролей (JSON; owner-ключ — сохранение с подтверждением)</label>
+        <textarea rows="3" class="mono" id="cfg-profiles" name="profiles" aria-describedby="err-cfg-profiles"></textarea>
+        <div class="field-error" id="err-cfg-profiles" role="alert"></div>
+        <label for="cfg-tools">Сторож инструментов (JSON)</label>
+        <textarea rows="3" class="mono" id="cfg-tools" name="tools" aria-describedby="err-cfg-tools"></textarea>
+        <div class="field-error" id="err-cfg-tools" role="alert"></div>
+        <label for="cfg-runtime-guard">Страж рантайма (JSON)</label>
+        <textarea rows="3" class="mono" id="cfg-runtime-guard" name="runtime_guard" aria-describedby="err-cfg-runtime-guard"></textarea>
+        <div class="field-error" id="err-cfg-runtime-guard" role="alert"></div>
+
+        <label style="font-weight:600">Рост плана</label>
+        <div class="row">
+          <div><label for="cfg-growth-percent">Рост плана, % (max_plan_growth.percent)</label>
+            <input type="text" inputmode="numeric" id="cfg-growth-percent" name="max_plan_growth_percent" aria-describedby="err-cfg-growth-percent"><div class="field-error" id="err-cfg-growth-percent" role="alert"></div></div>
+          <div><label for="cfg-growth-chars">Символов на находку (chars_per_finding)</label>
+            <input type="text" inputmode="numeric" id="cfg-growth-chars" name="max_plan_growth_chars" aria-describedby="err-cfg-growth-chars"><div class="field-error" id="err-cfg-growth-chars" role="alert"></div></div>
+        </div>
+        <label><input type="checkbox" id="cfg-growth-enforce" name="max_plan_growth_enforce" aria-describedby="err-cfg-growth-enforce"> Ограничивать рост плана (enforce)</label>
+        <div class="field-error" id="err-cfg-growth-enforce" role="alert"></div>
+
+        <label style="font-weight:600">Прогоны шага</label>
+        <div class="row">
+          <div><label for="cfg-step-runs-timeout">Таймаут запуска инструмента, с</label>
+            <input type="text" inputmode="numeric" id="cfg-step-runs-timeout" name="step_runs_timeout" aria-describedby="err-cfg-step-runs-timeout"><div class="field-error" id="err-cfg-step-runs-timeout" role="alert"></div></div>
+          <div><label for="cfg-step-runs-budget">Бюджет запусков; null — авто; пусто — не менять</label>
+            <input type="text" id="cfg-step-runs-budget" name="step_runs_budget" aria-describedby="err-cfg-step-runs-budget"><div class="field-error" id="err-cfg-step-runs-budget" role="alert"></div></div>
+          <div><label for="cfg-step-runs-path">Поиск инструмента</label>
+            <select id="cfg-step-runs-path" name="step_runs_path" aria-describedby="err-cfg-step-runs-path">
+              <option value="venv">venv — из виртуального окружения</option>
+              <option value="off">off — не включать</option>
+            </select><div class="field-error" id="err-cfg-step-runs-path" role="alert"></div></div>
+        </div>
+
+        <label for="cfg-plans-legacy">Старые планы (plans.legacy), номера через запятую; пусто — пустой список</label>
+        <input type="text" id="cfg-plans-legacy" name="plans_legacy" aria-describedby="err-cfg-plans-legacy">
+        <div class="field-error" id="err-cfg-plans-legacy" role="alert"></div>
+
+        <label style="font-weight:600">Уведомления</label>
+        <label><input type="checkbox" id="cfg-notify-enabled" name="notify_enabled" aria-describedby="err-cfg-notify-enabled"> уведомления включены</label>
+        <div class="field-error" id="err-cfg-notify-enabled" role="alert"></div>
+        <div class="row">
+          <div><label for="cfg-notify-prefix">Префикс сообщений</label>
+            <input type="text" id="cfg-notify-prefix" name="notify_prefix" aria-describedby="err-cfg-notify-prefix"><div class="field-error" id="err-cfg-notify-prefix" role="alert"></div></div>
+          <div><label for="cfg-notify-token-env">Переменная токена бота</label>
+            <input type="text" id="cfg-notify-token-env" name="notify_token_env" aria-describedby="err-cfg-notify-token-env"><div class="field-error" id="err-cfg-notify-token-env" role="alert"></div></div>
+          <div><label for="cfg-notify-chat-env">Переменная chat id</label>
+            <input type="text" id="cfg-notify-chat-env" name="notify_chat_env" aria-describedby="err-cfg-notify-chat-env"><div class="field-error" id="err-cfg-notify-chat-env" role="alert"></div></div>
+        </div>
+        <div class="row">
+          <div><label for="cfg-notify-watchdog-hours">Сторож простоя, ч</label>
+            <input type="text" inputmode="numeric" id="cfg-notify-watchdog-hours" name="notify_watchdog_hours" aria-describedby="err-cfg-notify-watchdog-hours"><div class="field-error" id="err-cfg-notify-watchdog-hours" role="alert"></div></div>
+          <div><label for="cfg-notify-digest-at">Суточная сводка, HH:MM, местное время</label>
+            <input type="text" id="cfg-notify-digest-at" name="notify_digest_at" aria-describedby="err-cfg-notify-digest-at"><div class="field-error" id="err-cfg-notify-digest-at" role="alert"></div></div>
+        </div>
+        <label><input type="checkbox" id="cfg-notify-commands-enabled" name="notify_commands_enabled" aria-describedby="err-cfg-notify-commands-enabled"> принимать команды из чата</label>
+        <div class="field-error" id="err-cfg-notify-commands-enabled" role="alert"></div>
+        <label for="cfg-notify-commands-wait">Длинный опрос команд, с (0 — без опроса)</label>
+        <input type="text" inputmode="numeric" id="cfg-notify-commands-wait" name="notify_commands_wait" aria-describedby="err-cfg-notify-commands-wait">
+        <div class="field-error" id="err-cfg-notify-commands-wait" role="alert"></div>
+        <label><input type="checkbox" id="cfg-notify-dialog-enabled" name="notify_dialog_enabled" aria-describedby="err-cfg-notify-dialog-enabled"> диалог со свободным текстом</label>
+        <div class="field-error" id="err-cfg-notify-dialog-enabled" role="alert"></div>
+        <div class="row">
+          <div><label for="cfg-notify-dialog-max-turns">Диалог: ходов</label>
+            <input type="text" inputmode="numeric" id="cfg-notify-dialog-max-turns" name="notify_dialog_max_turns" aria-describedby="err-cfg-notify-dialog-max-turns"><div class="field-error" id="err-cfg-notify-dialog-max-turns" role="alert"></div></div>
+          <div><label for="cfg-notify-dialog-run-budget">Диалог: бюджет прогона</label>
+            <input type="text" inputmode="numeric" id="cfg-notify-dialog-run-budget" name="notify_dialog_run_budget" aria-describedby="err-cfg-notify-dialog-run-budget"><div class="field-error" id="err-cfg-notify-dialog-run-budget" role="alert"></div></div>
+          <div><label for="cfg-notify-dialog-timeout">Диалог: таймаут, с</label>
+            <input type="text" inputmode="numeric" id="cfg-notify-dialog-timeout" name="notify_dialog_timeout" aria-describedby="err-cfg-notify-dialog-timeout"><div class="field-error" id="err-cfg-notify-dialog-timeout" role="alert"></div></div>
+        </div>
+        <div class="row">
+          <div><label for="cfg-notify-dialog-session-max-messages">Диалог: сообщений в сессии</label>
+            <input type="text" inputmode="numeric" id="cfg-notify-dialog-session-max-messages" name="notify_dialog_session_max_messages" aria-describedby="err-cfg-notify-dialog-session-max-messages"><div class="field-error" id="err-cfg-notify-dialog-session-max-messages" role="alert"></div></div>
+          <div><label for="cfg-notify-dialog-session-max-tokens">Диалог: токенов в сессии</label>
+            <input type="text" inputmode="numeric" id="cfg-notify-dialog-session-max-tokens" name="notify_dialog_session_max_tokens" aria-describedby="err-cfg-notify-dialog-session-max-tokens"><div class="field-error" id="err-cfg-notify-dialog-session-max-tokens" role="alert"></div></div>
+          <div><label for="cfg-notify-dialog-tokens-per-char">Диалог: токенов на символ</label>
+            <input type="text" id="cfg-notify-dialog-tokens-per-char" name="notify_dialog_tokens_per_char" aria-describedby="err-cfg-notify-dialog-tokens-per-char"><div class="field-error" id="err-cfg-notify-dialog-tokens-per-char" role="alert"></div></div>
+        </div>
+        <label for="cfg-notify-dialog-toolsets">Диалог: инструменты через запятую</label>
+        <input type="text" id="cfg-notify-dialog-toolsets" name="notify_dialog_toolsets" aria-describedby="err-cfg-notify-dialog-toolsets">
+        <div class="field-error" id="err-cfg-notify-dialog-toolsets" role="alert"></div>
+        <div class="row">
+          <div><label for="cfg-notify-stop-age-minutes">Доклад о стопе с возраста, мин</label>
+            <input type="text" inputmode="numeric" id="cfg-notify-stop-age-minutes" name="notify_stop_age_minutes" aria-describedby="err-cfg-notify-stop-age-minutes"><div class="field-error" id="err-cfg-notify-stop-age-minutes" role="alert"></div></div>
+          <div><label for="cfg-notify-repeat-minutes">Повтор доклада, мин</label>
+            <input type="text" inputmode="numeric" id="cfg-notify-repeat-minutes" name="notify_repeat_minutes" aria-describedby="err-cfg-notify-repeat-minutes"><div class="field-error" id="err-cfg-notify-repeat-minutes" role="alert"></div></div>
+          <div><label for="cfg-notify-blocked-age-minutes">Возраст блокировки карточки, мин</label>
+            <input type="text" inputmode="numeric" id="cfg-notify-blocked-age-minutes" name="notify_blocked_age_minutes" aria-describedby="err-cfg-notify-blocked-age-minutes"><div class="field-error" id="err-cfg-notify-blocked-age-minutes" role="alert"></div></div>
+        </div>
+      </div>
+    </details>
     <div class="config-preview">
       <div class="config-preview-head">
         <b>Дифф конфигурации</b>
         <span class="muted" id="config-hint">не проверяли</span>
       </div>
+      <div id="config-owner" class="muted"></div>
       <pre id="config-diff">—</pre>
       <ul id="config-notes"></ul>
       <p id="config-error"></p>
@@ -1120,6 +1255,24 @@
   <div class="muted mono" id="observer-dialog-path">—</div>
   <pre id="observer-dialog-text" style="max-height:60vh;overflow:auto">—</pre>
   <form method="dialog"><button type="submit">Закрыть</button></form>
+</dialog>
+
+<!-- Закрытие находки шага фактом (план 26 S4, Д8): факт обязателен, статус из словаря. -->
+<dialog id="finding-dialog" aria-label="Закрыть находку шага">
+  <h2 style="margin-top:0">Закрыть находку <span class="mono" id="finding-dialog-id"></span></h2>
+  <label for="finding-fact">Факт правки: что сделано и чем проверено</label>
+  <textarea id="finding-fact" name="fact" rows="4" aria-describedby="err-finding-fact"></textarea>
+  <div class="field-error" id="err-finding-fact" role="alert"></div>
+  <label for="finding-status">Статус</label>
+  <select id="finding-status" name="status">
+    <option value="закрыто">закрыто</option>
+    <option value="принято">принято</option>
+  </select>
+  <div class="clip bad" id="finding-error"></div>
+  <div class="step-actions">
+    <button type="button" class="primary" id="finding-submit">Записать</button>
+    <form method="dialog"><button type="submit">Отмена</button></form>
+  </div>
 </dialog>
 
 <script>
@@ -1588,7 +1741,39 @@ function renderPlansTab(data) {
   if ($("plans-total")) {
     $("plans-total").textContent = `всего ${rows.length} · закрыто ${closed}`;
   }
+  sortPlansTab();     // порядок карточек — по выбору #plans-sort (план 26 S4)
   filterPlansTab();   // перерисовка не должна снимать введённый фильтр
+}
+
+// Сортировка карточек вкладки «Планы» (план 26 S4, C7): клиентская, поверх уже
+// полученных строк — переставляет .plan-card в #plans-rows через appendChild, без
+// innerHTML и classList. Объявлена ВНЕ блока filterPlansTab (тот держит контракт
+// соседнего теста: там нет classList).
+function sortPlansTab() {
+  const box = $("plans-rows");
+  if (!box) return;
+  const mode = ($("plans-sort") || {}).value || "number";
+  const cards = Array.from(box.querySelectorAll(".plan-card"));
+  const num = (card) => Number(card.dataset.planId) || 0;
+  cards.sort((a, b) => {
+    if (mode === "closed-desc") {
+      const diff = (Number(b.dataset.closed) || 0) - (Number(a.dataset.closed) || 0);
+      if (diff) return diff;
+      return num(a) - num(b);
+    }
+    if (mode === "state") {
+      const diff = String(a.dataset.state || "").localeCompare(String(b.dataset.state || ""), "ru");
+      if (diff) return diff;
+      return num(a) - num(b);
+    }
+    if (mode === "project") {
+      const diff = String(a.dataset.project || "").localeCompare(String(b.dataset.project || ""), "ru");
+      if (diff) return diff;
+      return num(a) - num(b);
+    }
+    return num(a) - num(b);
+  });
+  cards.forEach((card) => box.appendChild(card));
 }
 
 // Карточка плана: проект, номер и название, состояние, следующий шаг, прогресс и кнопки.
@@ -1609,7 +1794,8 @@ function planCard(project, plan, preview) {
     && (!currentProject || project.id === currentProject);
   return `
     <div class="plan-card${active ? " active" : ""}" data-project="${esc(project.id)}"
-         data-state="${esc(state)}" data-plan-id="${esc(plan.id)}">
+         data-state="${esc(state)}" data-plan-id="${esc(plan.id)}"
+         data-closed="${esc(Number(plan.closed) || 0)}">
       <div>
         <div class="where">${esc(project.name)}</div>
         <div class="name">План ${esc(plan.id)} — ${esc(plan.name || "без названия")}</div>
@@ -2565,6 +2751,18 @@ function stepPairOf() {
 
 // ── диспетчер задач (0.48.0): профили, процессы, проблемы и токены ──
 let dispData = null;
+// Фильтр карточек диспетчера (план 26 S4, Д9): id карточки из `#dispatcher?card=…` или
+// клика по ссылке строки роли; пусто — фильтра нет.
+let dispCardFilter = "";
+
+function dispCardLinks(row) {
+  const cards = row.current || [];
+  if (!cards.length) return "—";
+  return cards.map((card) => `<a href="#dispatcher?card=${encodeURIComponent(card.id)}"`
+    + ` data-action="card-open" data-card-open="${esc(card.id)}" class="disp-card-link"`
+    + ` title="${esc(card.title || card.status || "")}">${esc(card.id)}`
+    + `${card.step ? " · " + esc(card.step) : ""}</a>`).join(" ");
+}
 
 function fmtNum(value) {
   const n = Number(value || 0);
@@ -2614,20 +2812,37 @@ function renderDispatcher(data) {
     : `<span class="muted">проблем нет: стопов, заблокированных карточек и чужих установок не видно</span>`;
 
   const profiles = data.profiles || [];
+  let cardMatches = 0;
   $("disp-profiles").innerHTML = profiles.length
     ? `<table><thead><tr><th>Проект</th><th>Роль</th><th>Профиль</th><th>Карточки</th>`
       + `<th>Токены за ${esc(data.window_hours)} ч</th><th>Модель</th></tr></thead><tbody>`
       + profiles.map((row) => {
         const cards = row.cards || {};
         const model = (row.tokens && row.tokens.model) || "—";
-        return `<tr><td>${esc(row.project_name || row.project)}</td>`
+        const hit = Boolean(dispCardFilter)
+          && (row.current || []).some((card) => String(card.id) === dispCardFilter);
+        if (hit) cardMatches += 1;
+        return `<tr${hit ? ' class="disp-card-current"' : ""}>`
+          + `<td>${esc(row.project_name || row.project)}</td>`
           + `<td>${esc(row.role)}<div class="muted">${esc(row.what)}</div></td>`
           + `<td class="mono">${esc(row.profile)}${row.declared ? "" : " <span class=\"muted\">(умолчание)</span>"}</td>`
           + `<td>${fmtNum(cards.running)} в работе · ${fmtNum(cards.waiting)} в очереди`
-          + ` · ${fmtNum(cards.blocked)} блок</td>`
+          + ` · ${fmtNum(cards.blocked)} блок`
+          + `<div class="muted">${dispCardLinks(row)}</div></td>`
           + `<td>${esc(dispTokenLine(row.tokens))}</td><td class="mono">${esc(model)}</td></tr>`;
       }).join("") + `</tbody></table>`
     : `<span class="muted">профилей ролей не видно — проверь pipeline.json</span>`;
+  const cardNote = $("disp-card-note");
+  if (cardNote) {
+    if (dispCardFilter) {
+      cardNote.hidden = false;
+      $("disp-card-note-text").textContent = cardMatches
+        ? `карточка ${dispCardFilter} — совпадений: ${cardMatches}`
+        : `карточка ${dispCardFilter} не найдена среди строк ролей`;
+    } else {
+      cardNote.hidden = true;
+    }
+  }
 
   const processes = data.processes || [];
   $("disp-processes").innerHTML = processes.length
@@ -2653,6 +2868,31 @@ function renderDispatcher(data) {
   labelTables($("disp-problems"));
   labelTables($("disp-profiles"));
   labelTables($("disp-processes"));
+}
+
+// Маршрут «#dispatcher?card=…» (план 26 S4, Д9): переход к карточке из строки роли или
+// из блока «Требует внимания». Чужие якоря (`#comments-…`) шаблон не перехватывает.
+function showCard(id) {
+  dispCardFilter = String(id || "").trim();
+  if (!dispCardFilter) { clearCardFilter(); return; }
+  history.replaceState(null, "", "#dispatcher?card=" + encodeURIComponent(dispCardFilter));
+  showTab("dispatcher");
+  if (typeof dispData !== "undefined" && dispData) renderDispatcher(dispData);
+}
+
+function clearCardFilter() {
+  dispCardFilter = "";
+  history.replaceState(null, "", location.pathname + location.search);
+  if ($("disp-card-note")) $("disp-card-note").hidden = true;
+  if (typeof dispData !== "undefined" && dispData) renderDispatcher(dispData);
+}
+
+function routeDispatcherHash() {
+  const m = /^#dispatcher\?card=(.+)$/.exec(location.hash || "");
+  if (!m) return;
+  let id = "";
+  try { id = decodeURIComponent(m[1]); } catch (err) { id = m[1]; }
+  showCard(id);
 }
 
 async function dispAction(button) {
@@ -2983,6 +3223,41 @@ function renderStepProgress(data) {
   $("step-flow").innerHTML = (pr.tiles || []).map(tileHtml).join("");
 }
 
+// Дифф коммита построчно (план 26 S4, Д6): свои классы `diff-add`/`diff-del`, без библиотек.
+function diffHtml(text) {
+  const lines = String(text == null ? "" : text).split("\n");
+  return lines.map((line) => {
+    let cls = "diff-plain";
+    if (line.startsWith("+++") || line.startsWith("---")) cls = "diff-plain";
+    else if (line.startsWith("+")) cls = "diff-add";
+    else if (line.startsWith("-")) cls = "diff-del";
+    else if (line.startsWith("@@")) cls = "diff-hunk";
+    return `<span class="diff-line ${cls}">${esc(line)}</span>`;
+  }).join("\n");
+}
+
+// Реестр находок шага (план 26 S4, Д8): строки со статусом и кнопкой «Закрыть фактом».
+function stepFindingsHtml(sf, preview) {
+  const data = sf || {};
+  if (!data.exists || !(data.rows || []).length) {
+    return `<span class="muted">${esc(data.note || "реестра находок шага нет")}</span>`;
+  }
+  const rows = (data.rows || []).map((row) => {
+    const cls = row.open ? "bad" : "muted";
+    const meta = [row.id, row.cls, row.status].filter(Boolean).join(" · ");
+    const action = row.action ? `<div class="clip">что сделать: ${esc(row.action)}</div>` : "";
+    let button = "";
+    if (row.open) {
+      button = preview
+        ? `<span class="muted">предпросмотр только читает</span>`
+        : `<button type="button" data-action="finding-close" data-finding="${esc(row.id)}">Закрыть фактом</button>`;
+    }
+    return `<div class="finding ${cls}"><b>${esc(meta)}</b>${esc(row.text || "")}${action}${button}</div>`;
+  }).join("");
+  const note = data.note ? `<div class="clip">${esc(data.note)}</div>` : "";
+  return rows + note;
+}
+
 function planFindingsHtml(pf) {
   // Находки реестра плана: ID, шаг, класс, статус, текст и «что сделать».
   // Пустой реестр ничего не рисует: подпись «находок нет» здесь врала бы — вердикт считает
@@ -3077,6 +3352,8 @@ function renderStep(data) {
   // Неразобранный раздел «Находки» помечается: пустой блок читался бы как «находок нет».
   $("step-findings-note").textContent = review.findings_note || "";
   $("step-findings-note").className = "clip" + (review.findings_note ? " bad" : "");
+  // Реестр находок шага (план 26 S4, Д8): строки со статусом и кнопка «Закрыть фактом».
+  $("step-findings-registry").innerHTML = stepFindingsHtml(data.step_findings, !!window.__preview);
   $("step-review-text").textContent = review.text || "—";
   clipNote($("step-review-note"), review);
   if ((review.occurrences || 0) > 1) {
@@ -3086,7 +3363,7 @@ function renderStep(data) {
   const commit = data.commit || {};
   $("step-commit-sha").textContent = commit.sha || "коммит в отчёте не указан";
   $("step-commit-stat").textContent = commit.stat || "—";
-  $("step-commit-diff").textContent = (commit.diff || {}).text || "—";
+  $("step-commit-diff").innerHTML = ((commit.diff || {}).text) ? diffHtml(commit.diff.text) : "—";
   clipNote($("step-commit-note"), commit.diff, commit.error);
 
   const hold = data.hold || {};
@@ -3746,6 +4023,9 @@ const ACTION_HANDLERS = {
   },
   "project-select": (node) => switchProject(node.dataset.project),
   "project-remove": (node) => removeProject(node.dataset.removeProject),
+  "finding-close": (node) => openFindingDialog(node.dataset.finding || ""),
+  "card-open": (node) => showCard(node.dataset.cardOpen || ""),
+  "card-clear": () => clearCardFilter(),
 };
 
 function bindActionDelegation() {
@@ -3756,6 +4036,34 @@ function bindActionDelegation() {
     if (!handler) return;
     handler(node, event);
   });
+}
+
+// «Требует внимания» в «Обзоре» (план 26 S4, Д10): строки всех проектов реестра из
+// `data.attention` снимка; вывод секции — только через paintSection (правило S1).
+function renderAttention(data) {
+  const at = data.attention || {};
+  if ($("attention-note")) $("attention-note").textContent = at.note || "";
+  const items = at.items || [];
+  let html;
+  if (at.available === false) {
+    html = `<span class="muted">${esc(at.note || "нет данных")}</span>`;
+  } else if (!items.length) {
+    html = `<span class="muted">требует внимания ничего</span>`;
+  } else {
+    html = `<table><thead><tr><th>Проект</th><th>Что</th><th>Код</th></tr></thead><tbody>`
+      + items.map((row) => {
+        let code = esc(row.code || "—");
+        if (row.kind === "card" && row.address) {
+          code = `<a href="#dispatcher?card=${encodeURIComponent(row.address)}" data-action="card-open"`
+            + ` data-card-open="${esc(row.address)}">${esc(row.address)}</a>`
+            + ` <span class="muted">к карточке</span>`;
+        }
+        return `<tr><td>${esc(row.project_name || row.project || "—")}</td>`
+          + `<td>${esc(row.text || "")}</td><td class="mono">${code}</td></tr>`;
+      }).join("")
+      + `</tbody></table>`;
+  }
+  paintSection("attention-rows", html);
 }
 
 function render(data) {
@@ -3861,6 +4169,7 @@ function render(data) {
   renderCycle(data);
   renderAutonomy(data);
   renderJobs(data);
+  renderAttention(data);
   renderLoad(data);
   renderHealth(data);
   renderRollout(data);
@@ -4319,6 +4628,44 @@ const CONFIG_ERROR_FIELDS = {
   max_actions: "max_actions",
   risk_gate: "risk_gate",
   prompt_review: "prompt_review",
+  // Остальные ключи конфига (план 26 S4): блок → своё поле «cfg-…», подполя — точечно.
+  routing: "cfg-routing",
+  skills: "cfg-skills",
+  profiles: "cfg-profiles",
+  tools: "cfg-tools",
+  runtime_guard: "cfg-runtime-guard",
+  max_plan_growth: "cfg-growth-percent",
+  "max_plan_growth.percent": "cfg-growth-percent",
+  "max_plan_growth.chars_per_finding": "cfg-growth-chars",
+  "max_plan_growth.enforce": "cfg-growth-enforce",
+  step_runs: "cfg-step-runs-timeout",
+  "step_runs.timeout": "cfg-step-runs-timeout",
+  "step_runs.budget": "cfg-step-runs-budget",
+  "step_runs.path": "cfg-step-runs-path",
+  plans: "cfg-plans-legacy",
+  "plans.legacy": "cfg-plans-legacy",
+  notify: "cfg-notify-enabled",
+  "notify.enabled": "cfg-notify-enabled",
+  "notify.prefix": "cfg-notify-prefix",
+  "notify.token_env": "cfg-notify-token-env",
+  "notify.chat_env": "cfg-notify-chat-env",
+  "notify.watchdog_hours": "cfg-notify-watchdog-hours",
+  "notify.digest_at": "cfg-notify-digest-at",
+  "notify.stop_age_minutes": "cfg-notify-stop-age-minutes",
+  "notify.repeat_minutes": "cfg-notify-repeat-minutes",
+  "notify.blocked_age_minutes": "cfg-notify-blocked-age-minutes",
+  "notify.commands": "cfg-notify-commands-enabled",
+  "notify.commands.enabled": "cfg-notify-commands-enabled",
+  "notify.commands.wait": "cfg-notify-commands-wait",
+  "notify.dialog": "cfg-notify-dialog-enabled",
+  "notify.dialog.enabled": "cfg-notify-dialog-enabled",
+  "notify.dialog.max_turns": "cfg-notify-dialog-max-turns",
+  "notify.dialog.run_budget": "cfg-notify-dialog-run-budget",
+  "notify.dialog.timeout": "cfg-notify-dialog-timeout",
+  "notify.dialog.session_max_messages": "cfg-notify-dialog-session-max-messages",
+  "notify.dialog.session_max_tokens": "cfg-notify-dialog-session-max-tokens",
+  "notify.dialog.tokens_per_char": "cfg-notify-dialog-tokens-per-char",
+  "notify.dialog.toolsets": "cfg-notify-dialog-toolsets",
 };
 
 function fieldForError(line, scope) {
@@ -4339,6 +4686,12 @@ function fieldForError(line, scope) {
   }
   const key = text.split(":")[0].trim();
   if (CONFIG_ERROR_FIELDS[key]) return [CONFIG_ERROR_FIELDS[key]];
+  // Точечная ошибка блока (`skills.trust_check`, `routing.ключ`, `profiles.роль`):
+  // поле ищется по первому сегменту, если полного имени в маппинге нет.
+  if (key.includes(".")) {
+    const head = key.split(".")[0].trim();
+    if (CONFIG_ERROR_FIELDS[head]) return [CONFIG_ERROR_FIELDS[head]];
+  }
   // Чекбоксы формы (require_prompt, pause_enabled, git_push, watchdog_enabled) своей
   // разметки ошибки не имеют: строка остаётся только в общей сводке.
   const win = key.match(/^quiet_hours\.windows\[(\d+)\](?:\.(from|to))?$/);
@@ -4421,7 +4774,25 @@ function clearConfigDiff() {
   $("config-diff").textContent = "—";
   $("config-notes").innerHTML = "";
   $("config-hint").textContent = "не проверяли";
+  if ($("config-owner")) $("config-owner").textContent = "";
   $("save-config").disabled = true;
+}
+
+// JSON-поля остальных ключей (план 26 S4, Д2): пусто — «не менять»; не JSON — ошибка с
+// именем ключа (её ловит catch проверки/сохранения и рисует у поля); не объект — отказ.
+function parseJsonField(text, key) {
+  const raw = String(text == null ? "" : text).trim();
+  if (!raw) return undefined;
+  let value;
+  try {
+    value = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(key + ": не JSON — " + err.message);
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(key + ": нужен JSON-объект");
+  }
+  return value;
 }
 
 function configPatch() {
@@ -4483,6 +4854,83 @@ function configPatch() {
     if (Object.keys(limits).length) budgets[role] = limits;
   });
   if (Object.keys(budgets).length) patch.budgets = budgets;
+  // Остальные ключи конфига (план 26 S4, Д2): в патч уходит только изменённое
+  // относительно показанного; пустое поле — «не менять»; JSON-поле разбирается
+  // `parseJsonField` и ошибка `ключ: не JSON — …` доходит до поля через showFieldErrors.
+  const jsonField = (key) => {
+    const text = String(form[key].value || "").trim();
+    if (!text || text === String(configLoaded[key] || "").trim()) return undefined;
+    return parseJsonField(text, key);
+  };
+  ["routing", "skills", "profiles", "tools", "runtime_guard"].forEach((key) => {
+    const value = jsonField(key);
+    if (value !== undefined) patch[key] = value;
+  });
+  const growth = {};
+  const growthPercent = String(form.max_plan_growth_percent.value || "").trim();
+  if (growthPercent && growthPercent !== String(configLoaded.max_plan_growth_percent || "")) {
+    growth.percent = growthPercent;
+  }
+  const growthChars = String(form.max_plan_growth_chars.value || "").trim();
+  if (growthChars && growthChars !== String(configLoaded.max_plan_growth_chars || "")) {
+    growth.chars_per_finding = growthChars;
+  }
+  if (form.max_plan_growth_enforce.checked !== configLoaded.max_plan_growth_enforce) {
+    growth.enforce = form.max_plan_growth_enforce.checked;
+  }
+  if (Object.keys(growth).length) patch.max_plan_growth = growth;
+  const runs = {};
+  const runsTimeout = String(form.step_runs_timeout.value || "").trim();
+  if (runsTimeout && runsTimeout !== String(configLoaded.step_runs_timeout || "")) {
+    runs.timeout = runsTimeout;
+  }
+  const runsBudget = String(form.step_runs_budget.value || "").trim();
+  if (runsBudget && runsBudget !== String(configLoaded.step_runs_budget || "")) {
+    const low = runsBudget.toLowerCase();
+    runs.budget = (low === "null" || low === "авто") ? null : runsBudget;
+  }
+  if (form.step_runs_path.value !== configLoaded.step_runs_path) {
+    runs.path = form.step_runs_path.value;
+  }
+  if (Object.keys(runs).length) patch.step_runs = runs;
+  const legacyText = String(form.plans_legacy.value || "").trim();
+  if (legacyText !== String(configLoaded.plans_legacy || "").trim()) {
+    patch.plans = {legacy: legacyText
+      ? legacyText.split(",").map((item) => item.trim()).filter(Boolean) : []};
+  }
+  const notify = patch.notify;
+  if (form.notify_enabled.checked !== configLoaded.notify_enabled) {
+    notify.enabled = form.notify_enabled.checked;
+  }
+  [["notify_prefix", "prefix"], ["notify_token_env", "token_env"],
+   ["notify_chat_env", "chat_env"], ["notify_watchdog_hours", "watchdog_hours"],
+   ["notify_digest_at", "digest_at"], ["notify_stop_age_minutes", "stop_age_minutes"],
+   ["notify_repeat_minutes", "repeat_minutes"],
+   ["notify_blocked_age_minutes", "blocked_age_minutes"]].forEach(([formName, field]) => {
+    const text = String(form[formName].value || "").trim();
+    if (text && text !== String(configLoaded[formName] || "")) notify[field] = text;
+  });
+  const commands = {};
+  if (form.notify_commands_enabled.checked !== configLoaded.notify_commands_enabled) {
+    commands.enabled = form.notify_commands_enabled.checked;
+  }
+  const wait = String(form.notify_commands_wait.value || "").trim();
+  if (wait && wait !== String(configLoaded.notify_commands_wait || "")) commands.wait = wait;
+  if (Object.keys(commands).length) notify.commands = commands;
+  const dialog = {};
+  if (form.notify_dialog_enabled.checked !== configLoaded.notify_dialog_enabled) {
+    dialog.enabled = form.notify_dialog_enabled.checked;
+  }
+  [["notify_dialog_max_turns", "max_turns"], ["notify_dialog_run_budget", "run_budget"],
+   ["notify_dialog_timeout", "timeout"],
+   ["notify_dialog_session_max_messages", "session_max_messages"],
+   ["notify_dialog_session_max_tokens", "session_max_tokens"],
+   ["notify_dialog_tokens_per_char", "tokens_per_char"],
+   ["notify_dialog_toolsets", "toolsets"]].forEach(([formName, field]) => {
+    const text = String(form[formName].value || "").trim();
+    if (text && text !== String(configLoaded[formName] || "")) dialog[field] = text;
+  });
+  if (Object.keys(dialog).length) notify.dialog = dialog;
   return patch;
 }
 
@@ -4508,6 +4956,14 @@ function renderConfigDiff(data) {
   $("config-notes").innerHTML = (data.notes || []).map((note) => `<li>${esc(note)}</li>`).join("");
   $("config-hint").textContent = diff
     ? `строк диффа: ${diff.split("\n").length}` : "изменений нет";
+  // Owner-ключи (план 26 S4, Д1): предпросмотр называет изменённый список, сохранение
+  // без явного подтверждения владельца сервер не выполнит (409 и дифф).
+  const owner = data.owner || [];
+  if ($("config-owner")) {
+    $("config-owner").textContent = owner.length
+      ? "owner-ключи: " + owner.join(", ") + " — сохранение только с подтверждением владельца"
+      : "";
+  }
 }
 
 async function loadConfigForm() {
@@ -4572,6 +5028,46 @@ async function loadConfigForm() {
     form[`budget_${role}_calls`].value = numberText(budgetOf(role, "max_calls"));
     form[`budget_${role}_tokens`].value = numberText(budgetOf(role, "max_output_tokens"));
   });
+  // Остальные ключи конфига (план 26 S4, Д2): JSON-поля показывают объект из файла
+  // (или `{}`), числовые/строковые — как есть, чекбоксы — действующее значение движка.
+  ["routing", "skills", "profiles", "tools", "runtime_guard"].forEach((key) => {
+    form[key].value = JSON.stringify(cfg[key] || {}, null, 2);
+  });
+  const growthCfg = cfg.max_plan_growth || {};
+  form.max_plan_growth_percent.value = numberText(growthCfg.percent);
+  form.max_plan_growth_chars.value = numberText(growthCfg.chars_per_finding);
+  form.max_plan_growth_enforce.checked =
+    typeof growthCfg.enforce === "boolean" ? growthCfg.enforce : false;
+  const runsCfg = cfg.step_runs || {};
+  form.step_runs_timeout.value = numberText(runsCfg.timeout);
+  form.step_runs_budget.value =
+    (runsCfg.budget === null || runsCfg.budget === undefined) ? "" : String(runsCfg.budget);
+  form.step_runs_path.value = runsCfg.path || "venv";
+  const legacyCfg = (cfg.plans || {}).legacy;
+  form.plans_legacy.value = Array.isArray(legacyCfg) ? legacyCfg.join(", ") : "";
+  const notifyCfg = cfg.notify || {};
+  const notifyText = (raw) => (raw === undefined || raw === null ? "" : String(raw));
+  form.notify_enabled.checked = notifyCfg.enabled === true;
+  form.notify_prefix.value = notifyText(notifyCfg.prefix);
+  form.notify_token_env.value = notifyText(notifyCfg.token_env);
+  form.notify_chat_env.value = notifyText(notifyCfg.chat_env);
+  form.notify_watchdog_hours.value = numberText(notifyCfg.watchdog_hours);
+  form.notify_digest_at.value = notifyText(notifyCfg.digest_at);
+  form.notify_stop_age_minutes.value = numberText(notifyCfg.stop_age_minutes);
+  form.notify_repeat_minutes.value = numberText(notifyCfg.repeat_minutes);
+  form.notify_blocked_age_minutes.value = numberText(notifyCfg.blocked_age_minutes);
+  const commandsCfg = notifyCfg.commands || {};
+  form.notify_commands_enabled.checked = commandsCfg.enabled !== false;
+  form.notify_commands_wait.value = numberText(commandsCfg.wait);
+  const dialogCfg = notifyCfg.dialog || {};
+  form.notify_dialog_enabled.checked = dialogCfg.enabled !== false;
+  form.notify_dialog_max_turns.value = numberText(dialogCfg.max_turns);
+  form.notify_dialog_run_budget.value = numberText(dialogCfg.run_budget);
+  form.notify_dialog_timeout.value = numberText(dialogCfg.timeout);
+  form.notify_dialog_session_max_messages.value = numberText(dialogCfg.session_max_messages);
+  form.notify_dialog_session_max_tokens.value = numberText(dialogCfg.session_max_tokens);
+  form.notify_dialog_tokens_per_char.value = numberText(dialogCfg.tokens_per_char);
+  form.notify_dialog_toolsets.value = notifyText(dialogCfg.toolsets);
   // Снимок показанного: «было/стало» считается от того, что владелец видит, а не от
   // сырого файла. Сбрасывается вместе с версией формы — здесь же.
   configLoaded = {
@@ -4589,6 +5085,37 @@ async function loadConfigForm() {
     budget_review_tokens: form.budget_review_tokens.value,
     budget_prompt_calls: form.budget_prompt_calls.value,
     budget_prompt_tokens: form.budget_prompt_tokens.value,
+    routing: form.routing.value,
+    skills: form.skills.value,
+    profiles: form.profiles.value,
+    tools: form.tools.value,
+    runtime_guard: form.runtime_guard.value,
+    max_plan_growth_percent: form.max_plan_growth_percent.value,
+    max_plan_growth_chars: form.max_plan_growth_chars.value,
+    max_plan_growth_enforce: form.max_plan_growth_enforce.checked,
+    step_runs_timeout: form.step_runs_timeout.value,
+    step_runs_budget: form.step_runs_budget.value,
+    step_runs_path: form.step_runs_path.value,
+    plans_legacy: form.plans_legacy.value,
+    notify_enabled: form.notify_enabled.checked,
+    notify_prefix: form.notify_prefix.value,
+    notify_token_env: form.notify_token_env.value,
+    notify_chat_env: form.notify_chat_env.value,
+    notify_watchdog_hours: form.notify_watchdog_hours.value,
+    notify_digest_at: form.notify_digest_at.value,
+    notify_stop_age_minutes: form.notify_stop_age_minutes.value,
+    notify_repeat_minutes: form.notify_repeat_minutes.value,
+    notify_blocked_age_minutes: form.notify_blocked_age_minutes.value,
+    notify_commands_enabled: form.notify_commands_enabled.checked,
+    notify_commands_wait: form.notify_commands_wait.value,
+    notify_dialog_enabled: form.notify_dialog_enabled.checked,
+    notify_dialog_max_turns: form.notify_dialog_max_turns.value,
+    notify_dialog_run_budget: form.notify_dialog_run_budget.value,
+    notify_dialog_timeout: form.notify_dialog_timeout.value,
+    notify_dialog_session_max_messages: form.notify_dialog_session_max_messages.value,
+    notify_dialog_session_max_tokens: form.notify_dialog_session_max_tokens.value,
+    notify_dialog_tokens_per_char: form.notify_dialog_tokens_per_char.value,
+    notify_dialog_toolsets: form.notify_dialog_toolsets.value,
   };
   configVersion += 1;   // форма перерисована: ответы прежних проверок уже не про неё
   configBaseSha = String(data.sha256 || "");   // версия файла, которую видит форма
@@ -4663,6 +5190,7 @@ $("steps-filter").addEventListener("input", () => filterSteps());
 $("plans-project").addEventListener("change", filterPlansTab);
 $("plans-state").addEventListener("change", filterPlansTab);
 $("plans-text").addEventListener("input", filterPlansTab);
+$("plans-sort").addEventListener("change", () => { sortPlansTab(); filterPlansTab(); });
 $("plans-add-btn").onclick = () => planAdd($("plans-add-project").value, $("plans-add-path").value);
 $("plans-add-toggle").onclick = () => {
   const form = $("plans-add");
@@ -4763,6 +5291,58 @@ document.addEventListener("keydown", (event) => {
   if (key === "r") { event.preventDefault(); $("btn-resume").click(); return; }
 });
 
+// Закрытие находки шага (план 26 S4, Д8): диалог факта открывается кнопкой строки
+// реестра; план и шаг — те же, что показаны на экране (`planIdOf()` и `currentStep`).
+function openFindingDialog(id) {
+  window.__finding = {plan: planIdOf(), step: currentStep, id: id};
+  $("finding-fact").value = "";
+  $("err-finding-fact").textContent = "";
+  $("finding-error").textContent = "";
+  $("finding-dialog-id").textContent = id || "";
+  $("finding-status").value = "закрыто";
+  showDialog($("finding-dialog"));
+  $("finding-fact").focus();
+}
+
+$("finding-submit").onclick = async () => {
+  const fact = String($("finding-fact").value || "").trim();
+  $("err-finding-fact").textContent = "";
+  $("finding-error").textContent = "";
+  if (!fact) {
+    $("err-finding-fact").textContent = "факт обязателен: пустой факт закрытия запрещён";
+    return;
+  }
+  const current = window.__finding || {};
+  const body = {action: "close_finding", plan: current.plan, step: current.step,
+                finding: current.id, fact: fact, status: $("finding-status").value};
+  if (currentProject) body.project = currentProject;
+  const button = $("finding-submit");
+  button.disabled = true;
+  let data;
+  try {
+    data = await api("/api/action", {method: "POST", headers: PANEL_HEADERS,
+                                     body: JSON.stringify(body)});
+  } catch (err) {
+    $("finding-error").textContent = String(err);
+    button.disabled = false;
+    return;
+  }
+  button.disabled = false;
+  if (data && data.ok) {
+    $("finding-dialog").close();
+    toast(data.message || "находка закрыта");
+    if (data.findings) {
+      $("step-findings-registry").innerHTML = stepFindingsHtml(data.findings, !!window.__preview);
+    } else {
+      loadStep();
+    }
+    return;
+  }
+  const reason = (data && data.error) || "ошибка";
+  $("finding-error").textContent = reason;
+  toast(reason, true);
+};
+
 $("btn-tick").onclick = () => act("tick", currentPlan ? {plan: currentPlan} : {});
 $("project-switch").onchange = (event) => switchProject(event.target.value);
 document.querySelectorAll(".tab").forEach((tab) => {
@@ -4847,9 +5427,22 @@ $("save-config").onclick = async () => {
   configError("");
   clearFieldErrors("config");
   let data;
+  let patch;
   try {
-    data = await configAction("save_config", {config: configPatch(),
-                                              base_sha256: configBaseSha});
+    patch = configPatch();
+    data = await configAction("save_config", {config: patch, base_sha256: configBaseSha});
+    // Owner-ключи (план 26 S4, Д1): сервер без `confirm: true` отвечает 409 и диффом —
+    // показываем причину и дифф, при согласии повторяем с тем же патчем и подтверждением.
+    if (!data.ok && data.confirm_required) {
+      const shown = (data.error || "решение владельца") + "\n\n"
+        + String(data.diff || "").split("\n").slice(0, 20).join("\n");
+      if (!window.confirm(shown)) {
+        button.disabled = false;
+        return;
+      }
+      data = await configAction("save_config", {config: patch, base_sha256: configBaseSha,
+                                                confirm: true});
+    }
   } catch (err) {
     configError(String(err));
     showFieldErrors(String(err), "config");
@@ -5010,6 +5603,9 @@ $("plan-mode").onchange = (event) => {
 refresh();
 // Подпись «разрешение: …» верна и до открытия вкладки «Уведомления» (ревью 3-S10).
 permissionState();
+// Маршрут «#dispatcher?card=…» (план 26 S4, Д9): работает и при загрузке, и на смену hash.
+window.addEventListener("hashchange", routeDispatcherHash);
+routeDispatcherHash();
 startEvents();
 timer = setInterval(refresh, 30000);
 // Секундный тик живого времени: отдельно от 30-секундного снимка и потока SSE (S9, D11).
