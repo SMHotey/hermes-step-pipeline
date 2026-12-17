@@ -10614,17 +10614,22 @@ def _approval_badge(approval_state: dict | None) -> dict:
             "ok": bool(approval_state.get("ok"))}
 
 
-def plan_view(cfg: config_mod.Config, p: Paths, driven: set[str], cron_ok: bool) -> dict:
+def plan_view(cfg: config_mod.Config, p: Paths, driven: set[str], cron_ok: bool,
+              ctx: dict | None = None) -> dict:
     """Состояние одного плана для панели: статус, причина, пометка, одно действие.
 
     Единственный источник статуса — решение стража (`build_ctx` + `decide`), те же вызовы,
     что у `--status`; наличие `plan_<N>_stop.json` само по себе ничего не значит (S2A).
     На диск функция ничего не пишет. Дополнительно отдаёт `next`, `risk`, `hold` и `stop`,
     чтобы `plans_rows` не запускал сборщик шагов второй раз.
+
+    `ctx` — уже собранный контекст плана (батч `--snapshot` делит его между строкой плана
+    и статусом, чтобы не собирать контекст дважды); `None` — собрать здесь.
     """
     run_cmd = f"python .pipeline/gate.py --plan {p.plan_id} --run"
     try:
-        ctx = build_ctx(p)
+        if ctx is None:
+            ctx = build_ctx(p)
         decision = decide(ctx)
     except GateError as exc:
         # Сбой движка не роняет весь `--plans`: строка с причиной полезнее пустого ответа.
@@ -10785,13 +10790,17 @@ def _failed_row(cfg: config_mod.Config, spec: registry.PlanSpec, driven: set[str
     }
 
 
-def plans_rows(cfg: config_mod.Config) -> list[dict]:
+def plans_rows(cfg: config_mod.Config, contexts: dict[str, dict] | None = None) -> list[dict]:
     """Машиночитаемая таблица планов (для UI и внешних вызовов).
 
     Полная сборка решения (`plan_view` → `build_ctx` + `decide`, подпроцесс сборщика и
     чтение борды) остаётся только открытым планам: строка закрытого плана строится по
     журналу и файлу плана (план 19, S1). Сбой одного плана не уносит таблицу — его
     строка уходит в `_failed_row`.
+
+    `contexts` — необязательный словарь `plan_id → ctx`: сюда кладётся готовый контекст
+    каждого открытого плана, чтобы батч `--snapshot` взял его для `status` без второй
+    сборки (`plan_view` при переданном `ctx` его не собирает).
     """
     driven = set(registry.driven_ids(cfg))
     # Признак заведённой джобы стража — метка мастера установки, без вызова `hermes` (R6).
@@ -10803,7 +10812,15 @@ def plans_rows(cfg: config_mod.Config) -> list[dict]:
             row = _closed_plan_row(cfg, spec, driven)
             if row is None:
                 p = resolve_paths(cfg, spec.id)
-                view = plan_view(cfg, p, driven, cron_ok)
+                ctx = None
+                if contexts is not None:
+                    try:
+                        ctx = build_ctx(p)
+                    except GateError:
+                        ctx = None
+                    else:
+                        contexts[p.plan_id] = ctx
+                view = plan_view(cfg, p, driven, cron_ok, ctx=ctx)
                 row = {
                     "id": spec.id,
                     "file": cfg.rel(Path(spec.file)),
@@ -10835,6 +10852,46 @@ def plans_rows(cfg: config_mod.Config) -> list[dict]:
     # сторож паузы спрашивает таблицу, ощущается зависшей (замер 02.12.2026: 5,5–12 с).
     with ThreadPoolExecutor(max_workers=min(4, len(specs))) as pool:
         return list(pool.map(build_row, specs))
+
+
+def snapshot_batch(cfg: config_mod.Config, plan: str | None) -> tuple[dict, Paths | None]:
+    """Собрать ответ `--snapshot`: планы, статус, следующий шаг, пауза и `plan_mode`.
+
+    Один процесс движка на снимок: строки планов (`plans_rows`) и статус выбранного плана
+    делят один `build_ctx` (через `contexts`), следующий шаг — `next_step.build_package` в
+    этом же процессе. План выбирается по правилу панели: `--plan N` — явно (`PlanNotFound`
+    уходит наверх, как у `--status`), без `--plan` — первый план с открытым шагом, иначе
+    первый; планов нет — `status` и `next` равны `None`. Только чтение.
+
+    Возвращает `(payload, paths выбранного плана или None)`.
+    """
+    contexts: dict[str, dict] = {}
+    rows = plans_rows(cfg, contexts)
+    p: Paths | None = None
+    if plan is not None:
+        p = resolve_paths(cfg, plan)
+    elif rows:
+        pending = [row["id"] for row in rows
+                   if str(row.get("next") or "") not in ("", "—", "None")]
+        chosen = str(pending[0]) if pending else str(rows[0]["id"])
+        p = resolve_paths(cfg, chosen)
+    status = None
+    nxt = None
+    if p is not None:
+        ctx = contexts.get(p.plan_id)
+        if ctx is None:
+            ctx = build_ctx(p)
+        status = run_gate(p, execute=False, ctx=ctx)
+        nxt = next_step.build_package(cfg, p.plan_id)
+    payload = {
+        "ok": True,
+        "plans": rows,
+        "status": status,
+        "next": nxt,
+        "pause": config_mod.pause_state(cfg, _now()),
+        "plan_mode": state_io.read_plan_mode(Path(cfg.state_dir)),
+    }
+    return payload, p
 
 
 def plans_table(cfg: config_mod.Config) -> str:
@@ -11423,6 +11480,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--plan", help="номер плана (по умолчанию из pipeline.json)")
     ap.add_argument("--plans", action="store_true",
                     help="таблица планов: следующий шаг, закрыто, стоп-флаг")
+    ap.add_argument("--snapshot", action="store_true",
+                    help="один ответ для панели: планы, статус, следующий шаг, пауза и plan_mode")
     ap.add_argument("--run", action="store_true",
                     help="выполнить тик: до max_actions действий (режим cron)")
     ap.add_argument("--pause", action="store_true",
@@ -11465,6 +11524,34 @@ def main(argv: list[str] | None = None) -> int:
 
     # D2: флаг важнее файла; флаг задаёт предел на один запуск и в конфиг не пишется.
     limit = args.max_actions if args.max_actions is not None else max_actions_of(cfg)
+
+    if args.snapshot:
+        # Один запуск движка на снимок панели (план 27, S2): только чтение, лок тика не
+        # берётся, файлы состояния не меняются. Ветка стоит до `--run` и `resolve_paths`.
+        try:
+            payload, chosen = snapshot_batch(cfg, args.plan)
+        except registry.PlanNotFound as exc:
+            print(f"ошибка: {exc}", file=sys.stderr)
+            return 2
+        except GateError as exc:
+            return incident(cfg, args, exc)
+        except Exception as exc:  # noqa: BLE001 - любой сбой батча = инцидент, как у --status
+            return incident(cfg, args, exc)
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 0
+        print(plans_table(cfg))
+        if chosen is not None:
+            nxt = payload.get("next") or {}
+            step = nxt.get("next") or {}
+            if step:
+                title = str(step.get("title") or "")
+                print(f"План {chosen.plan_id}: следующий шаг — {step.get('id') or '—'} {title}".rstrip())
+            else:
+                note = nxt.get("note") or "следующего шага нет"
+                print(f"План {chosen.plan_id}: {note}")
+        print((payload.get("pause") or {}).get("reason") or "")
+        return 0
 
     if args.pause:
         # Пауза по расписанию гасит тики, поэтому про неё спрашивают и панель, и человек:

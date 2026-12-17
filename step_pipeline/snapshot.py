@@ -2,9 +2,8 @@
 """Снимок состояния конвейера для UI и инструментов агента.
 
 Всё читается из проекта и борды, ничего не меняется. Источники:
-    gate.py --plans --json     планы, следующий шаг, стоп-флаги
-    gate.py --status --json    решение стража по текущему плану
-    next_step.py --json        шаги плана, контракт следующего, git
+    gate.py --snapshot --json  планы, статус, следующий шаг, пауза, plan_mode — одним процессом
+    gate.py --plans/--status, next_step.py --json  откат для старой копии движка в проекте
     kanban db (sqlite, ro)     карточки ролей
     файл плана                 хвост журнала
 
@@ -126,6 +125,11 @@ BUILD_WAIT_SECONDS = 30.0
 _CACHE_HITS = 0
 _CACHE_MISSES = 0
 _ENGINE_RUNS = 0
+
+# Батч-снимок (план 27, S2): признак «старый движок» и кэш дешёвой проверки текста
+# установленной копии `gate.py` (`(mtime_ns, size)` → есть ли литерал `--snapshot`).
+_OLD_ENGINE: set[tuple] = set()
+_SNAPSHOT_CHECK: dict[str, tuple[tuple[int, int], bool]] = {}
 
 
 def cache_stats() -> dict:
@@ -461,6 +465,10 @@ def clear_cache() -> None:
     with _CACHE_LOCK:
         _CACHE.clear()
         _GENERATION += 1
+        # Признак старого движка и кэш проверки его текста тоже сбрасываются: следующий
+        # снимок снова пробует `--snapshot` (счётчики S1 не трогаем — они с начала процесса).
+        _OLD_ENGINE.clear()
+        _SNAPSHOT_CHECK.clear()
     try:
         from . import panel_pause
     except ImportError:          # pragma: no cover - ручной запуск файлом
@@ -2303,8 +2311,119 @@ def _health_block(root: Path, cfg: dict) -> dict:
     }
 
 
+def _snapshot_disabled_key(root: Path, preview: bool, engine_dir: Path | None) -> tuple:
+    """Ключ признака «старый движок»: проект, режим предпросмотра и каталог движка."""
+    return (str(Path(root).resolve()), bool(preview), str(engine_dir or ""))
+
+
+def _snapshot_capable(root: Path, engine_dir: Path | None) -> bool:
+    """Дешёвая проверка: в установленной копии `gate.py` есть литерал `--snapshot`.
+
+    Кэш по пути файла и `(mtime_ns, size)`: чтение текста движка (сотни КБ) идёт один раз
+    на версию файла. Файла нет или он не читается — движок старый, прежние три вызова.
+    """
+    try:
+        path = proj.engine(root, "gate.py", engine_dir)
+    except Exception:                                           # noqa: BLE001
+        return False
+    key = str(path)
+    try:
+        st = path.stat()
+    except OSError:
+        return False
+    sig = (st.st_mtime_ns, st.st_size)
+    with _CACHE_LOCK:
+        hit = _SNAPSHOT_CHECK.get(key)
+        if hit is not None and hit[0] == sig:
+            return hit[1]
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        supported = False
+    else:
+        supported = "--snapshot" in text
+    with _CACHE_LOCK:
+        _SNAPSHOT_CHECK[key] = (sig, supported)
+    return supported
+
+
+def _batch_snapshot(root: Path, plan: str | None, preview: bool,
+                    engine_dir: Path | None, extra_env: dict[str, str]) -> dict | None:
+    """Один запуск движка `gate.py --snapshot --json`; `None` — старый движок или сбой.
+
+    Сначала дешёвая проверка текста установленной копии `gate.py`: литерала `--snapshot`
+    нет — старая копия, проба не поднимается вовсе. Литерал есть — запускается проба;
+    сбой (код возврата не 0, stdout не JSON, не объект, нет ключа `plans`, исключение
+    запуска) ставит признак «старый движок» на процесс до `clear_cache()`.
+    """
+    key = _snapshot_disabled_key(root, preview, engine_dir)
+    with _CACHE_LOCK:
+        if key in _OLD_ENGINE:
+            return None
+    if not _snapshot_capable(root, engine_dir):
+        return None
+    args = ["--snapshot", "--json"]
+    if plan:
+        args += ["--plan", str(plan)]
+    try:
+        res = proj.run_engine(root, "gate.py", *args, engine_dir=engine_dir,
+                              extra_env=extra_env)
+    except Exception as exc:                                    # noqa: BLE001 - откатываемся
+        proj.debug_note("snapshot.batch", exc)
+        with _CACHE_LOCK:
+            _OLD_ENGINE.add(key)
+        return None
+    data: Any = None
+    if res.returncode == 0:
+        text = (res.stdout or "").strip()
+        try:
+            data = json.loads(text)
+        except (json.JSONDecodeError, ValueError):
+            data = None
+    if not isinstance(data, dict) or "plans" not in data:
+        with _CACHE_LOCK:
+            _OLD_ENGINE.add(key)
+        return None
+    return data
+
+
+def _apply_batch(root: Path, out: dict, batch: dict) -> None:
+    """Разложить ответ `gate.py --snapshot --json` по ключам снимка.
+
+    `status`/`next` могут быть `None` (проект без планов): пустые значения, не падение.
+    """
+    out["plans"] = [row for row in batch.get("plans") or [] if isinstance(row, dict)]
+    st = batch.get("status")
+    if isinstance(st, dict):
+        out["decision"] = st.get("decision") or {}
+        out["status"] = st.get("status") or ""
+        out["metrics"] = st.get("metrics") or {}
+        out["questions"] = st.get("questions") or []
+    else:
+        out["decision"] = {}
+    quiet = (st.get("pause") or {}) if isinstance(st, dict) else {}
+    if not quiet:
+        quiet = batch.get("pause") or {}
+    out["quiet_hours"] = quiet if isinstance(quiet, dict) else {}
+    pkg = batch.get("next")
+    if isinstance(pkg, dict) and pkg:
+        out["package"] = pkg
+        out["plan"] = {
+            "id": pkg.get("plan_id"),
+            "file": pkg.get("plan_file"),
+            "steps_total": pkg.get("steps_total", 0),
+            "closed": pkg.get("closed") or [],
+            "steps": pkg.get("steps") or [],
+            "next": pkg.get("next"),
+            "note": pkg.get("note") or "",
+        }
+        out["journal"] = journal_tail(root, pkg.get("plan_file"))
+        out["git"] = pkg.get("git") or {}
+
+
 def _build_snapshot(root: Path, plan: str | None, preview: bool, board: str | None) -> dict:
-    """Собрать снимок с нуля: три запуска движка, борда и хвост журнала."""
+    """Собрать снимок с нуля: один запуск движка `--snapshot` (откат — прежние вызовы),
+    борда и хвост журнала."""
     global _ENGINE_RUNS
     started = time.monotonic()
     # Счётчик запусков движка обнуляется началом сборки: на выходе в нём ровно число
@@ -2355,62 +2474,69 @@ def _build_snapshot(root: Path, plan: str | None, preview: bool, board: str | No
             out["errors"].append(roles_error)
     except Exception as exc:                                    # noqa: BLE001 - показываем в UI
         out["errors"].append(f"роли: {exc}")
-    try:
-        out["plans"] = _plans_rows(root, preview, engine_dir, extra_env)
-    except Exception as exc:                                    # noqa: BLE001 - показываем в UI
-        out["errors"].append(f"планы: {exc}")
-    # Черновики читаются без движка: панель показывает их рядом с планами, чтобы
-    # утверждение было кнопкой, а не командой в терминале.
-    out["drafts"] = drafts(root, cfg)
-    chosen = plan
-    if chosen is None and out["plans"]:
-        # по умолчанию — план, у которого есть открытые шаги (иначе первый по номеру)
-        pending = [p["id"] for p in out["plans"]
-                   if str(p.get("next") or "") not in ("", "—", "None")]
-        chosen = str(pending[0]) if pending else str(out["plans"][0]["id"])
-    args = ["--plan", str(chosen)] if chosen else []
-    try:
-        decision = proj.engine_json(root, "gate.py", "--status", *args,
-                                    engine_dir=engine_dir, extra_env=extra_env) or {}
-        out["decision"] = decision.get("decision") or {}
-        out["status"] = decision.get("status") or ""
-        out["metrics"] = decision.get("metrics") or {}
-        # Открытые вопросы шага (8-S5) приходят тем же ответом `--status`: окно с кнопками
-        # в панели и дедлайн автовыбора считает движок, а не страница.
-        out["questions"] = decision.get("questions") or []
-        # Пауза по расписанию (0.28.2) приходит тем же ответом `--status`: своего запуска
-        # движка у неё нет. Ключ называется `quiet_hours`, а не `pause`: `pause` в снимке —
-        # глобальная пауза панели (projects.json), это другая вещь.
-        out["quiet_hours"] = decision.get("pause") or {}
-    except Exception as exc:                                    # noqa: BLE001
-        out["errors"].append(f"решение: {exc}")
-    if not out.get("quiet_hours"):
-        # Запасной путь: `--status` не отдал паузу (нет ни одного плана с журналом или в
-        # копии движка паузы ещё нет). Лишний процесс здесь стоит только в этом случае —
-        # без него панель проекта без планов не сказала бы, почему тики спят.
+    batch = _batch_snapshot(root, plan, preview, engine_dir, extra_env)
+    if batch is not None:
+        # Новый путь: один процесс `gate.py --snapshot --json` уже отдал планы, статус,
+        # паузу и следующий шаг. Отдельные `--plans`, `--status`, `--pause`, `next_step.py`
+        # здесь не зовутся; при пустых `status`/`next` снимок не падает.
+        _apply_batch(root, out, batch)
+        out["drafts"] = drafts(root, cfg)
+    else:
+        # Откат (старая копия движка в проекте или сбойная проба): прежние три вызова.
         try:
-            out["quiet_hours"] = proj.engine_json(root, "gate.py", "--pause",
-                                                  engine_dir=engine_dir,
-                                                  extra_env=extra_env) or {}
-        except Exception as exc:                                # noqa: BLE001 - панель не падает
-            proj.debug_note("snapshot.pause", exc)
-    try:
-        pkg = proj.engine_json(root, "next_step.py", *args,
-                               engine_dir=engine_dir, extra_env=extra_env) or {}
-        out["package"] = pkg
-        out["plan"] = {
-            "id": pkg.get("plan_id"),
-            "file": pkg.get("plan_file"),
-            "steps_total": pkg.get("steps_total", 0),
-            "closed": pkg.get("closed") or [],
-            "steps": pkg.get("steps") or [],
-            "next": pkg.get("next"),
-            "note": pkg.get("note") or "",
-        }
-        out["journal"] = journal_tail(root, pkg.get("plan_file"))
-        out["git"] = pkg.get("git") or {}
-    except Exception as exc:                                    # noqa: BLE001
-        out["errors"].append(f"шаги: {exc}")
+            out["plans"] = _plans_rows(root, preview, engine_dir, extra_env)
+        except Exception as exc:                                # noqa: BLE001 - показываем в UI
+            out["errors"].append(f"планы: {exc}")
+        out["drafts"] = drafts(root, cfg)
+        chosen = plan
+        if chosen is None and out["plans"]:
+            # по умолчанию — план, у которого есть открытые шаги (иначе первый по номеру)
+            pending = [p["id"] for p in out["plans"]
+                       if str(p.get("next") or "") not in ("", "—", "None")]
+            chosen = str(pending[0]) if pending else str(out["plans"][0]["id"])
+        args = ["--plan", str(chosen)] if chosen else []
+        try:
+            decision = proj.engine_json(root, "gate.py", "--status", *args,
+                                        engine_dir=engine_dir, extra_env=extra_env) or {}
+            out["decision"] = decision.get("decision") or {}
+            out["status"] = decision.get("status") or ""
+            out["metrics"] = decision.get("metrics") or {}
+            # Открытые вопросы шага (8-S5) приходят тем же ответом `--status`: окно с кнопками
+            # в панели и дедлайн автовыбора считает движок, а не страница.
+            out["questions"] = decision.get("questions") or []
+            # Пауза по расписанию (0.28.2) приходит тем же ответом `--status`: своего запуска
+            # движка у неё нет. Ключ называется `quiet_hours`, а не `pause`: `pause` в снимке —
+            # глобальная пауза панели (projects.json), это другая вещь.
+            out["quiet_hours"] = decision.get("pause") or {}
+        except Exception as exc:                                # noqa: BLE001
+            out["errors"].append(f"решение: {exc}")
+        if not out.get("quiet_hours"):
+            # Запасной путь: `--status` не отдал паузу (нет ни одного плана с журналом или в
+            # копии движка паузы ещё нет). Лишний процесс здесь стоит только в этом случае —
+            # без него панель проекта без планов не сказала бы, почему тики спят.
+            try:
+                out["quiet_hours"] = proj.engine_json(root, "gate.py", "--pause",
+                                                      engine_dir=engine_dir,
+                                                      extra_env=extra_env) or {}
+            except Exception as exc:                            # noqa: BLE001 - панель не падает
+                proj.debug_note("snapshot.pause", exc)
+        try:
+            pkg = proj.engine_json(root, "next_step.py", *args,
+                                   engine_dir=engine_dir, extra_env=extra_env) or {}
+            out["package"] = pkg
+            out["plan"] = {
+                "id": pkg.get("plan_id"),
+                "file": pkg.get("plan_file"),
+                "steps_total": pkg.get("steps_total", 0),
+                "closed": pkg.get("closed") or [],
+                "steps": pkg.get("steps") or [],
+                "next": pkg.get("next"),
+                "note": pkg.get("note") or "",
+            }
+            out["journal"] = journal_tail(root, pkg.get("plan_file"))
+            out["git"] = pkg.get("git") or {}
+        except Exception as exc:                                # noqa: BLE001
+            out["errors"].append(f"шаги: {exc}")
     # Прогресс шагов (проценты этапов, находки ревью, остаток времени) — по карточкам
     # плана и файлам отчётов. Ошибка прогресса снимок не валит: он вспомогательный.
     out["progress"] = {}

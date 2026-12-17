@@ -71,6 +71,29 @@ def save_json(path: Path, data) -> None:
     atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2))
 
 
+def read_plan_mode(state_dir: Path) -> dict:
+    """Прочитать `plan_mode.json` каталога состояния: `{"plan_mode": bool, "changed_at": str}`.
+
+    Только чтение: каталог и файл не создаются, исключение наружу не выпускается.
+    Файла нет, он битый, не объект или поле `plan_mode` не bool — умолчание
+    «включён» (`{"plan_mode": True, "changed_at": ""}`), та же семантика, что у
+    плагина (`step_pipeline/plan_mode.py::read_mode`). Движок автономен и плагин
+    не импортирует, поэтому читает файл сам.
+    """
+    default = {"plan_mode": True, "changed_at": ""}
+    try:
+        data = json.loads((Path(state_dir) / "plan_mode.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return dict(default)
+    if not isinstance(data, dict):
+        return dict(default)
+    mode = data.get("plan_mode")
+    if not isinstance(mode, bool):
+        return dict(default)
+    changed = data.get("changed_at")
+    return {"plan_mode": mode, "changed_at": changed if isinstance(changed, str) else ""}
+
+
 # ───────────────────────────── блокировка ─────────────────────────────
 
 @dataclass
