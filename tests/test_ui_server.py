@@ -496,10 +496,10 @@ def test_snapshot_cache_skips_engine_when_nothing_changed(server, monkeypatch):
     url = server["url"] + "/api/snapshot?plan=1"
     status, first = get(url)
     assert status == 200 and first["ok"]
-    assert len(calls) == 3                      # планы + решение + шаги
+    assert len(calls) == 1                      # один вызов движка --snapshot
     status, second = get(url)
     assert status == 200 and second["ok"]
-    assert len(calls) == 3                      # второй запрос собран из кэша
+    assert len(calls) == 1                      # второй запрос собран из кэша
     assert [p["id"] for p in second["plans"]] == [p["id"] for p in first["plans"]]
     assert second["plan"]["id"] == first["plan"]["id"]
     assert second["decision"] == first["decision"]
@@ -509,21 +509,21 @@ def test_snapshot_cache_rebuilds_after_state_change(server, monkeypatch):
     calls = engine_counter(monkeypatch)
     url = server["url"] + "/api/snapshot?plan=1"
     assert get(url)[0] == 200
-    assert len(calls) == 3
+    assert len(calls) == 1
     stop = server["root"] / ".pipeline" / "state" / "plan_1_stop.json"
     stop.write_text(json.dumps({"kind": "owner", "reason": "тест"}, ensure_ascii=False),
                     encoding="utf-8")
     status, data = get(url)
     assert status == 200
     assert data["stop"] is True
-    assert len(calls) == 6                      # инвалидация отпечатком, а не по TTL
+    assert len(calls) == 2                      # инвалидация отпечатком, а не по TTL
 
 
 def test_snapshot_cache_rebuilds_after_plan_edit(server, monkeypatch):
     calls = engine_counter(monkeypatch)
     url = server["url"] + "/api/snapshot?plan=1"
     assert get(url)[0] == 200
-    assert len(calls) == 3
+    assert len(calls) == 1
     plan_file = server["root"] / "docs" / "plans" / "1-demo.md"
     text = plan_file.read_text(encoding="utf-8")
     edited = text.replace("| — | S1 | — | — | открыт |",
@@ -534,7 +534,7 @@ def test_snapshot_cache_rebuilds_after_plan_edit(server, monkeypatch):
     assert status == 200
     assert data["plan"]["closed"] == ["S1"]
     assert data["plan"]["next"]["id"] == "S2"
-    assert len(calls) == 6
+    assert len(calls) == 2
 
 
 def test_snapshot_etag_and_304_do_not_touch_engine(server, monkeypatch):
@@ -544,7 +544,7 @@ def test_snapshot_etag_and_304_do_not_touch_engine(server, monkeypatch):
     assert status == 200
     assert body
     assert headers["cache-control"] == "no-cache"
-    assert len(calls) == 3
+    assert len(calls) == 1
     # Первый GET холодный и медленный: после ответа в журнал State ложится строка
     # «медленный запрос: …», а журнал входит в тело снимка и его ETag. Тёплый повтор
     # даёт ETag уже с этой строкой — по нему и проверяем 304.
@@ -554,12 +554,12 @@ def test_snapshot_etag_and_304_do_not_touch_engine(server, monkeypatch):
     assert tag and tag.startswith('"') and tag.endswith('"')
     assert body
     assert headers["cache-control"] == "no-cache"
-    assert len(calls) == 3
+    assert len(calls) == 1
     status, headers, body = get_raw(url, {"If-None-Match": tag})
     assert status == 304
     assert body == b""
     assert headers["etag"] == tag
-    assert len(calls) == 3                      # 304 движок не запускает
+    assert len(calls) == 1                      # 304 движок не запускает
 
 
 @pytest.mark.slow
@@ -604,7 +604,7 @@ def test_events_stream_rebuilds_at_most_once_per_window(server, monkeypatch):
             time.sleep(0.2)
         pushed = wait_event_frame(event, lambda frame: frame["stop"] is True)
         assert pushed is not None, f"кадр со стоп-флагом не пришёл: {event['errors']}"
-        assert len(calls) == 6, f"залп правок дал {len(calls)} запусков движка вместо шести"
+        assert len(calls) == 2, f"залп правок дал {len(calls)} запусков движка вместо двух"
     finally:
         close_events(event)
 
@@ -631,7 +631,7 @@ def test_events_stream_pushes_on_change(server, monkeypatch):
         assert len(frames) >= 2, f"кадр на изменение не пришёл: {event['errors']}"
         pushed = wait_event_frame(event, lambda frame: frame["stop"] is True)
         assert pushed is not None, f"кадр со стоп-флагом не пришёл: {event['errors']}"
-        assert len(calls) == 6                  # ровно одна пересборка, без опроса из страницы
+        assert len(calls) == 2                  # ровно одна пересборка, без опроса из страницы
     finally:
         close_events(event)
 
@@ -4484,7 +4484,7 @@ def test_snapshot_load_engine_calls_equal_build_calls(server):
     data = snapshot.snapshot(server["root"], plan="1", max_age=0)
     absolute = project.calls()
     assert data["load"]["engine_calls"] == absolute
-    assert absolute >= 2, absolute
+    assert absolute >= 1, absolute
 
 
 def test_snapshot_load_empty_history_is_zero(server):

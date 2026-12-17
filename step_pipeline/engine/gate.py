@@ -10820,7 +10820,12 @@ def plans_rows(cfg: config_mod.Config, contexts: dict[str, dict] | None = None) 
                         ctx = None
                     else:
                         contexts[p.plan_id] = ctx
-                view = plan_view(cfg, p, driven, cron_ok, ctx=ctx)
+                # Ключ `ctx` — только когда контекст действительно есть: прежние
+                # подмены `plan_view` в тестах принимают четыре позиционных аргумента.
+                if ctx is not None:
+                    view = plan_view(cfg, p, driven, cron_ok, ctx=ctx)
+                else:
+                    view = plan_view(cfg, p, driven, cron_ok)
                 row = {
                     "id": spec.id,
                     "file": cfg.rel(Path(spec.file)),

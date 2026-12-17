@@ -96,8 +96,6 @@ def strip_times(data: dict) -> dict:
             out["status"]["metrics"].pop("generated_at", None)
     if isinstance(out.get("quiet_hours"), dict):
         out["quiet_hours"].pop("at", None)
-    if isinstance(out.get("next"), dict):
-        out["next"].pop("date", None)
     return out
 
 
