@@ -216,7 +216,8 @@ def test_panel_act_stop_answers_ok_without_waiting(tmp_path: Path, monkeypatch) 
     try:
         started = time.monotonic()
         result = ui_server.act_stop(
-            SimpleNamespace(project=root, note=lambda text: None),
+            SimpleNamespace(project=root, note=lambda text: None,
+                            metrics=SimpleNamespace(engine_run=lambda: None)),
             {"reason": "из панели"})
         elapsed = time.monotonic() - started
     finally:
