@@ -466,6 +466,14 @@
     <button class="tab" data-tab="dispatcher" id="tab-btn-dispatcher" role="tab" tabindex="-1"
             aria-selected="false" aria-controls="tab-dispatcher">Диспетчер</button>
   </nav>
+  <!-- Задания (план 26 S2, расширено 25 S3): общий блок фоновых заданий, виден на всех
+       вкладках; скрыт, пока заданий нет (`renderJobs`). -->
+  <div id="jobs-panel" hidden>
+    <section id="jobs" style="margin-top:16px">
+      <h2>Задания</h2>
+      <div id="jobs-rows"><span class="muted">заданий нет</span></div>
+    </section>
+  </div>
 
   <div class="tab-panel active" id="tab-overview">
   <div class="cols">
@@ -571,12 +579,6 @@
       <h2>Здоровье</h2>
       <div class="ov-grid" id="health-grid"><span class="muted">данных нет</span></div>
       <div class="muted" id="health-note"></div>
-    </section>
-    <!-- Задания (план 26 S2): прогресс и хвост лога фоновых заданий из ключа `jobs` снимка.
-         Ключ наполнит шаг 25-S3; пока его нет, блок показывает «заданий нет». -->
-    <section id="jobs" style="margin-top:16px">
-      <h2>Задания</h2>
-      <div id="jobs-rows"><span class="muted">заданий нет</span></div>
     </section>
     <section style="margin-top:16px">
       <h2>Поток текущего шага</h2>
@@ -1286,6 +1288,14 @@ let etag = null;      // ETag последнего полученного сни
 let stream = null;    // EventSource: поток событий с сервера
 let panelBusy = false; // идёт действие: кнопки гасятся до ответа сервера
 let tickAllowed = true; // доступно ли действие Тик по снимку (стоп-флаг, предпросмотр)
+// Фоновые задания (план 25 S3): долгие действия отвечают 202/job_id и не поднимают
+// общий panelBusy — гаснет только кнопка запущенного действия (longBusy по action),
+// ход и итог приходят кадром снимка (trackedJobs: id → {action, label}).
+const LONG_ACTIONS = ["tick", "dispatcher", "update"];
+// Тело действия обновления плагина для бейджа версии (акт «→ vY»).
+const UPDATE_ACTION = {action: "update"};
+let longBusy = {};
+let trackedJobs = {};
 
 function esc(value) {
   return String(value ?? "").replace(/[&<>"']/g, (c) => (
@@ -1320,7 +1330,9 @@ async function api(path, options) {
 // Возвращает цепочку промисов: вызывающий ждёт её окончания (`act(...).then(...)`,
 // `stepAction`). Без `return` он получал undefined и падал на `.then` ещё до ответа
 // сервера — карточка шага оставалась неперечитанной.
-function act(action, payload = {}) {
+// Долгие действия (план 25 S3) делегируются в actAsync: 202/job_id, без panelBusy.
+function act(action, payload = {}, button = null) {
+  if (LONG_ACTIONS.includes(action)) return actAsync(action, payload, button);
   setBusy(true);
   return api("/api/action", {
     method: "POST",
@@ -1337,6 +1349,62 @@ function act(action, payload = {}) {
     return refresh();
   }).catch((err) => toast(String(err), true))
     .finally(() => setBusy(false));
+}
+
+// Подпись фонового задания для тоста и trackedJobs (совпадает с подписью сервера).
+function jobLabel(action, payload = {}) {
+  if (action === "tick") return "Тик" + (payload.plan ? " · план " + payload.plan : "");
+  if (action === "dispatcher") return "Диспетчер" + (payload.op ? ": " + payload.op : "");
+  if (action === "update") return "Обновление плагина";
+  if (String(action).startsWith("setup:")) return "Установка: " + String(action).slice(6);
+  return actionLabel(action);
+}
+
+// Фоновое действие (план 25 S3, Д12): тело с `async: true`, без setBusy(true) —
+// гасится только кнопка запущенного действия (`longBusy[action]`). На 202 помним
+// job_id в trackedJobs и ждём кадра снимка; на 409 показываем ошибку и следим за
+// активным заданием; на прочих — тост и снятие локальной блокировки.
+function actAsync(action, payload = {}, button = null, path = "/api/action") {
+  const label = jobLabel(action, payload);
+  longBusy[action] = true;
+  if (button && button.tagName === "BUTTON") button.disabled = true;
+  return api(path, {
+    method: "POST",
+    headers: PANEL_HEADERS,
+    body: JSON.stringify({action, async: true,
+      ...(currentProject ? {project: currentProject} : {}), ...payload}),
+  }).then((data) => {
+    const otherProject = payload.project && payload.project !== currentProject;
+    if (data && data.job_id && data.ok !== false) {
+      toast("запущено: " + label);
+      if (otherProject) {
+        // Чужой проект: его задание в наш снимок не попадёт — не ждём кадра.
+        delete longBusy[action];
+        if (button && button.tagName === "BUTTON") button.disabled = false;
+      } else {
+        trackedJobs[data.job_id] = {action, label};
+      }
+      etag = null;
+      refresh();
+      return data;
+    }
+    if (data && data.job_id) {
+      // 409: это же задание уже идёт — показываем причину и следим за его концом.
+      toast(data.error || "задание уже выполняется", true);
+      if (!otherProject) trackedJobs[data.job_id] = {action, label};
+      etag = null;
+      refresh();
+      return data;
+    }
+    toast((data && (data.error || data.stderr)) || "ошибка", true);
+    delete longBusy[action];
+    if (button && button.tagName === "BUTTON") button.disabled = false;
+    return data;
+  }).catch((err) => {
+    toast(String(err), true);
+    delete longBusy[action];
+    if (button && button.tagName === "BUTTON") button.disabled = false;
+  });
 }
 
 function actionLabel(action) {
@@ -1822,7 +1890,7 @@ const ENGINE_ACTIONS = {
   drive:   {label: "Запустить",               run: (project, plan) => planRowCommand("start", project, plan)},
   unblock: {label: "Разблокировать карточку", run: (project, plan) => planRowCommandText(plan)},
   unhold:  {label: "Снять ручной допуск",     run: (project, plan) => act("unhold", {project: project.id, plan: plan.id, step: plan.next})},
-  tick:    {label: "Тик",                     run: (project, plan) => act("tick", {project: project.id, plan: plan.id})},
+  tick:    {label: "Тик",                     run: (project, plan, button) => act("tick", {project: project.id, plan: plan.id}, button)},
   cron:    {label: "Включить джобу стража",   run: (project, plan) => planRowCommandText(plan)},
   none:    {label: "без действия"},
 };
@@ -1989,7 +2057,7 @@ function bindPlanActionsFor(container) {
       planStatus("у вида действия нет кнопки: " + button.dataset.planAct, true);
       return;
     }
-    entry.run(project, plan);
+    entry.run(project, plan, button);
   });
 }
 
@@ -2222,8 +2290,9 @@ function setBusy(busy) {
   });
   if ($("autostart")) $("autostart").disabled = busy;
   // «Тик» включается только когда действие доступно: иначе `.finally` после «Стопа»
-  // вернул бы кнопку в строй при стоп-флаге и до следующего кадра/опроса.
-  $("btn-tick").disabled = busy || !tickAllowed;
+  // вернул бы кнопку в строй при стоп-флаге и до следующего кадра/опроса. И пока идёт
+  // фоновое задание тика (план 25 S3), кнопка тоже погашена.
+  $("btn-tick").disabled = busy || !tickAllowed || Boolean(longBusy["tick"]);
 }
 
 // ── прогресс шага (0.24.0): плитки этапов, находки ревью и остаток времени ──
@@ -2521,7 +2590,7 @@ function renderOverview(data) {
   const tick = $("btn-tick");
   tick.textContent = ov.tick_label || "Тик";
   tick.title = tickAllowed ? (ov.tick_label || "Тик") : (ov.tick_disabled_reason || "");
-  tick.disabled = !tickAllowed || panelBusy;
+  tick.disabled = !tickAllowed || panelBusy || Boolean(longBusy["tick"]);
   // Таблица ролей (19-S6): данные — ключ `roles` снимка, страница ничего не досчитывает.
   renderRoles(data);
 }
@@ -2638,10 +2707,34 @@ function markLoaded(id) {
   el.querySelectorAll(".skeleton").forEach((node) => node.remove());
 }
 
-// Задания (план 26 S2): прогресс и хвост лога фоновых заданий из ключа `jobs` снимка.
-// Пока ключа нет (его наполнит шаг 25-S3), блок честно говорит «заданий нет».
+// Задания (план 26 S2, расширено 25 S3): прогресс и хвост лога фоновых заданий из
+// ключа `jobs` снимка. Блок виден на всех вкладках (#jobs-panel) и скрыт, пока заданий
+// нет; по завершении отслеживаемого задания — тост с итогом и сброс ETag.
 function renderJobs(data) {
   const jobs = (data && data.jobs) || [];
+  const panel = $("jobs-panel");
+  if (panel) panel.hidden = !jobs.length;
+  Object.keys(trackedJobs).forEach((id) => {
+    const tracked = trackedJobs[id] || {};
+    const job = jobs.find((item) => item.id === id);
+    if (!job) { delete trackedJobs[id]; return; }
+    if (job.status === "running") return;
+    delete trackedJobs[id];
+    const action = String(tracked.action || "");
+    delete longBusy[action];
+    if (action === "tick" && $("btn-tick")) {
+      $("btn-tick").disabled = !tickAllowed || panelBusy;
+    }
+    if (job.status === "done") {
+      toast(job.result || "готово");
+      if (action === "update") setTimeout(() => location.reload(), 1500);
+      if (action.startsWith("setup:") && typeof loadSetup === "function") loadSetup();
+    } else {
+      toast(job.error || "ошибка", true);
+    }
+    etag = null;
+    refresh();
+  });
   let html = "";
   if (!jobs.length) {
     html = '<span class="muted">заданий нет</span>';
@@ -2893,6 +2986,7 @@ function routeDispatcherHash() {
 }
 
 async function dispAction(button) {
+  if (longBusy["dispatcher"]) { toast("диспетчер уже выполняется", true); return; }
   const op = button.dataset.dispOp;
   const project = button.dataset.project || "";
   const card = button.dataset.card || "";
@@ -2900,18 +2994,12 @@ async function dispAction(button) {
   const board = button.dataset.board || "";
   const what = op === "archive" ? "Завершить процесс и убрать его из работы?" : "Выполнить действие?";
   if (!window.confirm(what)) return;
-  setBusy(true);
   const payload = {action: "dispatcher", op, project, card, plan, board};
   if (op === "pause") payload.reason = "пауза из диспетчера панели";
-  const data = await api("/api/action", {
-    method: "POST", headers: PANEL_HEADERS, body: JSON.stringify(payload),
-  });
-  if (data && data.ok) toast(`Диспетчер: ${actionLabel(op)} — готово`);
-  else toast(((data && (data.error || data.stderr)) || "ошибка") + "", true);
+  await actAsync("dispatcher", payload, button);
   await loadDispatcher();
   etag = null;
   refresh();
-  setBusy(false);
 }
 
 document.addEventListener("click", (event) => {
@@ -3466,15 +3554,15 @@ function renderSetup(data) {
         <span class="pill ${cls}">${esc(label)}</span></div>
       <div class="muted">${esc(step.hint || "")}</div>
       ${bad ? `<div class="clip bad">${esc(bad)}</div>` : ""}
-      <button data-setup-step="${esc(step.id)}">${esc(action)}</button>
+      <button data-setup-step="${esc(step.id)}"${longBusy["setup:" + step.id] ? " disabled" : ""}>${esc(action)}</button>
     </li>`;
   }).join("") || `<li class="muted">шагов нет</li>`;
   document.querySelectorAll("[data-setup-step]").forEach((button) => {
-    button.onclick = () => runSetupStep(button.dataset.setupStep);
+    button.onclick = () => runSetupStep(button.dataset.setupStep, null, button);
   });
 }
 
-async function runSetupStep(step, extra) {
+async function runSetupStep(step, extra, button = null) {
   clearFieldErrors("setup");
   const values = {
     board: $("setup-board").value.trim(),
@@ -3490,6 +3578,13 @@ async function runSetupStep(step, extra) {
     ...(extra || {}),
   };
   $("setup-log").textContent = "выполняется…";
+  // Тяжёлые шаги мастера (план 25 S3) идут фоновым заданием: 202/job_id, лог и итог
+  // приходят кадром в блок «Задания». Поиск `detect` остаётся синхронным и без async.
+  if (!(extra && extra.detect)) {
+    await actAsync("setup:" + step, {step, values,
+      ...(currentProject ? {project: currentProject} : {})}, button, "/api/setup");
+    return;
+  }
   const data = await api("/api/setup", {
     method: "POST",
     headers: PANEL_HEADERS,
@@ -3519,7 +3614,7 @@ async function runSetupStep(step, extra) {
 }
 
 // D7: поиск chat id и owner id по /start — только чтение, запись отдельным «Выполнить».
-$("setup-detect").onclick = () => runSetupStep("telegram", {detect: "1"});
+$("setup-detect").onclick = () => runSetupStep("telegram", {detect: "1"}, $("setup-detect"));
 
 // ── проверки (план 3 S5): doctor и линтер планов, только чтение ──
 let checksBusy = false;    // запрос проверок в полёте: кнопку не дёргаем дважды
@@ -5161,22 +5256,12 @@ $("btn-theme").onclick = () => applyTheme(currentTheme() === "light" ? "dark" : 
 // Бейдж версии: когда есть новый релиз, клик ставит его (без перезагрузки не обойтись —
 // модули плагина уже загружены в процесс сервера).
 $("ui-ver").onclick = () => {
+  // `ui-ver` — span, не button: блокировка на время обновления — флагом longBusy.
+  if (longBusy["update"]) return;
   const latest = $("ui-ver").dataset.latest || "";
   if (!latest) return;
   if (!confirm("Поставить обновление плагина v" + latest + "?")) return;
-  setBusy(true);
-  api("/api/action", {method: "POST", headers: PANEL_HEADERS,
-                      body: JSON.stringify({action: "update"})})
-    .then((data) => {
-      if (data.ok) {
-        toast(data.message || "плагин обновлён");
-        setTimeout(() => location.reload(), 1500);
-      } else {
-        toast(data.error || "обновление не удалось", true);
-      }
-    })
-    .catch((err) => toast(String(err), true))
-    .finally(() => setBusy(false));
+  actAsync("update", UPDATE_ACTION);
 };
 $("add-project").onclick = () => addProject();
 $("rollout-btn").onclick = () => rolloutEngine();
@@ -5340,7 +5425,7 @@ $("finding-submit").onclick = async () => {
   toast(reason, true);
 };
 
-$("btn-tick").onclick = () => act("tick", currentPlan ? {plan: currentPlan} : {});
+$("btn-tick").onclick = () => act("tick", currentPlan ? {plan: currentPlan} : {}, $("btn-tick"));
 $("project-switch").onchange = (event) => switchProject(event.target.value);
 document.querySelectorAll(".tab").forEach((tab) => {
   tab.onclick = () => showTab(tab.dataset.tab);

@@ -4613,3 +4613,89 @@ def test_health_page_has_section_and_render():
     assert "function renderHealth" in html
     body = html[html.index("function render(data)"):]
     assert "renderHealth(data)" in body
+
+
+def _js_body(html: str, head: str, tail: str = "\nfunction ") -> str:
+    """Тело JS-функции: от объявления до следующего `function ` (или до `\n};`)."""
+    start = html.index(head)
+    end = html.find(tail, start + len(head))
+    return html[start:end if end != -1 else len(html)]
+
+
+def test_index_jobs_markup_and_async_actions():
+    """Статика панели для фоновых заданий (план 25 S3, C8/C9/Д12)."""
+    html = (PLUGIN / "step_pipeline" / "ui" / "index.html").read_text(encoding="utf-8")
+    assert 'id="jobs-panel"' in html
+    assert html.count('id="jobs"') == 1
+    assert html.count('id="jobs-rows"') == 1
+    assert html.count("function renderJobs") == 1
+    assert 'const LONG_ACTIONS = ["tick", "dispatcher", "update"];' in html
+    assert "function actAsync(" in html
+    async_body = _js_body(html, "function actAsync(")
+    assert "async: true" in async_body
+    assert "setBusy(true)" not in async_body
+    render_body = html[html.index("function render(data)"):]
+    render_body = render_body[:render_body.index("\n}\n")]
+    assert "renderJobs(data)" in render_body
+    jobs_body = _js_body(html, "function renderJobs(data)")
+    assert 'paintSection("jobs-rows"' in jobs_body
+    for anchor in ("data.jobs", "progress", ".slice(-20)", "job-log"):
+        assert anchor in jobs_body, anchor
+    for head, tail in (("function runSetupStep(", "\n// D7:"),
+                       ("async function dispAction(", "\ndocument.addEventListener"),
+                       ('$("ui-ver").onclick', "\n$(\"add-project\")")):
+        body = _js_body(html, head, tail)
+        assert ("actAsync" in body) or ("async: true" in body), head
+    # Короткие действия по-прежнему гасят кнопки общим panelBusy/setBusy.
+    assert "function setBusy(" in html
+    assert "panelBusy" in html
+
+
+@pytest.mark.slow
+def test_async_job_progress_arrives_in_events_frame(server, monkeypatch):
+    """Кадр прогресса задания приходит из кэша снимка; кадр done — после сброса кэша.
+
+    Пока задание идёт при неизменных источниках и живом кэше, кадр прогресса не
+    добавляет запусков движка (`build_calls` не растёт); после завершения задания
+    его `finally` сбрасывает кэш, и кадр `done` собирает снимок заново.
+    """
+    monkeypatch.setattr(ui_server, "EVENTS_MAX_SECONDS", 600.0)
+    release = threading.Event()
+    build_calls: list = []
+    original = project.run_engine
+
+    def wrapped(root, name, *args, **kwargs):
+        if any(arg in ("--run", "--stop", "--resume") for arg in args):
+            release.wait(30.0)
+            return subprocess.CompletedProcess([name, *args], 0, "тик выполнен", "")
+        build_calls.append((root, name, *args))
+        return original(root, name, *args, **kwargs)
+
+    monkeypatch.setattr(project, "run_engine", wrapped)
+    event = open_events(server["url"] + "/api/events?plan=1")
+    try:
+        assert wait_frames(event, 1), f"первый кадр не пришёл: {event['errors']}"
+        mark = len(build_calls)
+        status, data = post(server["url"],
+                            {"action": "tick", "plan": "1", "async": True})
+        assert status == 202, f"код {status}, тело: {data}"
+        job_id = data["job_id"]
+
+        def is_running(frame: dict) -> bool:
+            return any(j.get("id") == job_id and j.get("status") == "running"
+                       for j in frame.get("jobs") or [])
+
+        pushed = wait_event_frame(event, is_running)
+        assert pushed is not None, f"кадр running не пришёл: {event['errors']}"
+        assert len(build_calls) == mark, "кадр прогресса запустил движок"
+        release.set()
+
+        def is_done(frame: dict) -> bool:
+            return any(j.get("id") == job_id and j.get("status") == "done"
+                       for j in frame.get("jobs") or [])
+
+        finished = wait_event_frame(event, is_done)
+        assert finished is not None, f"кадр done не пришёл: {event['errors']}"
+    finally:
+        release.set()
+        close_events(event)

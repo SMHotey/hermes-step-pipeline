@@ -87,8 +87,10 @@ import re
 import sqlite3
 import threading
 import time
+import uuid
 import webbrowser
 from collections import deque
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from time import perf_counter
@@ -246,6 +248,11 @@ SNAPSHOT_MAX_AGE = 60.0
 # Витрина `/api/metrics` (план 27 S1): порог «медленного запроса», миллисекунды. Константа
 # модуля, а не ключ `pipeline.json`: значение отдаётся в ответе вместе со счётчиками.
 METRICS_SLOW_MS = 500
+# Фоновые задания панели (план 25 S3): реестр живёт в памяти процесса, окончившаяся запись
+# видна в снимке ещё 10 минут, потом удаляется лениво (при старте задания и чтении снимка).
+JOB_TTL_SECONDS = 600
+JOB_LOG_LINES = 50
+JOB_ACTIONS = ("tick", "dispatcher", "update")
 
 # Уведомления панели (план 3 S10). Это не канал Telegram из `pipeline.json`: здесь только
 # то, что всплывает в браузере и зеркалится в уже настроенный канал.
@@ -467,6 +474,10 @@ class State:
         self.metrics = Metrics()
         # TTL-кэш экрана шага `/api/step` (план 27 S1): ключ → (monotonic, ответ).
         self.step_cache: dict[tuple, tuple[float, dict]] = {}
+        # Реестр фоновых заданий панели (план 25 S3): id задания → запись. Живёт в памяти
+        # процесса; после перезапуска панели заданий нет.
+        self.jobs: dict[str, dict] = {}
+        self.jobs_lock = threading.Lock()
 
     def note(self, text: str) -> None:
         with self.lock:
@@ -475,6 +486,187 @@ class State:
     def tail(self, limit: int = 40) -> list[str]:
         with self.lock:
             return list(self.log)[-limit:]
+
+
+# ── фоновые задания панели (план 25 S3) ──
+def _job_clip(text: str, limit: int = 2000) -> str:
+    return str(text or "")[:limit]
+
+
+def _job_append_log(job: dict, line: str) -> None:
+    """Дописать строку хвоста; старые вытесняются (вызывать под `state.jobs_lock`)."""
+    log = job.setdefault("log", [])
+    log.append(_job_clip(line))
+    if len(log) > JOB_LOG_LINES:
+        del log[:-JOB_LOG_LINES]
+
+
+def _job_progress(state: State, job: dict, text: str) -> None:
+    """Выставить «какой шаг идёт» у задания (под замком реестра)."""
+    with state.jobs_lock:
+        job["progress"] = str(text or "")
+
+
+def _jobs_prune(state: State) -> None:
+    """Удалить окончившиеся задания старше TTL (под `state.jobs_lock`, Д1/Д7)."""
+    now = time.monotonic()
+    for job_id in list(state.jobs):
+        job = state.jobs.get(job_id) or {}
+        if job.get("status") == "running":
+            continue
+        ended = job.get("_ended")
+        if ended is not None and now - float(ended) > JOB_TTL_SECONDS:
+            state.jobs.pop(job_id, None)
+
+
+def jobs_signature(state: State) -> tuple:
+    """Дешёвая подпись реестра заданий: по ней поток событий шлёт кадр (C7, Д10)."""
+    with state.jobs_lock:
+        return tuple(
+            (job.get("id"), job.get("status"), job.get("progress"),
+             len(job.get("log") or []),
+             (job.get("log") or [""])[-1] if job.get("log") else "",
+             job.get("result"), job.get("error"))
+            for job in state.jobs.values()
+        )
+
+
+def jobs_view(state: State) -> list[dict]:
+    """Записи заданий для снимка: копии, новые сверху, просроченные убраны (C5, Д7)."""
+    with state.jobs_lock:
+        _jobs_prune(state)
+        rows = sorted(state.jobs.values(),
+                      key=lambda job: float(job.get("_started") or 0.0), reverse=True)
+        copies = []
+        for job in rows:
+            row = {key: value for key, value in job.items() if not key.startswith("_")}
+            if isinstance(row.get("log"), list):
+                row["log"] = list(row["log"])
+            copies.append(row)
+        return copies
+
+
+def _reset_caches_after_job(state: State) -> None:
+    """Сбросить кэши после фонового действия — те же, что после синхронного (C6, Д8)."""
+    snap.clear_cache()
+    state.projects_cache = None
+    panel_pause.clear_cache()
+    state.step_cache.clear()
+    lock = getattr(Handler, "states_lock", None)
+    states = getattr(Handler, "states", None)
+    if lock is not None and isinstance(states, dict):
+        with lock:
+            others = list(states.values())
+        for other in others:
+            other.step_cache.clear()
+
+
+def _job_label(action: str, payload: dict) -> str:
+    """Человеческая подпись задания для реестра и блока «Задания» (C1)."""
+    if action == "tick":
+        plan = str(payload.get("plan") or "").strip()
+        return "Тик" + (f" · план {plan}" if plan else "")
+    if action == "dispatcher":
+        op = str(payload.get("op") or "").strip().lower()
+        return "Диспетчер" + (f": {op}" if op else "")
+    if action == "update":
+        return "Обновление плагина"
+    return action
+
+
+def _job_progress_text(action: str, payload: dict) -> str:
+    """Стартовый прогресс задания по Д9: какой шаг идёт."""
+    if action == "dispatcher":
+        op = str(payload.get("op") or "").strip().lower()
+        return "диспетчер:" + (f" {op}" if op else " операция")
+    if action == "update":
+        return "обновление плагина"
+    if action == "tick":
+        plan = str(payload.get("plan") or "").strip()
+        return "движок: gate.py --run" + (f" --plan {plan}" if plan else "")
+    return action
+
+
+def start_job(state: State, action: str, label: str, fn) -> dict:
+    """Запустить фоновое задание или отказать 409-ом, если такое уже идёт (C1, Д3).
+
+    `fn(job)` получает запись задания и возвращает словарь той же формы, что синхронное
+    действие. Рабочий поток ловит `Exception`, чтобы необработанное исключение не роняло
+    прогон (`PytestUnhandledThreadExceptionWarning`), и в `finally` сбрасывает кэши.
+    """
+    with state.jobs_lock:
+        _jobs_prune(state)
+        for existing in state.jobs.values():
+            if existing.get("action") == action and existing.get("status") == "running":
+                return {"ok": False, "busy": True, "job_id": existing.get("id"),
+                        "error": f"задание уже выполняется: {existing.get('label') or action}"}
+        job_id = uuid.uuid4().hex[:12]
+        now = time.monotonic()
+        job: dict = {
+            "id": job_id,
+            "action": action,
+            "label": label or action,
+            "started_at": datetime.now().isoformat(timespec="seconds"),
+            "status": "running",
+            "progress": label or f"выполняется: {action}",
+            "log": [_job_clip(f"начато: {label or action}")],
+            "result": "",
+            "error": "",
+            "_started": now,
+            "_ended": None,
+        }
+        state.jobs[job_id] = job
+
+    def worker() -> None:
+        try:
+            result = fn(job)
+        except Exception as exc:                            # noqa: BLE001
+            with state.jobs_lock:
+                job["status"] = "failed"
+                job["progress"] = "ошибка"
+                job["error"] = _job_clip(f"{type(exc).__name__}: {exc}")
+                _job_append_log(job, job["error"])
+                job["_ended"] = time.monotonic()
+        else:
+            with state.jobs_lock:
+                if not isinstance(result, dict):
+                    result = {}
+                for line in result.get("log") or []:
+                    if str(line).strip():
+                        _job_append_log(job, str(line))
+                for key in ("stdout", "stderr"):
+                    text = str(result.get(key) or "").strip()
+                    for line in text.splitlines():
+                        if line.strip():
+                            _job_append_log(job, line)
+                ok = result.get("ok") is True
+                if ok:
+                    message = str(result.get("message") or "").strip()
+                    if not message:
+                        out_lines = [ln.strip() for ln in
+                                     str(result.get("stdout") or "").splitlines()
+                                     if ln.strip()]
+                        message = out_lines[-1] if out_lines else ""
+                    job["status"] = "done"
+                    job["progress"] = "готово"
+                    job["result"] = _job_clip(message or "готово", 300)
+                    job["error"] = ""
+                else:
+                    error = str(result.get("error") or "").strip()
+                    job["status"] = "failed"
+                    job["progress"] = "ошибка"
+                    job["error"] = _job_clip(error or "задание завершилось с ошибкой")
+                    _job_append_log(job, job["error"])
+                job["_ended"] = time.monotonic()
+        finally:
+            try:
+                _reset_caches_after_job(state)
+            except Exception as exc:                        # noqa: BLE001
+                state.note(f"задание {action}: сброс кэшей — {type(exc).__name__}: {exc}")
+
+    thread = threading.Thread(target=worker, daemon=True, name=f"pipeline-job-{action}")
+    thread.start()
+    return job
 
 
 def _run_engine(state: State, *args: str, timeout: int = 900) -> dict:
@@ -491,7 +683,7 @@ def _run_engine(state: State, *args: str, timeout: int = 900) -> dict:
     return {"ok": ok, "stdout": out, "stderr": err}
 
 
-def act_tick(state: State, payload: dict) -> dict:
+def act_tick(state: State, payload: dict, progress=None) -> dict:
     """Тик выбранного плана; план вне ведения отказывается до запуска движка.
 
     Условие проверяет сборщик `snapshot.tick_refusal` — тот же порядок (`normalize` →
@@ -506,7 +698,12 @@ def act_tick(state: State, payload: dict) -> dict:
     if refusal:
         return {"ok": False, "error": refusal}
     extra = ["--plan", plan] if plan else []
+    # Фоновое задание (план 25 S3) видит, какой шаг идёт: движок, затем сборка снимка.
+    if progress is not None:
+        progress("движок: gate.py --run" + (f" --plan {plan}" if plan else ""))
     result = _run_engine(state, "--run", *extra)
+    if progress is not None:
+        progress("снимок состояния")
     result["snapshot"] = snap.snapshot(state.project, plan or None)
     return result
 
@@ -3642,6 +3839,9 @@ class Handler(BaseHTTPRequestHandler):
             if state.update_info:
                 data["update"] = dict(state.update_info)
         data["project_id"] = state.id
+        # Фоновые задания проекта (план 25 S3, C5): список присваивается в копию ответа
+        # `snap.snapshot`, кэш снимка не мутируется; смена реестра меняет ETag.
+        data["jobs"] = jobs_view(state)
         # События внимания (S10): считаются по уже собранному снимку — движок здесь
         # не запускается второй раз (D6), а отметки доставки в тело не попадают (D5).
         data["notify"] = notify_feed(state, plan, data=data)
@@ -3773,6 +3973,9 @@ class Handler(BaseHTTPRequestHandler):
             self._event_frame(body)
             self._deliver_frame(state, body)
             last_ping = last_build = time.monotonic()
+            # Подпись реестра заданий после первого кадра (план 25 S3, Д10): дальше
+            # кадр задания уходит, когда подпись разошлась с этой.
+            jobs_sig = jobs_signature(state)
             while time.monotonic() - started < EVENTS_MAX_SECONDS:
                 # Закрытый сервер не держит поток: `close_server` ставит флаг и останавливает
                 # watcher, `wait` возвращает None, и поток выходит сразу (F03 прогонов 14-S2).
@@ -3793,9 +3996,20 @@ class Handler(BaseHTTPRequestHandler):
                         stamp = current
                         self._event_frame(body)
                         self._deliver_frame(state, body)
+                        jobs_sig = jobs_signature(state)
                         last_ping = now
                     # body is None — чужая сборка или отпечаток уже сменился: stamp не
                     # сдвигаем, кадр уйдёт на следующем витке, когда запись кэша дозреет.
+                elif current == stamp and jobs_signature(state) != jobs_sig:
+                    # Кадр задания (план 25 S3, Д10): источники не менялись, но реестр
+                    # заданий сдвинулся. Тело — только через `_frame_snapshot`, без
+                    # `_deliver_frame` (ход задания в Telegram не зеркалится). `None` —
+                    # jobs_sig и last_ping не сдвигаем, повтор на следующем витке.
+                    body = self._frame_snapshot(plan, state, stamp)
+                    if body is not None:
+                        jobs_sig = jobs_signature(state)
+                        self._event_frame(body)
+                        last_ping = now
                 # Пинг — отдельным условием, не `elif`: отложенная пересборка его не глушит.
                 if now - last_ping >= EVENTS_PING_SECONDS:
                     self.wfile.write(b": ping\n\n")
@@ -4157,12 +4371,45 @@ class Handler(BaseHTTPRequestHandler):
         # значения формы (`.strip()`), поэтому токен с хвостовым переводом строки
         # иначе не совпадает с текстом ошибки и уходит в ответ и в `state.log`.
         token = str(values.get("token") or "").strip()
+        stamp = {"id": state.id, "name": state.name}
+        # Тяжёлые шаги мастера при `"async": true` идут фоновым заданием (C3, Д11);
+        # поиск `detect` остаётся синхронным, даже если клиент прислал флаг.
+        detect = bool(str(values.get("detect") or "").strip())
+        if payload.get("async") is True and not detect:
+            title = setup_flow.SETUP_TITLES.get(step, step)
+            action_name = f"setup:{step}"
+            job_values = dict(values)
+
+            def run_job(job: dict, _step=step, _values=job_values, _token=token,
+                        _title=title) -> dict:
+                _job_progress(state, job, f"мастер: {_title}")
+                _code, body = self._run_setup_step(state, _step, _values, _token)
+                ok = bool(body.get("ok"))
+                error = str(body.get("error") or "")
+                return {"ok": ok, "error": error, "log": body.get("log") or [],
+                        "message": body.get("message")
+                        or ("готово" if ok else (error or _step))}
+
+            started = start_job(state, action_name, f"Установка: {title}", run_job)
+            if started.get("busy"):
+                self._json(409, {"ok": False, "error": started.get("error") or "",
+                                 "job_id": started.get("job_id") or "",
+                                 "action": action_name, "step": step, "project": stamp})
+                return
+            self._json(202, {"ok": True, "started": True, "job_id": started["id"],
+                             "action": action_name, "step": step, "project": stamp})
+            return
+        code, body = self._run_setup_step(state, step, values, token)
+        self._json(code, body)
+
+    def _run_setup_step(self, state: State, step: str, values: dict,
+                        token: str) -> tuple[int, dict]:
+        """Один шаг мастера: синхронный путь и фоновое задание зовут его же (Д11)."""
         try:
             result = setup_flow.run_setup_step(state.project, step, values)
         except Exception as exc:                                # noqa: BLE001
-            self._json(500, {"ok": False, "step": step,
-                             "error": _redact(f"{type(exc).__name__}: {exc}", token)})
-            return
+            return 500, {"ok": False, "step": step,
+                         "error": _redact(f"{type(exc).__name__}: {exc}", token)}
         # Секрет вычищается из всего, что уходит наружу: и в ответ, и в лог панели.
         log = [_redact(str(line), token) for line in result.get("log") or []]
         error = _redact(str(result.get("error") or ""), token)
@@ -4179,7 +4426,7 @@ class Handler(BaseHTTPRequestHandler):
             body["found"] = result["found"]
         if error:
             body["error"] = error
-        self._json(200 if body["ok"] else 400, body)
+        return (200 if body["ok"] else 400), body
 
     # ── реестр проектов: подключение и отключение (план 3 S8) ──
     def _post_projects(self) -> None:
@@ -4369,6 +4616,36 @@ class Handler(BaseHTTPRequestHandler):
             self._json(400, {"ok": False, "project": stamp,
                              "error": f"конвейер не установлен в проект {state.project}: "
                                       f"нет .pipeline/gate.py"})
+            return
+        # Фоновое задание (план 25 S3, C2): долгие действия при `"async": true` отвечают
+        # 202 с `job_id` до вызова движка; синхронный путь без флага остаётся прежним.
+        if payload.get("async") is True and action in JOB_ACTIONS:
+            plan = str(payload.get("plan") or "").strip()
+            if action == "tick" and plan:
+                refusal = snap.tick_refusal(state.project, plan)
+                if refusal:
+                    self._json(400, {"ok": False, "action": action, "project": stamp,
+                                     "error": refusal})
+                    return
+            label = _job_label(action, payload)
+            progress_text = _job_progress_text(action, payload)
+
+            def run_job(job: dict, _action=action, _handler=handler, _payload=payload,
+                        _state=state) -> dict:
+                _job_progress(_state, job, progress_text)
+                if _action == "tick":
+                    return _handler(_state, _payload,
+                                    progress=lambda text: _job_progress(_state, job, text))
+                return _handler(_state, _payload)
+
+            started = start_job(state, action, label, run_job)
+            if started.get("busy"):
+                self._json(409, {"ok": False, "error": started.get("error") or "",
+                                 "job_id": started.get("job_id") or "",
+                                 "action": action, "project": stamp})
+                return
+            self._json(202, {"ok": True, "started": True, "job_id": started["id"],
+                             "action": action, "project": stamp})
             return
         try:
             result = handler(state, payload)
