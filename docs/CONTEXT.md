@@ -348,11 +348,14 @@ hermes pipeline setup --project <путь> --upgrade    # обновить дв�
 hermes pipeline status  --project <путь>
 hermes pipeline run     --project <путь>            # один тик стража
 hermes pipeline ui      --project <путь> --detach
+curl -s http://127.0.0.1:8770/api/health   # живая панель: version и ui_sha (12 hex sha256 step_pipeline/ui/index.html)
 hermes pipeline doctor  --project <путь>
 hermes pipeline setup --project ПУТЬ --telegram-token ТОКЕН --telegram-chat ЧАТ --yes --no-smoke   # включить канал уведомлений
 hermes kanban dispatch --max N   # предел доски (running + запуски тика), а не «сколько карточек запустить»; поверх предела: --max = текущее число живых плюс один
 python tools/panel_bench.py --root . --out docs/reports/2026-12-15_panel-baseline.json   # замер панели: «до» и «после» одной командой
 ```
+
+**Проверка адаптивности панели.** Сузьте окно до ≤ 600 px (400 px в инструментах разработчика): вкладки листаются по горизонтали и сворачиваются кнопкой «Разделы», таблицы показываются карточками с подписями столбцов (`data-label`), кнопки и поля не ниже 44 px, а при `prefers-reduced-motion: reduce` анимации отключены. В консоли ширина прокрутки документа (`document.documentElement.scrollWidth`) не должна превышать ширину окна (`window.innerWidth`). Отданная страница сверяется с файлом: `sha256sum step_pipeline/ui/index.html | cut -c1-12` равен `ui_sha` из `/api/health`.
 
 ## 8. Грабли, уже пойманные (не наступать снова)
 
