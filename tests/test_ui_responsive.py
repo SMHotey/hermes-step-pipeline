@@ -124,6 +124,20 @@ def test_touch_targets_and_reduced_motion():
     assert ":focus-visible" in html
 
 
+def test_header_wraps_and_grid_children_shrink():
+    """T6 (0.68.1): шапка переносится на любой ширине, grid-дети сжимаются (D1/D2)."""
+    html = page()
+    header = block(html, "  header {", "}")
+    assert "flex-wrap: wrap" in header
+    assert "min-width: 0" in block(html, "  header > * {", "}")
+    tabs = block(html, "  .tabs {", "}")
+    assert "flex-wrap: wrap" in tabs
+    mid = media(html, "@media (max-width: 900px)")
+    assert ".cols > *" in mid
+    assert "min-width: 0" in mid
+    assert "overflow-x: auto" in mid
+
+
 def test_tabs_keyboard_and_dialog_focus_trap():
     """T5: вкладки с ролями и стрелками, диалог держит фокус и возвращает его открывателю."""
     html = page()

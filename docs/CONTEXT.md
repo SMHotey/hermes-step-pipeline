@@ -384,6 +384,9 @@ python tools/panel_bench.py --root . --out docs/reports/2026-12-15_panel-baselin
 
 - **Адаптивность и клавиатура панели — 16.12.2026 (план 26 S3).** Брейкпоинты 1200/900/600,
   старый 980 заменён, 380 сохранён последним (его держит `test_index_responsive_380_markup`);
+  шапка переносится на всех ширинах (`header { flex-wrap: wrap }`, 0.68.1 — D1), у grid-детей
+  `.cols`/`.flow`/`.ov-grid` в блоке 900 `min-width: 0` и `section { overflow-x: auto }`
+  (0.68.1 — D2);
   таблицы на 600 — карточки: `data-label` ставит `labelTables` после `paintSection` и после
   прямых `innerHTML`-записей таблиц (`renderProjects`, `renderRunning`, `renderDispatcher`,
   `renderNovice`, `renderNotify`), иначе карточка без подписи столбца; вкладки — roving
