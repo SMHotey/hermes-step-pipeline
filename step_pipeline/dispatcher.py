@@ -22,6 +22,7 @@
 """
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
@@ -53,6 +54,10 @@ TOKEN_WINDOW = 24 * 3600
 #: кнопка «обновить» видела свежий статус, но перерисовка вкладки не читала борды заново.
 CACHE_TTL = 15.0
 _CACHE: dict[str, tuple[float, dict]] = {}
+# Кэши по `mtime` баз (план 25 S4, Д7–Д8): карточки борды и токены профиля. Ключ включает
+# время и размер файла: запись в базу меняет их, и кэш снимается сам.
+_CARDS_CACHE: dict[tuple, list[dict]] = {}
+_TOKENS_CACHE: dict[tuple, dict] = {}
 # Счётчики витрины `/api/metrics` (план 27 S1): попадания и промахи кэша диспетчера.
 # Живут с начала процесса: `clear_cache` их не обнуляет; свой замок — `_CACHE` без него.
 _HITS = 0
@@ -65,6 +70,9 @@ CARD_KEY_RE = re.compile(r"^planloop:(?P<plan>[^:]+):(?P<step>[^:]+):(?P<kind>[^
 def clear_cache() -> None:
     """Сбросить собранный ответ: действие панели могло изменить борду."""
     _CACHE.clear()
+    with _STATS_LOCK:
+        _CARDS_CACHE.clear()
+        _TOKENS_CACHE.clear()
 
 
 def cache_stats() -> dict:
@@ -139,8 +147,29 @@ def roles_of(cfg: dict) -> list[dict]:
     return out
 
 
+def _file_stamp(db: Path) -> tuple[int, int] | None:
+    """`(mtime_ns, size)` файла базы или `None` — нет файла или stat не удался."""
+    try:
+        st = db.stat()
+    except OSError:
+        return None
+    return st.st_mtime_ns, st.st_size
+
+
 def _cards(db: Path) -> list[dict]:
-    """Нетерминальные карточки борды с последней попыткой и разбором ключа."""
+    """Нетерминальные карточки борды с последней попыткой и разбором ключа.
+
+    `task_runs` читается одним запросом и только по активным карточкам (Д7): у
+    терминальных прогоны экрану не нужны, а их в базе со временем большинство.
+    Результат кэшируется по `(путь, mtime_ns, size)` базы; наружу — копии записей.
+    """
+    stamp = _file_stamp(db)
+    key = (str(db), stamp[0], stamp[1]) if stamp is not None else None
+    if key is not None:
+        with _STATS_LOCK:
+            cached = _CARDS_CACHE.get(key)
+        if cached is not None:
+            return copy.deepcopy(cached)
     con = _ro(db)
     if con is None:
         return []
@@ -162,13 +191,22 @@ def _cards(db: Path) -> list[dict]:
                 " FROM tasks WHERE status NOT IN ('done','archived','cancelled')"
                 " ORDER BY created_at DESC").fetchall()
         runs: dict[str, dict] = {}
-        try:
-            for run in con.execute(
-                    "SELECT task_id, status, outcome, error, summary, started_at, ended_at"
-                    " FROM task_runs ORDER BY id DESC").fetchall():
-                runs.setdefault(str(run["task_id"]), dict(run))
-        except sqlite3.Error:
-            pass
+        active_ids = [str(row["id"]) for row in rows if row["id"] is not None]
+        if active_ids:
+            try:
+                # Последняя попытка на активную карточку: строки терминальных карточек
+                # не читаются вовсе. Список параметров режется на пачки по 500 — лимит
+                # параметров SQLite не должен ломать экран на большой борде.
+                for start in range(0, len(active_ids), 500):
+                    chunk = active_ids[start:start + 500]
+                    marks = ",".join("?" for _ in chunk)
+                    sql = ("SELECT task_id, status, outcome, error, summary, started_at,"
+                           " ended_at FROM task_runs WHERE task_id IN (" + marks + ")"
+                           " AND id IN (SELECT MAX(id) FROM task_runs GROUP BY task_id)")
+                    for run in con.execute(sql, chunk).fetchall():
+                        runs.setdefault(str(run["task_id"]), dict(run))
+            except sqlite3.Error:
+                runs = {}
     finally:
         con.close()
     out: list[dict] = []
@@ -184,6 +222,12 @@ def _cards(db: Path) -> list[dict]:
         card["plan"], card["step"], card["kind"] = _card_ref(card)
         card["actions"] = _card_actions(str(card.get("status") or ""))
         out.append(card)
+    if key is not None:
+        with _STATS_LOCK:
+            # Одна запись на файл базы: старые mtime той же борды не копятся.
+            for stale in [item for item in _CARDS_CACHE if item[0] == key[0] and item != key]:
+                _CARDS_CACHE.pop(stale, None)
+            _CARDS_CACHE[key] = copy.deepcopy(out)
     return out
 
 
@@ -262,10 +306,20 @@ def _token_stats(profile: str, root: Path, now: float) -> dict:
             "all_sessions": 0, "model": "", "window_hours": TOKEN_WINDOW // 3600}
     if not db.is_file():
         return base
+    root_text = str(Path(root).resolve())
+    stamp = _file_stamp(db)
+    # Минутная корзина в ключе (Д8): SQL-окно `started_at >= now - TOKEN_WINDOW` скользит
+    # со временем, и без неё «сутки» замёрзли бы до следующей записи в базу.
+    key = ((profile, root_text, stamp[0], stamp[1], int(now // 60))
+           if stamp is not None else None)
+    if key is not None:
+        with _STATS_LOCK:
+            cached = _TOKENS_CACHE.get(key)
+        if cached is not None:
+            return dict(cached)
     con = _ro(db)
     if con is None:
         return base
-    root_text = str(Path(root).resolve())
     patterns = (root_text, root_text.replace("\\", "/"), root_text + os.sep,
                 root_text.replace("\\", "/") + "/")
     where = "(cwd IN (?,?,?,?) OR cwd LIKE ? OR git_repo_root IN (?,?))"
@@ -285,7 +339,7 @@ def _token_stats(profile: str, root: Path, now: float) -> dict:
         return base
     finally:
         con.close()
-    return {
+    result = {
         "input": _int(row[1]), "output": _int(row[2]),
         "cached": _int(row[3]) + _int(row[4]), "cache_write": _int(row[4]),
         "sessions": _int(row[0]), "model": str(row[5] or ""),
@@ -293,6 +347,14 @@ def _token_stats(profile: str, root: Path, now: float) -> dict:
         "all_cached": _int(old[3]), "all_sessions": _int(old[0]),
         "window_hours": TOKEN_WINDOW // 3600,
     }
+    if key is not None:
+        with _STATS_LOCK:
+            # Старые корзины того же профиля и проекта не копятся: одна запись на пару.
+            for stale in [item for item in _TOKENS_CACHE
+                          if item[0] == key[0] and item[1] == key[1] and item != key]:
+                _TOKENS_CACHE.pop(stale, None)
+            _TOKENS_CACHE[key] = dict(result)
+    return result
 
 
 def _hours(seconds: float) -> str:
@@ -363,6 +425,10 @@ def build(projects: list[dict], now: float | None = None) -> dict:
                 "plan": card.get("plan") or "", "step": card.get("step") or "",
                 "kind": card.get("kind") or "",
                 "problem": card.get("problem") or "",
+                # Итог последней попытки карточки (план 25 S4, T3): те же поля, что у
+                # `_cards`; добавлены строкой процесса, существующие ключи не менялись.
+                "run_status": str(card.get("run_status") or ""),
+                "run_outcome": str(card.get("run_outcome") or ""),
                 "actions": card.get("actions") or [],
                 "age": _hours(_age(card, now)),
                 "heartbeat_age": (_hours(now - float(card["last_heartbeat_at"]))

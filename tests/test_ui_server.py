@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import gzip
 import json
 import os
 import re
@@ -68,9 +69,15 @@ def server(tmp_path: Path, hermes_stub: Path):
 def get(url: str) -> tuple[int, dict]:
     try:
         with urllib.request.urlopen(url, timeout=REQUEST_TIMEOUT) as response:
-            return response.status, json.loads(response.read().decode("utf-8"))
+            raw = response.read()
+            if (response.headers.get("Content-Encoding") or "").lower() == "gzip":
+                raw = gzip.decompress(raw)
+            return response.status, json.loads(raw.decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        return exc.code, json.loads(exc.read().decode("utf-8") or "{}")
+        raw = exc.read()
+        if (exc.headers.get("Content-Encoding") or "").lower() == "gzip":
+            raw = gzip.decompress(raw)
+        return exc.code, json.loads(raw.decode("utf-8") or "{}")
 
 
 def post(url: str, payload: dict, headers: dict | None = None) -> tuple[int, dict]:
@@ -81,9 +88,15 @@ def post(url: str, payload: dict, headers: dict | None = None) -> tuple[int, dic
                                               **(headers or {})})
     try:
         with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:
-            return response.status, json.loads(response.read().decode("utf-8"))
+            raw = response.read()
+            if (response.headers.get("Content-Encoding") or "").lower() == "gzip":
+                raw = gzip.decompress(raw)
+            return response.status, json.loads(raw.decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        return exc.code, json.loads(exc.read().decode("utf-8") or "{}")
+        raw = exc.read()
+        if (exc.headers.get("Content-Encoding") or "").lower() == "gzip":
+            raw = gzip.decompress(raw)
+        return exc.code, json.loads(raw.decode("utf-8") or "{}")
 
 
 def stop_file(server) -> Path:
@@ -105,13 +118,25 @@ def engine_counter(monkeypatch) -> list:
 
 
 def get_raw(url: str, headers: dict | None = None) -> tuple[int, dict, bytes]:
-    """GET с заголовками: 304 приходит HTTPError'ом с пустым телом. Заголовки — в нижнем регистре."""
+    """GET с заголовками: 304 приходит HTTPError'ом с пустым телом. Заголовки — в нижнем регистре.
+
+    Сжатое тело (`Content-Encoding: gzip`) разжимается: хелпер читает ответ, а не байты
+    провода; заголовки не меняются.
+    """
     request = urllib.request.Request(url, headers=headers or {})
     try:
         with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:
-            return response.status, {k.lower(): v for k, v in response.headers.items()}, response.read()
+            raw = response.read()
+            heads = {k.lower(): v for k, v in response.headers.items()}
+            if heads.get("content-encoding") == "gzip":
+                raw = gzip.decompress(raw)
+            return response.status, heads, raw
     except urllib.error.HTTPError as exc:
-        return exc.code, {k.lower(): v for k, v in exc.headers.items()}, exc.read()
+        raw = exc.read()
+        heads = {k.lower(): v for k, v in exc.headers.items()}
+        if heads.get("content-encoding") == "gzip":
+            raw = gzip.decompress(raw)
+        return exc.code, heads, raw
 
 
 #: Страховка от зависания ожидания кадра, секунды. Это НЕ ожидание по часам: кадр будит

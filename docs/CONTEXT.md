@@ -359,6 +359,40 @@ python tools/panel_bench.py --root . --out docs/reports/2026-12-15_panel-baselin
 
 ## 8. Грабли, уже пойманные (не наступать снова)
 
+- **Дешёвые запросы панели: кэш `/api/step` по отпечатку и ETag, SQL диспетчера, SWR `/api/projects`, gzip — 21.12.2026 (план 25 S4, шаг 25-S4).**
+  `/api/step` (`Handler._get_step`) держит в `State.step_cache` `(тело, ETag)` по ключу
+  `(state.id, plan, шаг, limit, board, snapshot.step_fingerprint(...))`: отпечаток — только `stat`
+  источников (конфиг, план, постановка, отчёты ревью шага и плана, реестр находок плана и
+  **реестр находок шага** `step-{план}-{ШАГ}-findings.md`, файлы состояния и прогоны шага,
+  борда) плюс строка HEAD из `.git` без запуска git (`_git_head`). `step_findings` из
+  `_step_findings_view` входит и в тело, и в ETag: правка реестра вне действий панели сбрасывает
+  кэш отпечатком. Повтор без изменений — `304` (попадание кэша), повтор без `If-None-Match` —
+  `200` с тем же телом (контракт 27-S1). `snapshot._git_show` кэширует успешный результат по
+  `(root, sha, limit)` (потолок 32 записи, наружу `deepcopy`, ошибки не кэшируются) — `limit` в
+  ключе, потому что дифф обрезан по нему. `dispatcher._cards` читает `task_runs` одним SQL
+  только по нетерминальным `task_id IN (...)` с последней попыткой
+  (`id IN (SELECT MAX(id) ... GROUP BY task_id)`), `_cards` и `_token_stats` кэшируются по
+  `(путь, mtime_ns, size)` базы (у токенов ещё минутная корзина — окно `started_at >= now -
+  TOKEN_WINDOW` скользит), `clear_cache()` чистит оба словаря; в строку процесса `build`
+  добавлены `run_status`/`run_outcome`. `/api/projects` — stale-while-revalidate: старый ответ
+  старше `CACHE_TTL` отдаётся сразу, свежий собирает один daemon-поток `pipeline-projects`
+  (`State.projects_lock`/`projects_refreshing`), ошибка уходит в `state.note` и старый ответ
+  живёт. Ловушка: запись кэша несёт третий элемент — отпечаток досок `(id, mtime_ns, size)`;
+  если доска изменилась с момента сборки, сводка собирается синхронно (иначе
+  `test_capacity_counts_running_and_ready` видит старую занятость слотов), SWR — только когда
+  доска не менялась; запись без отпечатка (тест T4 кладёт пару) идёт по SWR. Сбросы
+  `projects_cache = None` действиями оставлены — после действия следующий GET собирает
+  синхронно. `stats.cycle_metrics` считается один раз на отпечаток снимка плюс
+  `docs/research/*.md` (`snapshot._CYCLE_CACHE`), наружу копия; `_snapshot_with_version` больше
+  не разбирает и не сериализует тело повторно (`version`/`ui_sha` кладёт `_snapshot_body` до
+  единственного `_json_bytes`); `ui_sha`/`plugin_version` кэшируются по `(путь, mtime_ns, size)`.
+  `Handler._send` сжимает JSON/HTML ≥ 1024 байт при `Accept-Encoding: gzip` (`Vary:
+  Accept-Encoding` для обоих видов всегда, `Content-Length` по факту), `/` отдаёт ETag/304 и
+  `Cache-Control: no-cache`; тест-хелперы `get`/`post`/`get_raw` разжимают gzip. Вторая ловушка:
+  `test_ui_metrics.py::test_slow_request_counted_and_logged` подменяет `ui_server.perf_counter`
+  парой значений, а замер после отправки ответа гонялся с восстановлением часов (на HEAD красный
+  примерно в трети прогонов) — `_measure` теперь считает мс до записи тела в `_send`, а в
+  `finally` берёт готовое число. `stats.py` и golden-вердикты шаг не менял.
 - **Фоновые задания панели: `async: true` — совместимое расширение (`202`/`409`) — 16.12.2026 (план 25 S3, шаг 25-S3).**
   Реестр `State.jobs` (id → запись) и `jobs_lock` живут в памяти процесса: `start_job` чистит
   просроченные записи (TTL 600 с после конца) и держит хвост лога ≤ 50 строк, `jobs_view`

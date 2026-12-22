@@ -23,6 +23,7 @@
 """
 from __future__ import annotations
 
+import copy
 import dataclasses
 import datetime
 import json
@@ -130,6 +131,13 @@ _ENGINE_RUNS = 0
 # установленной копии `gate.py` (`(mtime_ns, size)` → есть ли литерал `--snapshot`).
 _OLD_ENGINE: set[tuple] = set()
 _SNAPSHOT_CHECK: dict[str, tuple[tuple[int, int], bool]] = {}
+
+# Кэш `git show` (план 25 S4, Д3): ключ `(root, sha, limit)` → результат. Только успешные
+# ответы; наружу отдаётся глубокая копия, иначе вызывающий мутировал бы запись кэша.
+_GIT_SHOW_CACHE: dict[tuple, dict] = {}
+GIT_SHOW_CACHE_LIMIT = 32
+# Кэш метрик цикла (план 25 S4, Д9): ключ `str(root)` → (отпечаток источников, метрики).
+_CYCLE_CACHE: dict[str, tuple[tuple, dict]] = {}
 
 
 def cache_stats() -> dict:
@@ -453,6 +461,107 @@ def fingerprint(root: Path, plan: str | None = None, preview: bool = False,
     return tuple(sorted(entries))
 
 
+def _git_head(root: Path) -> str:
+    """HEAD репозитория из файлов `.git`, без запуска git (план 25 S4, Д2).
+
+    `ref: refs/...` → содержимое `.git/refs/...`; ссылки нет — строка из `packed-refs`;
+    отсоединённый HEAD — его sha; git нет или файл не читается — пустая строка.
+    """
+    try:
+        git_dir = Path(root) / ".git"
+        if git_dir.is_file():
+            # Рабочее дерево `git worktree`: `.git` — файл `gitdir: путь`.
+            text = git_dir.read_text(encoding="utf-8", errors="replace").strip()
+            if not text.startswith("gitdir:"):
+                return ""
+            git_dir = (Path(root) / text.split(":", 1)[1].strip()).resolve()
+        head = (git_dir / "HEAD").read_text(encoding="utf-8", errors="replace").strip()
+        if not head:
+            return ""
+        if not head.startswith("ref:"):
+            return head
+        ref = head.split(":", 1)[1].strip()
+        try:
+            return (git_dir / ref).read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            pass
+        packed = (git_dir / "packed-refs").read_text(encoding="utf-8", errors="replace")
+        for line in packed.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or line.startswith("^"):
+                continue
+            parts = line.split()
+            if len(parts) >= 2 and parts[1] == ref:
+                return parts[0]
+        return ""
+    except OSError:
+        return ""
+
+
+def step_fingerprint(root: Path, plan_id, step_id, board: str | None = None) -> tuple:
+    """Отпечаток источников экрана шага: только `stat` и HEAD, без чтения и git (Д2).
+
+    Входят всё, что читает `step_detail` и ответ `/api/step`: конфиг, файл плана,
+    постановка, отчёты ревью шага и плана, реестр находок плана и реестр находок шага
+    (`step-{план}-{ШАГ}-findings.md`), файлы состояния и прогоны шага, борда, строка HEAD
+    и сам ключ (проект, план, шаг, борда). Список отсортирован.
+    """
+    root = Path(root)
+    cfg = proj.read_config(root)
+    paths = cfg.get("paths") or {}
+    plan = str(plan_id or "").strip()
+    if plan.isdecimal():
+        plan = str(int(plan))
+    step = str(step_id or "").strip().upper()
+    reviews_dir = root / str(paths.get("reviews") or "docs/reviews")
+    entries: list[tuple] = [_stat_entry("config", root / "pipeline.json")]
+    plan_file = _plan_file_of(root, cfg, plan)
+    entries.append(_stat_entry("plan", plan_file) if plan_file is not None
+                   else ("plan", 0, 0))
+    prompt = _prompt_file(root, cfg, plan, step)
+    entries.append(_stat_entry("prompt", prompt) if prompt is not None else ("prompt", 0, 0))
+    entries.append(_stat_entry("review-step", reviews_dir / f"{plan}-{step}.md"))
+    entries.append(_stat_entry("review-plan", reviews_dir / f"plan-{plan}.md"))
+    entries.append(_stat_entry("plan-findings", reviews_dir / f"plan-{plan}-findings.md"))
+    # Реестр находок шага читает `_step_findings_view` по исходному номеру плана.
+    raw_plan = str(plan_id or "").strip()
+    entries.append(_stat_entry("step-findings",
+                               reviews_dir / f"step-{raw_plan}-{step}-findings.md"))
+    state = proj.state_dir(root)
+    try:
+        state_files = sorted(path for path in state.glob("*") if path.is_file())
+    except OSError:
+        state_files = []
+    entries.extend(_stat_entry("state:" + path.name, path) for path in state_files)
+    try:
+        run_files = sorted((state / "runs").glob(f"plan-{plan}-{step}-*"))
+    except OSError:
+        run_files = []
+    entries.extend(_stat_entry("run:" + path.name, path) for path in run_files)
+    entries.append(_stat_entry("board", proj.board_db(root, board)))
+    entries.append(("git-head", _git_head(root), 0))
+    entries.extend([
+        ("key:root", str(root), 0),
+        ("key:plan", plan, 0),
+        ("key:step", step, 0),
+        ("key:board", str(board or ""), 0),
+    ])
+    return tuple(sorted(entries))
+
+
+def _cycle_fingerprint(root: Path, cfg: dict, plan: str | None, preview: bool,
+                       board: str | None) -> tuple:
+    """Отпечаток источников метрик цикла: отпечаток снимка плюс артефакты разведки (Д9)."""
+    entries = list(fingerprint(root, plan, preview, board))
+    research = root / str((cfg.get("paths") or {}).get("research") or "docs/research")
+    try:
+        files = sorted(research.glob("*.md"))
+    except OSError:
+        files = []
+    entries.extend(_stat_entry("research:" + path.name, path) for path in files)
+    return tuple(sorted(entries))
+
+
 def clear_cache() -> None:
     """Очистить кэш снимков: тестам для изоляции, действиям — как страховка после записи.
 
@@ -469,6 +578,8 @@ def clear_cache() -> None:
         # снимок снова пробует `--snapshot` (счётчики S1 не трогаем — они с начала процесса).
         _OLD_ENGINE.clear()
         _SNAPSHOT_CHECK.clear()
+        _GIT_SHOW_CACHE.clear()
+        _CYCLE_CACHE.clear()
     try:
         from . import panel_pause
     except ImportError:          # pragma: no cover - ручной запуск файлом
@@ -1511,7 +1622,11 @@ def _plan_findings(root: Path, cfg: dict, plan_id: str) -> dict:
 
 
 def _git_show(root: Path, sha: str, limit: int = STEP_LINES, timeout: int = 30) -> dict:
-    """`git show` коммита шага: сводка целиком, дифф — с обрезкой и явной пометкой."""
+    """`git show` коммита шага: сводка целиком, дифф — с обрезкой и явной пометкой.
+
+    Успешный результат кэшируется по `(root, sha, limit)` (Д3): `limit` в ключе, потому
+    что дифф обрезан по нему; ошибки не кэшируются, наружу — глубокая копия записи.
+    """
     sha = str(sha or "").strip().lower()
     rows = {"sha": sha, "short": sha[:7], "available": False, "error": "",
             "stat": "", "diff": {"text": "", "shown": 0, "total": 0, "truncated": False,
@@ -1519,6 +1634,11 @@ def _git_show(root: Path, sha: str, limit: int = STEP_LINES, timeout: int = 30) 
     if not _SHA_RE.match(sha):
         rows["error"] = "в отчёте ревью нет коммита шага"
         return rows
+    key = (str(root), sha, int(limit))
+    with _CACHE_LOCK:
+        cached = _GIT_SHOW_CACHE.get(key)
+    if cached is not None:
+        return copy.deepcopy(cached)
     base = ["git", "-C", str(root)]
     try:
         stat = proj.run([*base, "show", "--stat", "--no-color", "--format=%h %s", sha],
@@ -1539,6 +1659,13 @@ def _git_show(root: Path, sha: str, limit: int = STEP_LINES, timeout: int = 30) 
                          f"git show --patch {sha}: код {patch.returncode}")[:400]
         return rows
     rows["diff"] = _clip((patch.stdout or "").strip(), limit)
+    if rows["available"] and not rows["error"]:
+        with _CACHE_LOCK:
+            _GIT_SHOW_CACHE[key] = copy.deepcopy(rows)
+            extra = len(_GIT_SHOW_CACHE) - GIT_SHOW_CACHE_LIMIT
+            if extra > 0:
+                for stale in list(_GIT_SHOW_CACHE)[:extra]:
+                    _GIT_SHOW_CACHE.pop(stale, None)
     return rows
 
 
@@ -2568,7 +2695,15 @@ def _build_snapshot(root: Path, plan: str | None, preview: bool, board: str | No
     out["stage"] = ACTION_LABELS.get(decision.get("action") or "", decision.get("action") or "")
     out["stop"] = any(_plan_stopped(p) for p in out["plans"])
     out["overview"] = _overview(root, cfg, out)
-    cycle = stats.cycle_metrics(root, cfg)
+    cycle_stamp = _cycle_fingerprint(root, cfg, plan, preview, board)
+    with _CACHE_LOCK:
+        cycle_cached = _CYCLE_CACHE.get(str(root))
+    if cycle_cached is not None and cycle_cached[0] == cycle_stamp:
+        cycle = dict(cycle_cached[1])
+    else:
+        cycle = stats.cycle_metrics(root, cfg)
+        with _CACHE_LOCK:
+            _CYCLE_CACHE[str(root)] = (cycle_stamp, dict(cycle))
     cycle["tiles"] = stats.cycle_tiles(cycle)
     # Метрики автономии (план 9, S6, D5): шесть плиток для вкладки «Обзор» и готовая
     # строка для `hermes pipeline status` — страница и статус своих чисел не считают.

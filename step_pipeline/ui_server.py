@@ -79,6 +79,7 @@ from __future__ import annotations
 
 import contextlib
 import difflib
+import gzip
 import hashlib
 import io
 import json
@@ -138,23 +139,54 @@ except ImportError:  # pragma: no cover
     import update  # type: ignore
 
 UI_FILE = Path(__file__).resolve().parent / "ui" / "index.html"
+# Кэши `plugin_version` и `ui_sha` (план 25 S4, Д5): ключ — (путь, mtime_ns, size).
+# Пока файл не менялся, он не перечитывается; путь в ключе — тест подменяет `UI_FILE`.
+_PLUGIN_VERSION_CACHE: dict[tuple, str] = {}
+_UI_SHA_CACHE: dict[tuple, str] = {}
+_UI_CACHE_LOCK = threading.Lock()
+
 
 def plugin_version() -> str:
     """Версия плагина из plugin.yaml — панель показывает, что именно отдаёт сервер."""
+    path = Path(__file__).resolve().parent / "plugin.yaml"
     try:
-        text = (Path(__file__).resolve().parent / "plugin.yaml").read_text(encoding="utf-8")
+        st = path.stat()
+    except OSError:
+        return "0"
+    key = (str(path), st.st_mtime_ns, st.st_size)
+    with _UI_CACHE_LOCK:
+        cached = _PLUGIN_VERSION_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        text = path.read_text(encoding="utf-8")
     except OSError:
         return "0"
     match = re.search(r"(?m)^version:\s*['\"]?([^'\"\s]+)", text)
-    return match.group(1) if match else "0"
+    value = match.group(1) if match else "0"
+    with _UI_CACHE_LOCK:
+        _PLUGIN_VERSION_CACHE[key] = value
+    return value
 
 
 def ui_sha() -> str:
     """Отпечаток отдаваемой страницы: отличает свежий UI от старой копии плагина."""
     try:
-        return hashlib.sha256(UI_FILE.read_bytes()).hexdigest()[:12]
+        st = UI_FILE.stat()
     except OSError:
         return ""
+    key = (str(UI_FILE), st.st_mtime_ns, st.st_size)
+    with _UI_CACHE_LOCK:
+        cached = _UI_SHA_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        value = hashlib.sha256(UI_FILE.read_bytes()).hexdigest()[:12]
+    except OSError:
+        return ""
+    with _UI_CACHE_LOCK:
+        _UI_SHA_CACHE[key] = value
+    return value
 
 
 def busy_version(host: str, port: int, timeout: float = 0.5) -> str | None:
@@ -245,6 +277,9 @@ EVENTS_MIN_BUILD = 3.0
 # reconnect раз в 25 с пересобирал снимок и запускал движок трижды. Сроки в тексте («простой»,
 # время попытки) могут отставать на минуту — страница тикает ими сама (`tickTimes`).
 SNAPSHOT_MAX_AGE = 60.0
+# Сжатие ответов (план 25 S4, Д10): JSON и HTML меньше этого размера не сжимаются — на
+# коротких ответах заголовок gzip дороже выигрыша.
+GZIP_MIN_BYTES = 1024
 # Витрина `/api/metrics` (план 27 S1): порог «медленного запроса», миллисекунды. Константа
 # модуля, а не ключ `pipeline.json`: значение отдаётся в ответе вместе со счётчиками.
 METRICS_SLOW_MS = 500
@@ -311,6 +346,14 @@ def _if_none_match(header: str | None) -> str:
     if value.startswith("W/"):
         value = value[2:].strip()
     return value.strip('"').strip()
+
+
+def _accepts_gzip(header: str | None) -> bool:
+    """Есть ли в `Accept-Encoding` токен `gzip` (параметры после `;` отбрасываются)."""
+    for part in str(header or "").split(","):
+        if part.split(";", 1)[0].strip().lower() == "gzip":
+            return True
+    return False
 
 
 def _redact(text: str, secret: str) -> str:
@@ -445,7 +488,12 @@ class State:
         self.checks_lock = threading.Lock()
         # Сводка реестра (план 3 S6): кэш на CACHE_TTL, чтобы переключение вкладок
         # не запускало `gate.py --plans` по каждому проекту (D8).
-        self.projects_cache: tuple[float, dict] | None = None
+        # Значение: (monotonic, payload) или (monotonic, payload, отпечаток доски) — план 25 S4.
+        self.projects_cache: tuple | None = None
+        # Обновление сводки в фоне (план 25 S4, Д6): stale-while-revalidate — старый ответ
+        # отдаётся сразу, свежий собирает один поток на состояние.
+        self.projects_lock = threading.Lock()
+        self.projects_refreshing = False
         # Уведомления (план 3 S10): отметки доставки живут в памяти сервера — после
         # перезапуска событие может напомнить о себе ещё раз, зато не нужен второй файл
         # состояния и нет риска «потерять» отправку при падении.
@@ -472,8 +520,9 @@ class State:
         # Витрина работы панели (план 27 S1): свой объект метрик, пока состояние не
         # привязано к серверу (`make_server` подменяет его общим на сервер).
         self.metrics = Metrics()
-        # TTL-кэш экрана шага `/api/step` (план 27 S1): ключ → (monotonic, ответ).
-        self.step_cache: dict[tuple, tuple[float, dict]] = {}
+        # Кэш экрана шага `/api/step` по отпечатку источников (план 27 S1; ключ и значение
+        # уточнены планом 25 S4, Д1): ключ → (тело ответа, ETag).
+        self.step_cache: dict[tuple, tuple[bytes, str]] = {}
         # Реестр фоновых заданий панели (план 25 S3): id задания → запись. Живёт в памяти
         # процесса; после перезапуска панели заданий нет.
         self.jobs: dict[str, dict] = {}
@@ -3320,6 +3369,19 @@ class Handler(BaseHTTPRequestHandler):
               extra: dict[str, str] | None = None,
               cache_control: str = "no-store") -> None:
         try:
+            started = getattr(self, "_measure_started", None)
+            if started is not None and getattr(self, "_measure_ms", None) is None:
+                self._measure_ms = int(round((perf_counter() - started) * 1000))
+            headers = dict(extra or {})
+            compressible = kind.startswith("application/json") or kind.startswith("text/html")
+            if compressible:
+                # `Vary` ставится всегда для сжимаемых видов (и со сжатием, и без): прокси
+                # не должен отдать сжатое тело клиенту без gzip.
+                headers.setdefault("Vary", "Accept-Encoding")
+                if (body and code != 304 and len(body) >= GZIP_MIN_BYTES
+                        and _accepts_gzip(self.headers.get("Accept-Encoding"))):
+                    body = gzip.compress(body)
+                    headers["Content-Encoding"] = "gzip"
             self.send_response(code)
             self.send_header("Content-Type", kind)
             self.send_header("Content-Length", str(len(body)))
@@ -3327,7 +3389,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Connection", "close")
             self.send_header("Content-Security-Policy", CSP)
-            for name, value in (extra or {}).items():
+            for name, value in headers.items():
                 self.send_header(name, value)
             self.end_headers()
             self.wfile.write(body)
@@ -3552,17 +3614,87 @@ class Handler(BaseHTTPRequestHandler):
             summary["idle"] = {"text": snap._duration(max(0, int(time.time() - float(since))))}
         return summary
 
+    def _projects_build(self) -> dict:
+        """Собрать сводку реестра с нуля: строки всех проектов реестра (Д6)."""
+        return {"ok": True, "default": self.state.id,
+                "preview": bool(self.state.preview),
+                "projects": [self._project_summary(row) for row in self.registry]}
+
+    def _projects_stamp(self) -> tuple:
+        """Дешёвый отпечаток досок реестра: `(id, mtime_ns, size)` файла борды (Д6).
+
+        Доска меняется часто и читается дёшево: если она изменилась с момента сборки
+        сводки, старый ответ соврал бы о занятости слотов и очереди — такую сводку
+        собираем заново. Не изменилась — старый ответ отдаётся сразу, а свежий
+        (с дорогими `gate.py --plans`) собирает фоновый поток.
+        """
+        entries: list[tuple] = []
+        for row in self.registry:
+            root = Path(str(row.get("root") or "."))
+            state = self._state_of(row)
+            db = proj.board_db(root, state.board)
+            try:
+                st = db.stat()
+                entries.append((str(row.get("id") or ""), st.st_mtime_ns, st.st_size))
+            except OSError:
+                entries.append((str(row.get("id") or ""), 0, 0))
+        return tuple(entries)
+
+    def _projects_refresh(self) -> None:
+        """Запустить один фоновый поток обновления сводки (Д6, stale-while-revalidate)."""
+        state = self.state
+        with state.projects_lock:
+            if state.projects_refreshing:
+                return
+            state.projects_refreshing = True
+        thread = threading.Thread(target=self._projects_refresh_worker, daemon=True,
+                                  name="pipeline-projects")
+        try:
+            thread.start()
+        except Exception as exc:                                # noqa: BLE001
+            with state.projects_lock:
+                state.projects_refreshing = False
+            state.note(f"сводка проектов: {type(exc).__name__}: {exc}")
+
+    def _projects_refresh_worker(self) -> None:
+        """Фоновая пересборка сводки: ошибка уходит в журнал состояния, старый ответ живёт."""
+        state = self.state
+        try:
+            payload = self._projects_build()
+            state.projects_cache = (time.monotonic(), payload, self._projects_stamp())
+        except Exception as exc:                                # noqa: BLE001
+            state.note(f"сводка проектов: {type(exc).__name__}: {exc}")
+            cached = state.projects_cache
+            if cached is not None:
+                # Время кэша обновляется: следующий повтор не раньше TTL.
+                kept = tuple(cached[2:3])
+                state.projects_cache = (time.monotonic(), cached[1], *kept)
+        finally:
+            with state.projects_lock:
+                state.projects_refreshing = False
+
     def _projects_payload(self) -> dict:
-        """Сводка реестра с кэшем на CACHE_TTL: один `State` сервера держит его (D8)."""
+        """Сводка реестра: кэш на CACHE_TTL, старый ответ — с фоновым обновлением (Д6)."""
         metrics = self.state.metrics
         cached = self.state.projects_cache
-        if cached is not None and time.monotonic() - cached[0] <= snap.CACHE_TTL:
+        if cached is not None:
+            if time.monotonic() - cached[0] <= snap.CACHE_TTL:
+                metrics.cache("projects", hit=True)
+                return cached[1]
+            stamp = cached[2] if len(cached) > 2 else None
+            if stamp is not None and stamp != self._projects_stamp():
+                # Доска изменилась после сборки: отвечаем свежей сводкой, а не старым
+                # телом (иначе занятость слотов и очередь отставали бы на запрос).
+                payload = self._projects_build()
+                self.state.projects_cache = (time.monotonic(), payload, self._projects_stamp())
+                metrics.cache("projects", hit=False)
+                return payload
+            # Старый ответ отдаётся сразу, свежий собирает один фоновый поток.
             metrics.cache("projects", hit=True)
+            self._projects_refresh()
             return cached[1]
-        payload = {"ok": True, "default": self.state.id,
-                   "preview": bool(self.state.preview),
-                   "projects": [self._project_summary(row) for row in self.registry]}
-        self.state.projects_cache = (time.monotonic(), payload)
+        payload = self._projects_build()
+        self.state.projects_cache = (time.monotonic(), payload, self._projects_stamp())
         metrics.cache("projects", hit=False)
         return payload
 
@@ -3794,16 +3926,10 @@ class Handler(BaseHTTPRequestHandler):
 
         *ttl* — срок жизни кэша для запроса. `None` — ждать свежий ответ; поток событий так
         больше не делает: он идёт с `ttl=SNAPSHOT_MAX_AGE`, а изменение источников кэш снимает
-        отпечатком (план 25 S2).
+        отпечатком (план 25 S2). `version` и `ui_sha` кладёт `_snapshot_body` до единственной
+        сериализации (план 25 S4, Д4): разбор и повторная сборка тела здесь не нужны.
         """
-        body = self._snapshot_body(plan, state, ttl=ttl)
-        try:
-            data = json.loads(body.decode("utf-8"))
-        except ValueError:
-            return body
-        data["version"] = plugin_version()
-        data["ui_sha"] = ui_sha()
-        return json.dumps(data, ensure_ascii=False).encode("utf-8")
+        return self._snapshot_body(plan, state, ttl=ttl)
 
     def _snapshot_body(self, plan: str | None, state: State | None = None,
                        ttl: float | None = SNAPSHOT_MAX_AGE) -> bytes:
@@ -3855,6 +3981,8 @@ class Handler(BaseHTTPRequestHandler):
             data["attention"] = {"available": False, "items": [], "total": 0,
                                  "note": f"нет данных: {type(exc).__name__}: {exc}"}
         data["ok"] = True
+        data["version"] = plugin_version()
+        data["ui_sha"] = ui_sha()
         return _json_bytes(data)
 
     def _event_frame(self, body: bytes) -> None:
@@ -4046,11 +4174,17 @@ class Handler(BaseHTTPRequestHandler):
             run()
             return
         self._request_state = self.state
-        started = perf_counter()
+        self._measure_started = perf_counter()
+        self._measure_ms: int | None = None
         try:
             run()
         finally:
-            ms = int(round((perf_counter() - started) * 1000))
+            # Если ответ ушёл через `_send`, время уже посчитано до записи тела: так
+            # замер не зависит от того, когда клиент успел прочитать ответ и сменить
+            # часы (гонка теста `test_slow_request_counted_and_logged`).
+            ms = self._measure_ms
+            if ms is None:
+                ms = int(round((perf_counter() - self._measure_started) * 1000))
             state = getattr(self, "_request_state", None) or self.state
             metrics = getattr(state, "metrics", None) or getattr(self.state, "metrics", None)
             if metrics is not None and metrics.record(f"{method} {path}", ms):
@@ -4063,7 +4197,14 @@ class Handler(BaseHTTPRequestHandler):
                 body = UI_FILE.read_bytes()
             except OSError:
                 body = "<h1>ui/index.html не найден</h1>".encode("utf-8")
-            self._send(200, body, "text/html; charset=utf-8")
+            # ETag/304 по несжатому телу (Д11): одинаков для gzip и identity.
+            tag = _etag(body)
+            if _if_none_match(self.headers.get("If-None-Match")) == tag.strip('"'):
+                self._send(304, b"", "text/html; charset=utf-8", extra={"ETag": tag},
+                           cache_control="no-cache")
+                return
+            self._send(200, body, "text/html; charset=utf-8", extra={"ETag": tag},
+                       cache_control="no-cache")
             return
         if path == "/api/snapshot":
             state = self._choose_project(self._query().get("project"))
@@ -4181,42 +4322,53 @@ class Handler(BaseHTTPRequestHandler):
         if not plan_id or not step_id:
             self._json(400, {"ok": False, "error": "нужны параметры plan и id (например, ?plan=3&id=S3)"})
             return
-        # Короткий TTL-кэш экрана шага (план 27 S1, Д2): попадание отдаётся из памяти,
-        # 400/404 не кэшируются, сохранённый ответ не мутируется.
+        # Кэш экрана шага по отпечатку источников (план 25 S4, Д1): попадание отдаётся
+        # из памяти, повтор без изменений — 304; 400/404 не кэшируются.
         limit = self._line_limit(query)
-        key = (state.id, plan_id, step_id, limit, state.board or "")
+        board = state.board or ""
+        finger = snap.step_fingerprint(state.project, plan_id, step_id, board=state.board)
+        prefix = (state.id, plan_id, step_id, limit, board)
+        key = (*prefix, finger)
         cached = state.step_cache.get(key)
-        if cached is not None and time.monotonic() - cached[0] <= snap.CACHE_TTL:
+        if cached is not None:
             state.metrics.cache("step", hit=True)
-            self._json(200, cached[1])
+            body, etag = cached
+        else:
+            state.metrics.cache("step", hit=False)
+            try:
+                data = snap.step_detail(state.project, plan_id, step_id,
+                                        limit=limit, board=state.board)
+            except ValueError as exc:
+                self._json(400, {"ok": False, "error": str(exc)})
+                return
+            except Exception as exc:                            # noqa: BLE001
+                self._json(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+                return
+            if not (data.get("contract") or {}).get("found"):
+                self._json(404, {"ok": False,
+                                 "error": (data.get("contract") or {}).get("error")
+                                 or f"шаг {step_id} не найден в плане {plan_id}"})
+                return
+            # Реестр находок шага (план 26 S4, Д4): собирается поверх ответа снимка, без правки
+            # `snapshot.py`; ошибка чтения реестра шаг не роняет. Входит в тело и в ETag.
+            try:
+                cfg_view = proj.read_config(Path(state.project))
+                data["step_findings"] = _step_findings_view(Path(state.project), cfg_view,
+                                                            plan_id, step_id)
+            except Exception:                                   # noqa: BLE001
+                data["step_findings"] = {
+                    "exists": False, "path": "", "rows": [], "open": 0, "blocking": 0,
+                    "closed": 0, "shown": 0, "total": 0, "note": "реестр находок шага не прочитан"}
+            body = _json_bytes(data)
+            etag = _etag(body)
+            # На один экран и лимит держим одну запись: старые отпечатки убираются.
+            for old in [item for item in state.step_cache if item[:5] == prefix]:
+                state.step_cache.pop(old, None)
+            state.step_cache[key] = (body, etag)
+        if _if_none_match(self.headers.get("If-None-Match")) == etag.strip('"'):
+            self._send(304, b"", extra={"ETag": etag}, cache_control="no-cache")
             return
-        state.metrics.cache("step", hit=False)
-        try:
-            data = snap.step_detail(state.project, plan_id, step_id,
-                                    limit=limit, board=state.board)
-        except ValueError as exc:
-            self._json(400, {"ok": False, "error": str(exc)})
-            return
-        except Exception as exc:                                # noqa: BLE001
-            self._json(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
-            return
-        if not (data.get("contract") or {}).get("found"):
-            self._json(404, {"ok": False,
-                             "error": (data.get("contract") or {}).get("error")
-                             or f"шаг {step_id} не найден в плане {plan_id}"})
-            return
-        # Реестр находок шага (план 26 S4, Д4): собирается поверх ответа снимка, без правки
-        # `snapshot.py`; ошибка чтения реестра шаг не роняет.
-        try:
-            cfg_view = proj.read_config(Path(state.project))
-            data["step_findings"] = _step_findings_view(Path(state.project), cfg_view,
-                                                        plan_id, step_id)
-        except Exception:                                       # noqa: BLE001
-            data["step_findings"] = {
-                "exists": False, "path": "", "rows": [], "open": 0, "blocking": 0,
-                "closed": 0, "shown": 0, "total": 0, "note": "реестр находок шага не прочитан"}
-        state.step_cache[key] = (time.monotonic(), data)
-        self._json(200, data)
+        self._send(200, body, extra={"ETag": etag}, cache_control="no-cache")
 
     def _get_file(self) -> None:
         """Текст файла проекта: только внутри корня, обрезка с явной пометкой."""
