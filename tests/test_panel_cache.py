@@ -483,6 +483,11 @@ def test_dispatcher_reads_runs_only_for_active_cards(tmp_path: Path, monkeypatch
 def test_projects_stale_cache_answers_immediately_and_refreshes_once(server, monkeypatch):
     """T4: `/api/projects` отдаёт старый кэш сразу, свежий собирает один поток."""
     url, state = server["url"], server["state"]
+    # Фоновая пересборка сводки поднимает движок (`gate.py --plans`): процесс на
+    # секунды, а на медленной машине — дольше десяти. Предмет T4 — механика
+    # stale-while-revalidate, а не скорость движка, поэтому строки планов пустые:
+    # ожидания ниже перестают зависеть от часов машины.
+    monkeypatch.setattr(ui_server.panel_pause, "plans", lambda root: [])
     old_payload = {"ok": True, "default": state.id, "preview": False,
                    "projects": [{"id": "stale"}]}
     state.projects_cache = (time.monotonic() - 1000.0, old_payload)
