@@ -267,7 +267,17 @@ def test_two_subscribers_both_receive_change_frame(server, monkeypatch):
     Чужая сборка по ключу в момент изменения не должна отдать одному из подписчиков
     прошлую запись кэша кадром: отпечаток уже сдвинут, следующий тик watcher-а его не
     меняет, и изменение терялось насовсем.
+
+    Роли заданы порядком захода в `fingerprint` (позиция 0 — сборщик, 1 — второй
+    подписчик, он отвечает прошлым снимком), а не номером вызова
+    `_snapshot_with_version`: между этими двумя точками поток может быть вытеснен, и
+    счётчик вызовов расходился с порядком координации («второй подписчик не дошёл до
+    снимка» под нагрузкой хоста). Тик watcher-а и минимальный интервал сборки сведены
+    к нулю — тест не ждёт реальные секунды, стороны встречаются на событиях.
     """
+    guard = 30.0
+    monkeypatch.setattr(ui_server, "FINGERPRINT_WATCH_SECONDS", 0.05)
+    monkeypatch.setattr(ui_server, "EVENTS_MIN_BUILD", 0.0)
     builds: list[int] = []
     coordinating = {"on": False}
     both_entered = threading.Event()
@@ -276,15 +286,15 @@ def test_two_subscribers_both_receive_change_frame(server, monkeypatch):
     release_build = threading.Event()
     stop_file = server["root"] / ".pipeline" / "state" / "plan_1_stop.json"
     probe_calls: list[int] = []
+    probe_threads: list[int] = []
     probe_lock = threading.Lock()
-    snapshot_calls = {"n": 0}
 
     def stub_build(root, plan, preview, board):
         number = len(builds) + 1
         builds.append(number)
         if coordinating["on"] and number == 2:
             build_started.set()
-            release_build.wait(timeout=20.0)
+            release_build.wait(timeout=guard)
         return {"marker": number, "plans": [], "stop": stop_file.exists()}
 
     original_probe = snapshot.fingerprint
@@ -294,23 +304,21 @@ def test_two_subscribers_both_receive_change_frame(server, monkeypatch):
             with probe_lock:
                 position = len(probe_calls)
                 probe_calls.append(position)
+                probe_threads.append(threading.get_ident())
             if position == 0:
-                both_entered.wait(timeout=20.0)
+                both_entered.wait(timeout=guard)
             else:
                 both_entered.set()
-                build_started.wait(timeout=20.0)
+                build_started.wait(timeout=guard)
         return original_probe(*args, **kwargs)
 
     original_snapshot = ui_server.Handler._snapshot_with_version
 
     def coordinated_snapshot(self, plan, state=None, ttl=ui_server.SNAPSHOT_MAX_AGE):
-        number = None
-        if coordinating["on"]:
-            with probe_lock:
-                snapshot_calls["n"] += 1
-                number = snapshot_calls["n"]
         body = original_snapshot(self, plan, state, ttl=ttl)
-        if number == 2:
+        with probe_lock:
+            observer = probe_threads[1] if len(probe_threads) >= 2 else None
+        if coordinating["on"] and observer is not None and threading.get_ident() == observer:
             second_returned.set()
         return body
 
@@ -327,11 +335,11 @@ def test_two_subscribers_both_receive_change_frame(server, monkeypatch):
         coordinating["on"] = True
         write_atomic(stop_file, json.dumps({"kind": "owner", "reason": "тест"},
                                            ensure_ascii=False))
-        assert build_started.wait(timeout=15.0), "сборка по изменению не стартовала"
-        assert second_returned.wait(timeout=15.0), "второй подписчик не дошёл до снимка"
+        assert build_started.wait(timeout=guard), "сборка по изменению не стартовала"
+        assert second_returned.wait(timeout=guard), "второй подписчик не дошёл до снимка"
         release_build.set()
         for name, event in (("первый", first), ("второй", second)):
-            pushed = wait_event_frame(event, lambda frame: frame.get("stop") is True, limit=15.0)
+            pushed = wait_event_frame(event, lambda frame: frame.get("stop") is True, limit=guard)
             assert pushed is not None, (
                 f"{name} подписчик не дождался изменения: {event['errors']}")
             tail = event["frames"][1:]
