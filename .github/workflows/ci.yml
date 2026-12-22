@@ -42,7 +42,9 @@ jobs:
         with:
           python-version: "3.11"
       - name: Зависимости
-        run: python -m pip install --upgrade pip pytest coverage==7.17.0
+        run: python -m pip install --upgrade pip pytest coverage==7.17.0 ruff==0.17.4
+      - name: Линтер (ruff)
+        run: ruff check .
       - name: Тесты с покрытием (подпроцессы движка тоже меряются)
         run: python -m coverage run --parallel-mode -m pytest
       - name: Свести данные покрытия
@@ -72,7 +74,9 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Зависимости
-        run: python -m pip install --upgrade pip pytest coverage==7.17.0
+        run: python -m pip install --upgrade pip pytest coverage==7.17.0 ruff==0.17.4
+      - name: Линтер (ruff)
+        run: ruff check .
       - name: Тесты с покрытием (подпроцессы движка тоже меряются)
         run: python -m coverage run --parallel-mode -m pytest
       - name: Свести данные покрытия
