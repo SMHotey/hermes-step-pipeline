@@ -378,11 +378,14 @@ python tools/panel_bench.py --root . --out docs/reports/2026-12-15_panel-baselin
   старше `CACHE_TTL` отдаётся сразу, свежий собирает один daemon-поток `pipeline-projects`
   (`State.projects_lock`/`projects_refreshing`), ошибка уходит в `state.note` и старый ответ
   живёт. Ловушка: запись кэша несёт третий элемент — отпечаток досок `(id, mtime_ns, size)`;
-  если доска изменилась с момента сборки, сводка собирается синхронно (иначе
-  `test_capacity_counts_running_and_ready` видит старую занятость слотов), SWR — только когда
-  доска не менялась; запись без отпечатка (тест T4 кладёт пару) идёт по SWR. Сбросы
+  если доска изменилась с момента сборки, синхронно пересчитывается только дешёвая занятость
+  слотов (`_projects_fresh_capacity`, один SQL борды — иначе `test_capacity_counts_running_and_ready`
+  видит старую занятость), а полную сводку (`_project_summary`, `gate.py --plans`) догоняет
+  фоновый поток; запись без отпечатка (тест T4 кладёт пару) идёт по чистому SWR. Сбросы
   `projects_cache = None` действиями оставлены — после действия следующий GET собирает
-  синхронно. `stats.cycle_metrics` считается один раз на отпечаток снимка плюс
+  синхронно. `step_fingerprint` берёт `pipeline.json` для путей `paths.*` из `_CONFIG_CACHE`
+  по `(root, mtime_ns, size)`: при неизменном конфиге содержимое не перечитывается.
+  `stats.cycle_metrics` считается один раз на отпечаток снимка плюс
   `docs/research/*.md` (`snapshot._CYCLE_CACHE`), наружу копия; `_snapshot_with_version` больше
   не разбирает и не сериализует тело повторно (`version`/`ui_sha` кладёт `_snapshot_body` до
   единственного `_json_bytes`); `ui_sha`/`plugin_version` кэшируются по `(путь, mtime_ns, size)`.
@@ -390,9 +393,10 @@ python tools/panel_bench.py --root . --out docs/reports/2026-12-15_panel-baselin
   Accept-Encoding` для обоих видов всегда, `Content-Length` по факту), `/` отдаёт ETag/304 и
   `Cache-Control: no-cache`; тест-хелперы `get`/`post`/`get_raw` разжимают gzip. Вторая ловушка:
   `test_ui_metrics.py::test_slow_request_counted_and_logged` подменяет `ui_server.perf_counter`
-  парой значений, а замер после отправки ответа гонялся с восстановлением часов (на HEAD красный
-  примерно в трети прогонов) — `_measure` теперь считает мс до записи тела в `_send`, а в
-  `finally` берёт готовое число. `stats.py` и golden-вердикты шаг не менял.
+  парой значений, а замер в `finally` после отправки ответа гонялся с восстановлением часов
+  (на HEAD красный примерно в трети прогонов) — `_measure` теперь фиксирует `perf_counter`
+  один раз на запрос (локальная привязка `clock`): замер по-прежнему в `finally`, но пара
+  чтений идёт по одним часам. `stats.py` и golden-вердикты шаг не менял.
 - **Фоновые задания панели: `async: true` — совместимое расширение (`202`/`409`) — 16.12.2026 (план 25 S3, шаг 25-S3).**
   Реестр `State.jobs` (id → запись) и `jobs_lock` живут в памяти процесса: `start_job` чистит
   просроченные записи (TTL 600 с после конца) и держит хвост лога ≤ 50 строк, `jobs_view`

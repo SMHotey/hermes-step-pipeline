@@ -531,6 +531,36 @@ def test_projects_stale_cache_answers_immediately_and_refreshes_once(server, mon
     assert data["ok"] is True and "default" in data and "preview" in data
     assert data["projects"] and data["projects"][0]["id"] != "stale"
 
+    # Доска изменилась после сборки: свежая занятость слотов считается сразу (дешёвый
+    # SQL), а полная сборка (`_project_summary`) в запрос не входит — она в фоне.
+    board_payload = {"ok": True, "default": state.id, "preview": False,
+                     "projects": [{"id": state.id, "name": state.id, "installed": True,
+                                   "capacity": {"occupied": 999, "limit": 0}}]}
+    state.projects_cache = (time.monotonic() - 1000.0, board_payload, (("old", 0, 0),))
+    hold = threading.Event()
+    started2 = threading.Event()
+
+    def hold_summary(self, row):
+        started2.set()
+        hold.wait(30.0)
+        return original_summary(self, row)
+
+    monkeypatch.setattr(ui_server.Handler, "_project_summary", hold_summary)
+    t0 = time.monotonic()
+    code, _, body = raw_get(url + "/api/projects")
+    elapsed = time.monotonic() - t0
+    assert code == 200
+    assert elapsed < 2.0, f"изменившаяся доска ждала полную сборку: {elapsed:.2f} с"
+    data = json.loads(body.decode("utf-8"))
+    assert data["projects"][0]["capacity"] != {"occupied": 999, "limit": 0}
+    assert state.projects_cache[2] != (("old", 0, 0),)
+    assert started2.wait(10.0), "фоновый поток обновления не начался"
+    hold.set()
+    deadline = time.monotonic() + 10.0
+    while state.projects_refreshing and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert not state.projects_refreshing
+
     # Ветка ошибки: старый ответ остаётся, причина — в журнале состояния
     def boom_summary(self, row):
         raise RuntimeError("сбой сводки")

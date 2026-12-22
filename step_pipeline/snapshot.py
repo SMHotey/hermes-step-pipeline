@@ -138,6 +138,10 @@ _GIT_SHOW_CACHE: dict[tuple, dict] = {}
 GIT_SHOW_CACHE_LIMIT = 32
 # Кэш метрик цикла (план 25 S4, Д9): ключ `str(root)` → (отпечаток источников, метрики).
 _CYCLE_CACHE: dict[str, tuple[tuple, dict]] = {}
+# Кэш конфига проекта (план 25 S4, Д2): ключ `(root, mtime_ns, size)` → `pipeline.json`.
+# `step_fingerprint` зовётся на каждый `/api/step`: пути `paths.*` нужны до `stat`, а
+# читать и разбирать конфиг при неизменном файле — лишняя работа на запрос.
+_CONFIG_CACHE: dict[tuple, dict] = {}
 
 
 def cache_stats() -> dict:
@@ -397,6 +401,31 @@ def _stat_entry(label: str, path: Path) -> tuple:
         return (label, 0, 0)
 
 
+def _cached_config(root: Path) -> dict:
+    """`pipeline.json` проекта из кэша по `(root, mtime_ns, size)` (план 25 S4, Д2).
+
+    Перечитывается только когда `stat` конфига изменился: при неизменном файле
+    `step_fingerprint` не читает и не разбирает его содержимое.
+    """
+    root = Path(root)
+    path = root / "pipeline.json"
+    try:
+        st = path.stat()
+    except OSError:
+        return proj.read_config(root)
+    key = (str(root), st.st_mtime_ns, st.st_size)
+    with _CACHE_LOCK:
+        cached = _CONFIG_CACHE.get(key)
+    if cached is not None:
+        return cached
+    cfg = proj.read_config(root)
+    with _CACHE_LOCK:
+        for old in [item for item in _CONFIG_CACHE if item[0] == key[0]]:
+            _CONFIG_CACHE.pop(old, None)
+        _CONFIG_CACHE[key] = cfg
+    return cfg
+
+
 def fingerprint(root: Path, plan: str | None = None, preview: bool = False,
                 board: str | None = None) -> tuple:
     """Отпечаток источников снимка: только `stat`, без чтения содержимого.
@@ -504,10 +533,12 @@ def step_fingerprint(root: Path, plan_id, step_id, board: str | None = None) -> 
     Входят всё, что читает `step_detail` и ответ `/api/step`: конфиг, файл плана,
     постановка, отчёты ревью шага и плана, реестр находок плана и реестр находок шага
     (`step-{план}-{ШАГ}-findings.md`), файлы состояния и прогоны шага, борда, строка HEAD
-    и сам ключ (проект, план, шаг, борда). Список отсортирован.
+    и сам ключ (проект, план, шаг, борда). Список отсортирован. Содержимое конфига
+    берётся из кэша по `(mtime_ns, size)`: пути `paths.*` нужны до `stat`, а сам
+    `pipeline.json` входит в отпечаток отдельной записью `config`.
     """
     root = Path(root)
-    cfg = proj.read_config(root)
+    cfg = _cached_config(root)
     paths = cfg.get("paths") or {}
     plan = str(plan_id or "").strip()
     if plan.isdecimal():
@@ -580,6 +611,7 @@ def clear_cache() -> None:
         _SNAPSHOT_CHECK.clear()
         _GIT_SHOW_CACHE.clear()
         _CYCLE_CACHE.clear()
+        _CONFIG_CACHE.clear()
     try:
         from . import panel_pause
     except ImportError:          # pragma: no cover - ручной запуск файлом

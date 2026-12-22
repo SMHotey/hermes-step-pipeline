@@ -3369,9 +3369,6 @@ class Handler(BaseHTTPRequestHandler):
               extra: dict[str, str] | None = None,
               cache_control: str = "no-store") -> None:
         try:
-            started = getattr(self, "_measure_started", None)
-            if started is not None and getattr(self, "_measure_ms", None) is None:
-                self._measure_ms = int(round((perf_counter() - started) * 1000))
             headers = dict(extra or {})
             compressible = kind.startswith("application/json") or kind.startswith("text/html")
             if compressible:
@@ -3673,6 +3670,32 @@ class Handler(BaseHTTPRequestHandler):
             with state.projects_lock:
                 state.projects_refreshing = False
 
+    def _projects_fresh_capacity(self, payload: dict) -> dict:
+        """Копия сводки со свежей занятостью слотов: дешёвый SQL борды, без движка.
+
+        Отпечаток доски `_projects_stamp` меняет каждый heartbeat, поэтому полную сборку
+        `_projects_build` на такой запрос не ждём: пересчитываем только `capacity` (одно
+        чтение SQLite), остальные поля догоняет фоновый поток `pipeline-projects`.
+        """
+        by_id = {str(row.get("id") or ""): row for row in self.registry}
+        projects: list = []
+        for row in payload.get("projects") or []:
+            if not isinstance(row, dict):
+                projects.append(row)
+                continue
+            reg = by_id.get(str(row.get("id") or ""))
+            if reg is None or not row.get("installed"):
+                projects.append(row)
+                continue
+            fresh = dict(row)
+            state = self._state_of(reg)
+            try:
+                fresh["capacity"] = _capacity(Path(str(reg.get("root") or ".")), state)
+            except Exception as exc:                            # noqa: BLE001
+                fresh["error"] = f"{type(exc).__name__}: {exc}"
+            projects.append(fresh)
+        return dict(payload, projects=projects)
+
     def _projects_payload(self) -> dict:
         """Сводка реестра: кэш на CACHE_TTL, старый ответ — с фоновым обновлением (Д6)."""
         metrics = self.state.metrics
@@ -3683,11 +3706,13 @@ class Handler(BaseHTTPRequestHandler):
                 return cached[1]
             stamp = cached[2] if len(cached) > 2 else None
             if stamp is not None and stamp != self._projects_stamp():
-                # Доска изменилась после сборки: отвечаем свежей сводкой, а не старым
-                # телом (иначе занятость слотов и очередь отставали бы на запрос).
-                payload = self._projects_build()
-                self.state.projects_cache = (time.monotonic(), payload, self._projects_stamp())
-                metrics.cache("projects", hit=False)
+                # Доска изменилась после сборки: свежую занятость слотов считаем сразу
+                # (дешёвый SQL), полную сборку не ждём — её догоняет фоновый поток.
+                payload = self._projects_fresh_capacity(cached[1])
+                self.state.projects_cache = (time.monotonic(), payload,
+                                             self._projects_stamp())
+                metrics.cache("projects", hit=True)
+                self._projects_refresh()
                 return payload
             # Старый ответ отдаётся сразу, свежий собирает один фоновый поток.
             metrics.cache("projects", hit=True)
@@ -4174,17 +4199,15 @@ class Handler(BaseHTTPRequestHandler):
             run()
             return
         self._request_state = self.state
-        self._measure_started = perf_counter()
-        self._measure_ms: int | None = None
+        # Часы фиксируются один раз на запрос: если клиент получит ответ и подменит
+        # модульный `perf_counter` до `finally` (тест витрины), пара чтений всё равно
+        # идёт по одним часам, а замер остаётся в `finally` после ответа.
+        clock = perf_counter
+        started = clock()
         try:
             run()
         finally:
-            # Если ответ ушёл через `_send`, время уже посчитано до записи тела: так
-            # замер не зависит от того, когда клиент успел прочитать ответ и сменить
-            # часы (гонка теста `test_slow_request_counted_and_logged`).
-            ms = self._measure_ms
-            if ms is None:
-                ms = int(round((perf_counter() - self._measure_started) * 1000))
+            ms = int(round((clock() - started) * 1000))
             state = getattr(self, "_request_state", None) or self.state
             metrics = getattr(state, "metrics", None) or getattr(self.state, "metrics", None)
             if metrics is not None and metrics.record(f"{method} {path}", ms):
