@@ -74,6 +74,13 @@
 
 ## 0.67.0 — не выпущено
 
+**Панель закрыта от DNS-rebinding и чужих страниц: единый guard `Host`/`Origin`/`Sec-Fetch-Site` на GET и POST, `--host` вне петли не поднимает сервер. Шаг 25-S5, риск `normal`; выпуск оформит S7.**
+
+- `step_pipeline/ui_server.py`: `Handler._guard_request(method)` — один guard для `do_GET` и `do_POST` (зовётся до `_measure` и маршрута): только петля, `Host` из трёх форм (`127.0.0.1:порт`, `localhost:порт`, `[::1]:порт`; порт из `server_address`), иначе `403` «чужой Host» до чтения файлов и сборки снимка; `Origin` и `Sec-Fetch-Site`, если переданы, — только из панели (`Handler._guard_origin_site`, общий с `_guard_post`); `_guard_post` сохраняет `415` на Content-Type и `403` без метки `X-Pipeline-Panel`; локальный дубль проверки `Host` из `_get_metrics` снят. `LOOPBACK_HOSTS`/`_is_loopback_host` — `make_server` и `serve` бросают `ValueError` «UI слушает только петлю; удалённый доступ — через прокси/Tailscale» до `State`, сокета и `busy_version`.
+- `step_pipeline/cli.py`: `cmd_ui` после ветки `--stop` и до `--detach` проверяет `args.host`; адрес вне петли → `ошибка: …` в stderr и код 2, `ui_control.start`/`ui_server.serve` не зовутся.
+- Тесты: новый `tests/test_ui_guard.py` (T1–T7) → `7 passed` (три прогона подряд); `tests/test_ui_server.py` и `tests/test_cli_ui_port.py` — без правок; `ruff check step_pipeline` — clean. Потолок `step_pipeline/ui_server.py` в `tests/test_size_budget.py::FILE_BUDGETS` пересчитан по факту (5197 → 5228).
+- Документы: `README.md` (правило guard и `--host` вне петли), `docs/CONTEXT.md` §8 (пункт «план 25 S5», снята устаревшая фраза 27-S1). Версия `step_pipeline/plugin.yaml` шагом не менялась.
+
 **Дешёвые запросы панели: `/api/step` из кэша по отпечатку с ETag/304, SQL диспетчера по активным карточкам, stale-while-revalidate `/api/projects`, gzip и ETag `/`. Шаг 25-S4, риск `normal`; выпуск оформит S7.**
 
 - `step_pipeline/snapshot.py`: `_GIT_SHOW_CACHE` (ключ `(root, sha, limit)`, только успешные ответы, `deepcopy` наружу, потолок 32), `step_fingerprint(root, plan_id, step_id, board)` (только `stat` источников экрана шага — включая реестр находок шага `step-{план}-{ШАГ}-findings.md`, прогоны, борду — и строку HEAD из `.git` через `_git_head`, без запуска git; содержимое `pipeline.json` для путей `paths.*` — из `_CONFIG_CACHE` по `(root, mtime_ns, size)`), `_CYCLE_CACHE` и `_cycle_fingerprint` (отпечаток снимка плюс `docs/research/*.md`), `clear_cache()` чистит все три кэша; `_build_snapshot(root, plan, preview, board)` — прежняя сигнатура, `stats.cycle_metrics` один раз на отпечаток, наружу копия.

@@ -467,6 +467,12 @@ def cmd_ui(args) -> int:
         result = ui_control.stop(project)
         print(result.get("detail") or result.get("error"), file=sys.stdout if result["ok"] else sys.stderr)
         return 0 if result["ok"] else 1
+    if not ui_server._is_loopback_host(args.host):
+        # Панель слушает только петлю (план 25 S5): вне петли сервер не поднимается
+        # ни в `--detach`, ни в переднем режиме — иначе DNS-rebinding и чужие страницы.
+        print(f"ошибка: UI слушает только петлю; удалённый доступ — через прокси/Tailscale "
+              f"(получено: {args.host})", file=sys.stderr)
+        return 2
     if getattr(args, "detach", False):
         result = ui_control.start(project, port, args.host, preview=preview, board=board,
                                   extra_projects=extra)

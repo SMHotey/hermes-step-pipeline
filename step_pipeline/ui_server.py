@@ -330,6 +330,14 @@ def _host_allowed(host: str, port: int) -> bool:
     return host in (f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}")
 
 
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+
+def _is_loopback_host(host: str) -> bool:
+    """Адрес прослушивания панели — только петля (план 25 S5): те же три имени, что в `Host`."""
+    return (host or "").strip().lower() in LOOPBACK_HOSTS
+
+
 def _json_bytes(payload: dict) -> bytes:
     """Байтовое тело JSON: по нему же считается ETag, поэтому сериализация одна."""
     return json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
@@ -3401,33 +3409,56 @@ class Handler(BaseHTTPRequestHandler):
     def _local_only(self) -> bool:
         return self.client_address[0] in ("127.0.0.1", "::1")
 
+    def _guard_request(self, method: str) -> bool:
+        """Единый guard GET и POST (план 25 S5): петля, `Host`, `Origin`, `Sec-Fetch-Site`.
+
+        `Host` обязан быть одной из трёх форм петли с портом сервера: иначе DNS-rebinding
+        (клиент с петли, чужой `Host`) читал бы снимок, файлы и страницу проекта. `Origin` и
+        `Sec-Fetch-Site`, если переданы, — только из панели. False — ответ уже отправлен,
+        маршрут не выполняется.
+        """
+        def deny(code: int, error: str) -> bool:
+            if method == "POST":
+                self._drain_body()
+            self._json(code, {"ok": False, "error": error})
+            return False
+
+        if not self._local_only():
+            return deny(403, "только localhost")
+        port = int(self.server.server_address[1])
+        host = (self.headers.get("Host") or "").strip()
+        if not _host_allowed(host, port):
+            return deny(403, "чужой Host")
+        return self._guard_origin_site(port, deny)
+
+    def _guard_origin_site(self, port: int, deny) -> bool:
+        """`Origin` и `Sec-Fetch-Site`: переданы — только из панели (общий для GET и POST)."""
+        origin = (self.headers.get("Origin") or "").strip().rstrip("/").lower()
+        if origin and origin not in _allowed_origins(port):
+            return deny(403, "запрос не из панели: чужой Origin")
+        site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if site and site not in ("same-origin", "none"):
+            return deny(403, "запрос не из панели: Sec-Fetch-Site")
+        return True
+
     def _guard_post(self, panel_header: bool = False) -> bool:
         """Пропустить только JSON-запрос из панели. False — ответ уже отправлен.
 
-        `panel_header=True` дополнительно требует метку панели: её ставит только сама
-        страница, поэтому запрос чужой страницы сюда не пройдёт.
+        `Host` и `Origin`/`Sec-Fetch-Site` проверяет общий `_guard_request`; здесь остаются
+        прежние проверки Content-Type (`415`) и метка панели у маршрутов с `panel_header=True`.
         """
+        def deny(code: int, error: str) -> bool:
+            self._drain_body()
+            self._json(code, {"ok": False, "error": error})
+            return False
+
         kind = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
         if kind != "application/json":
-            self._drain_body()
-            self._json(415, {"ok": False, "error": "нужен Content-Type: application/json"})
-            return False
-        port = self.server.server_address[1]
-        origin = (self.headers.get("Origin") or "").strip().rstrip("/").lower()
-        if origin and origin not in _allowed_origins(port):
-            self._drain_body()
-            self._json(403, {"ok": False, "error": "запрос не из панели: чужой Origin"})
-            return False
-        site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
-        if site and site not in ("same-origin", "none"):
-            self._drain_body()
-            self._json(403, {"ok": False, "error": "запрос не из панели: Sec-Fetch-Site"})
+            return deny(415, "нужен Content-Type: application/json")
+        if not self._guard_origin_site(int(self.server.server_address[1]), deny):
             return False
         if panel_header and (self.headers.get(PANEL_HEADER) or "").strip() != PANEL_HEADER_VALUE:
-            self._drain_body()
-            self._json(403, {"ok": False,
-                             "error": "запрос не из панели: нет заголовка X-Pipeline-Panel"})
-            return False
+            return deny(403, "запрос не из панели: нет заголовка X-Pipeline-Panel")
         return True
 
     def _read_json_body(self) -> dict | None:
@@ -4183,6 +4214,8 @@ class Handler(BaseHTTPRequestHandler):
 
     # ── GET ──
     def do_GET(self) -> None:                                   # noqa: N802 - stdlib API
+        if not self._guard_request("GET"):
+            return
         self._measure("GET", self._dispatch_get)
 
     def _measure(self, method: str, run) -> None:
@@ -4316,17 +4349,9 @@ class Handler(BaseHTTPRequestHandler):
     def _get_metrics(self) -> None:
         """Витрина работы панели: латентность маршрутов, кэши, движок, SSE, задания.
 
-        Guard локальный до общего `_guard_request` (план 25 S5): только петля и три
-        разрешённые формы `Host`; при чужом `Host` счётчики в тело не утекают (Д4).
+        Guard — общий `_guard_request` (план 25 S5): только петля и три разрешённые формы
+        `Host`; при чужом `Host` счётчики в тело не утекают (Д4).
         """
-        if not self._local_only():
-            self._json(403, {"ok": False, "error": "только localhost"})
-            return
-        port = int(self.server.server_address[1])
-        host = (self.headers.get("Host") or "").strip()
-        if not _host_allowed(host, port):
-            self._json(403, {"ok": False, "error": "чужой Host"})
-            return
         active, total = self._jobs_counts()
         self._json(200, self.state.metrics.payload(jobs_active=active, jobs_total=total))
 
@@ -4705,13 +4730,11 @@ class Handler(BaseHTTPRequestHandler):
 
     # ── POST ──
     def do_POST(self) -> None:                                  # noqa: N802 - stdlib API
+        if not self._guard_request("POST"):
+            return
         self._measure("POST", self._dispatch_post)
 
     def _dispatch_post(self) -> None:
-        if not self._local_only():
-            self._drain_body()
-            self._json(403, {"ok": False, "error": "только localhost"})
-            return
         path = self.path.split("?")[0]
         if path == "/api/plan-mode":
             self._post_plan_mode()
@@ -5123,7 +5146,12 @@ def make_server(project: Path, host: str = "127.0.0.1", port: int = 8770,
     Реестр строится здесь: проект сервера первым, дальше `projects.json` профиля и
     разовые пути из командной строки. `state` сервера — состояние первого проекта,
     остальные состояния создаются при первом обращении (`states`).
+
+    Слушать можно только петлю (план 25 S5): удалённый доступ — через прокси/Tailscale.
     """
+    if not _is_loopback_host(host):
+        raise ValueError("UI слушает только петлю; удалённый доступ — через прокси/Tailscale "
+                         f"(получено: {host})")
     rows = _registry_rows(project, extra_projects)
     state = State(rows[0]["root"], preview=preview, board=board,
                   project_id=rows[0]["id"], name=rows[0]["name"])
@@ -5169,6 +5197,9 @@ def serve(project: Path, host: str = "127.0.0.1", port: int = 8770,
           board: str | None = None,
           extra_projects: list[str | Path] | None = None) -> str:
     """Запустить UI в фоновом потоке и вернуть URL."""
+    if not _is_loopback_host(host):
+        raise ValueError("UI слушает только петлю; удалённый доступ — через прокси/Tailscale "
+                         f"(получено: {host})")
     busy = busy_version(host, port)
     if busy:
         # Windows разрешает двум процессам слушать один порт (SO_REUSEADDR), поэтому

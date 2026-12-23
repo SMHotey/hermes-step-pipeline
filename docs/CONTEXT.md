@@ -359,6 +359,23 @@ python tools/panel_bench.py --root . --out docs/reports/2026-12-15_panel-baselin
 
 ## 8. Грабли, уже пойманные (не наступать снова)
 
+- **Единый guard панели: Host/Origin/Sec-Fetch-Site и отказ стартовать вне петли — 23.12.2026 (план 25 S5).**
+  `Handler._guard_request(method)` зовут первым делом `do_GET` и `do_POST` до `_measure` и маршрута:
+  (1) `_local_only()` → `403` «только localhost»; (2) `Host` по `_host_allowed(host, port)` с портом
+  `self.server.server_address[1]` — только `127.0.0.1:порт`, `localhost:порт`, `[::1]:порт`, иначе
+  `403` «чужой Host» (пустой или отсутствующий `Host` — чужой); (3) `Origin` и `Sec-Fetch-Site`, если
+  переданы, — только из `_allowed_origins(port)` и `same-origin`/`none` (`Handler._guard_origin_site`,
+  общий с `_guard_post`). `_local_only` смотрит `client_address` и от DNS-rebinding не спасает: браузер
+  жертвы приходит на петлю, но с чужим `Host` — поэтому проверка `Host` обязательна на всех GET, а не
+  только у `/api/metrics` (его локальный дубль снят). Content-Type (`415`) и метка `X-Pipeline-Panel`
+  остались в `_guard_post`, порядок «предпросмотр раньше `_guard_post`» не менялся; `do_DELETE` не
+  тронут. `make_server`/`serve` бросают `ValueError` до `State`, сокета и `busy_version`, если адрес
+  вне `LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")` (`_is_loopback_host`); `cli.cmd_ui` печатает
+  «ошибка: UI слушает только петлю; удалённый доступ — через прокси/Tailscale» и возвращает код 2 в
+  обоих режимах (`--detach` и без). Автозагрузка (`autostart._command_line`), `ui_control.start` и
+  `keeper_heal.panel_target` и так ходят на `127.0.0.1`. Тесты: `tests/test_ui_guard.py` (T1–T7);
+  потолок `step_pipeline/ui_server.py` в `tests/test_size_budget.py` пересчитан по факту (5197 → 5228).
+
 - **Бюджет размера и таблица переходов движка — 17.12.2026 (план 27 S3).**
   `tests/test_size_budget.py` — AST-проверка без движка и сети (только stdlib): потолки четырёх
   файлов (`gate.py` 11919, `ui_server.py` 5197, `snapshot.py` 2868, `keeper_heal.py` 2104 строк)
@@ -466,8 +483,8 @@ python tools/panel_bench.py --root . --out docs/reports/2026-12-15_panel-baselin
   абсолют); поток `/api/events` исключён из замера длительности (иначе 25-секундный поток
   писал бы «медленный запрос» и портил `max_ms`), `/api/metrics` попадает в `routes` со
   следующего вызова (запись после ответа); попадания по `/api/step` считаются на TTL-кэше
-  `State.step_cache` (2,5 с) до шага 25-S4, чужой `Host` у `/api/metrics` отсекается локально
-  до шага 25-S5. Строка «медленный запрос» ложится в журнал `State.note`, а журнал входит в
+  `State.step_cache` (2,5 с) до шага 25-S4, чужой `Host` у `/api/metrics` отсекается общим guard
+  (шаг 25-S5). Строка «медленный запрос» ложится в журнал `State.note`, а журнал входит в
   тело снимка (`data["log"] = state.tail()`), поэтому после любого медленного запроса
   следующий `GET /api/snapshot` отдаёт новый ETag и 200 с полным телом вместо 304 (решение
   владельца по Q-1 A, круг 1 правок): тест
