@@ -251,10 +251,10 @@ ENGINE_LIST = "ENGINE.files"
 #: упал бы на импорте (19-S13: `card_texts.py`, `questions.py`).
 ENGINE_FILES_LEGACY = ("__init__.py", "analyze.py", "approval.py", "card_texts.py",
                        "check_task_prompt.py", "config.py", "gate.py", "health.py",
-                       "keeper_heal.py", "keeper_scan.py", "next_step.py", "observer.py",
-                       "plan_cycle.py", "plan_lint.py", "questions.py", "registry.py",
-                       "scout_report.py", "state_io.py", "step_card.py", "step_metrics.py",
-                       "tick.py")
+                       "journal.py", "keeper_heal.py", "keeper_scan.py", "next_step.py",
+                       "observer.py", "plan_cycle.py", "plan_lint.py", "questions.py",
+                       "registry.py", "scout_report.py", "state_io.py", "step_card.py",
+                       "step_metrics.py", "tick.py")
 
 
 def _engine_files_here(base: Path | None = None) -> tuple[str, ...]:

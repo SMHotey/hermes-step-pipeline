@@ -78,6 +78,7 @@ step_pipeline/
   project.py         поиск корня проекта, чтение pipeline.json, вызовы hermes, UTF-8 stdio
   setup_flow.py      мастер установки, копирование движка/ролей, upgrade, cron, .env
   snapshot.py        снимок состояния для UI и инструментов (только чтение)
+  step_view.py       экран «Шаг» и его чтения: контракт, постановка, ревью, находки, коммит, `git show`
   stats.py           метрики цикла (разведка, правки, ревью плана) — только чтение файлов проекта
   telegram.py        Bot API: getMe, getChat, getUpdates, sendMessage
   tools.py           инструменты агента pipeline_status / pipeline_run / pipeline_control
@@ -91,6 +92,7 @@ step_pipeline/
     check_task_prompt.py гейт формы промта (9 обязательных блоков)
     config.py            конфиг проекта + UTF-8 stdio, список `ENGINE_FILES`
     gate.py              страж: шаг → ревью → журнал → следующий шаг
+    journal.py           журнал плана: строка журнала, объём шага, коммит и git-хелперы
     next_step.py         контракт следующего шага из плана
     plan_cycle.py        корректировка плана по разведке: якорь, вердикт, отметка, дифф
     registry.py          планы, журнал, стоп-флаги
@@ -358,6 +360,24 @@ python tools/panel_bench.py --root . --out docs/reports/2026-12-15_panel-baselin
 **Проверка адаптивности панели.** Сузьте окно до ≤ 600 px (400 px в инструментах разработчика): вкладки листаются по горизонтали и сворачиваются кнопкой «Разделы», таблицы показываются карточками с подписями столбцов (`data-label`), кнопки и поля не ниже 44 px, а при `prefers-reduced-motion: reduce` анимации отключены. В консоли ширина прокрутки документа (`document.documentElement.scrollWidth`) не должна превышать ширину окна (`window.innerWidth`). Отданная страница сверяется с git-блобом: `git show HEAD:step_pipeline/ui/index.html | sha256sum | cut -c1-12` равен `ui_sha` из `/api/health` (у установленной копии `$LOCALAPPDATA/hermes/plugins/step_pipeline/ui/index.html` тот же хеш). Файл рабочего дерева в CRLF-выкладке даёт другой хеш — панель отдаёт LF-копию, совпадающую с git-блобом.
 
 ## 8. Грабли, уже пойманные (не наступать снова)
+
+- **Декомпозиция срезами: журнал и git из gate.py, экран шага из snapshot.py — 22.12.2026 (план 27 S4, шаг 27-S4).**
+  Из `gate.py` в новый `engine/journal.py` (264 строки, 10 функций, 2 константы) вынесены строка
+  журнала, хвост объёма, чтение коммита и git-хелперы коммита (`_journal_rows`, `journal_closed`,
+  `journal_closed_with_remarks`, `append_journal_row`, `_git_ignored`, `commit_and_push`,
+  `head_commit`, `commit_files`, `_declared_covers`, `journal_scope_tail`, `REMARKS_EVIDENCE`,
+  `JOURNAL_SCOPE_NAMES`); `gate.py` импортирует их наверху (`commit_and_push` до `run_gate`) и
+  реэкспортирует в конце, так что `gate.X` — те же объекты. Из `snapshot.py` в новый
+  `step_view.py` (1245 строк, 49 функций, 29 констант) переехало транзитивное замыкание
+  `step_detail` и `_git_show`; кэш `git show` живёт там же (`_GIT_SHOW_CACHE`, `_GIT_SHOW_LOCK`,
+  `clear_git_show_cache()`), `snapshot.clear_cache()` зовёт его. Числа после выноса:
+  `gate.py` 11919 → 11704 строки, `snapshot.py` 2868 → 1875; `run_gate` 407 строк не тронут;
+  потолки `tests/test_size_budget.py` понижены по факту (`gate.py` 11704, `snapshot.py` 1875).
+  `ENGINE_FILES_LEGACY` в `config.py` получил `journal.py` (легаси-копия без перечня читает только
+  его). Одна строка прежнего теста — путь чтения исходника в `tests/test_ui_server.py`
+  (`test_roles_snapshot_has_six_rows`: `snapshot.py` → `step_view.py`), литерал `"roles": _plan_roles`
+  теперь в `step_view.py`; поведение и тексты не менялись, golden-вердикты зелёные без правок.
+  Новые тесты: `tests/engine/test_journal_module.py` (T1–T4), `tests/test_step_view.py` (T1–T4).
 
 - **Единый guard панели: Host/Origin/Sec-Fetch-Site и отказ стартовать вне петли — 23.12.2026 (план 25 S5).**
   `Handler._guard_request(method)` зовут первым делом `do_GET` и `do_POST` до `_measure` и маршрута:

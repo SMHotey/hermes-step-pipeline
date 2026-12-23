@@ -2574,7 +2574,7 @@ def test_roles_snapshot_has_six_rows(server):
         assert isinstance(row["trusted"], (bool, type(None)))
         assert row["trust_command"].startswith("hermes -p ")
     # Свод этапов пакета шага не переехал и не задвоился: ключ `roles` остался один.
-    source = (PLUGIN / "step_pipeline" / "snapshot.py").read_text(encoding="utf-8")
+    source = (PLUGIN / "step_pipeline" / "step_view.py").read_text(encoding="utf-8")
     assert source.count('"roles": _plan_roles') == 1
 
 

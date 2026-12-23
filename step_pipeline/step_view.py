@@ -1,0 +1,1245 @@
+# -*- coding: utf-8 -*-
+"""Экран «Шаг» и чтения его данных: контракт, постановка, ревью, находки, коммит, карточки.
+
+Что здесь: экран «Шаг» (`step_detail`) и его чтения — отчёт ревью и находки шага, контракт
+и постановка, карточки и прогоны шага, метрики и этапы ролей, `git show` коммита шага с
+кэшем (`_git_show`, `_GIT_SHOW_CACHE`, `_GIT_SHOW_LOCK`, `GIT_SHOW_CACHE_LIMIT`).
+
+Кто зовёт: `snapshot.py` — импортирует имена наверху и отдаёт их как свои
+(`snapshot.step_detail`, `snapshot._git_show`), панель (`ui_server.py`) — через `snapshot`.
+
+Откуда вынесено: из `snapshot.py` транзитивным замыканием `step_detail` и `_git_show`
+(план 27 S4): 48 функций и 29 констант; `snapshot.py` импортирует `git show`-кэш и
+сбрасывает его через `clear_git_show_cache()`.
+
+Чего здесь нет: снимка состояния и его кэшей (`_CACHE`, `_CACHE_LOCK`, `snapshot`,
+`fingerprint`), отпечатков, `safe_path` и `read_text_safe` — они остались в `snapshot.py`.
+В `snapshot` этот модуль не импортирует (зависимость односторонняя, цикла нет).
+"""
+from __future__ import annotations
+
+import copy
+import json
+import re
+import sqlite3
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+
+try:  # обычный путь — пакет плагина; __main__ — ручная проверка файлом
+    from . import findings_view
+    from . import plan_review_progress
+    from . import plan_rounds
+    from . import progress
+    from . import project as proj
+except ImportError:  # pragma: no cover
+    import findings_view  # type: ignore[no-redef]
+    import plan_review_progress  # type: ignore[no-redef]
+    import plan_rounds  # type: ignore[no-redef]
+    import progress  # type: ignore[no-redef]
+    import project as proj  # type: ignore[no-redef]
+
+
+CARD_COLUMNS = ("id", "title", "status", "assignee", "idempotency_key", "created_at",
+                "started_at", "completed_at", "last_heartbeat_at", "current_run_id",
+                "result", "last_failure_error", "tenant", "max_runtime", "max_runtime_seconds")
+
+
+METRICS_FILE = "metrics.jsonl"      # журнал попыток шага пишет страж (17-S1), панель читает
+
+
+_HEADING_RE = re.compile(r"^(?P<hashes>#{1,6})\s+(?P<title>\S.*?)\s*$")
+
+
+_DEFAULT_STEP_ID = r"(?P<id>[A-Za-z]{1,4}\d+[A-Za-z]?(?:-\d+)?)"
+
+
+# Замок кэша `git show` — собственный (Д4): кэш снимка его не ждёт и не держит.
+_GIT_SHOW_LOCK = threading.RLock()
+
+
+# Кэш `git show` (план 25 S4, Д3): ключ `(root, sha, limit)` → результат. Только успешные
+# ответы; наружу отдаётся глубокая копия, иначе вызывающий мутировал бы запись кэша.
+_GIT_SHOW_CACHE: dict[tuple, dict] = {}
+
+
+GIT_SHOW_CACHE_LIMIT = 32
+
+
+def _ro(path: Path) -> sqlite3.Connection | None:
+    if not path.is_file():
+        return None
+    try:
+        return sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return None
+
+
+def cards(db: Path, limit: int = 30, key_prefix: str | None = None) -> list[dict]:
+    """Последние карточки борды или карточки по префиксу ключа идемпотентности.
+
+    Схема читается по факту: колонки менялись между версиями. `key_prefix` — фильтр в
+    SQL, а не окно «последние N задач»: иначе карточки старого шага выпадали из выборки
+    (находка ревью 3-S3).
+
+    Кроме колонок борды в словаре две готовые метки времени — `start` и `end`
+    (`_card_times`): их рисует блок «Карточки ролей», страница метки не считает.
+    """
+    con = _ro(db)
+    if con is None:
+        return []
+    try:
+        present = {row[1] for row in con.execute("PRAGMA table_info(tasks)")}
+        cols = [c for c in CARD_COLUMNS if c in present]
+        if not cols:
+            return []
+        order = "created_at" if "created_at" in present else cols[0]
+        where, args = "", ()
+        if key_prefix:
+            if "idempotency_key" not in present:
+                return []
+            escaped = (key_prefix.replace("\\", "\\\\").replace("%", "\\%")
+                       .replace("_", "\\_"))
+            where, args = " WHERE idempotency_key LIKE ? ESCAPE '\\'", (escaped + "%",)
+        rows = con.execute(f"SELECT {', '.join(cols)} FROM tasks{where} ORDER BY {order} DESC"
+                           f" LIMIT {int(limit)}", args).fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        con.close()
+    out = []
+    for row in rows:
+        card = dict(zip(cols, row))
+        # Метки для блока «Карточки ролей» — готовыми строками: страница их только рисует.
+        card["start"], card["end"] = _card_times(card)
+        out.append(card)
+    return out
+
+
+def journal_tail(project: Path, plan_file: str | None, limit: int = 8) -> list[list[str]]:
+    """Последние строки таблицы журнала (без шапки и разделителя)."""
+    if not plan_file:
+        return []
+    path = Path(project) / plan_file
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    marker = (proj.read_config(project).get("markers") or {}).get("journal") or "журнал"
+    start = None
+    for index, line in enumerate(lines):
+        if line.strip().startswith("#") and marker.lower() in line.strip().lower():
+            start = index
+            break
+    if start is None:
+        return []
+    rows: list[list[str]] = []
+    for line in lines[start + 1:]:
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            break
+        if not stripped.startswith("|"):
+            continue
+        cells = [c.strip() for c in stripped.strip("|").split("|")]
+        if not cells or set("".join(cells)) <= set("-: "):
+            continue
+        if cells and cells[0].lower() in ("дата", "date"):
+            continue
+        rows.append(cells)
+    return rows[-int(limit):]
+
+
+def _ts(value) -> float | None:
+    """Числовая метка времени или None: `bool`, строки и мусор меткой не считаются."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    return None
+
+
+def _card_times(card: dict) -> tuple[str, str]:
+    """Начало и окончание работы карточки для блока «Карточки ролей».
+
+    Начало — `started_at`, а у карточки, которая ещё не начиналась, — `created_at`:
+    строка блока не остаётся без времени. Окончание — только `completed_at`; у карточки
+    в работе его нет по определению, значит вторая метка пустая (D10 — пусто, не нули).
+    `0` в колонке — тоже «метки нет»: иначе страница показала бы 1970 год.
+    """
+    start = _ts(card.get("started_at")) or _ts(card.get("created_at"))
+    end = _ts(card.get("completed_at"))
+    return _fmt_ts(start or None), _fmt_ts(end or None)
+
+
+def _fmt_ts(ts, with_seconds: bool = False) -> str:
+    """Метка времени по-русски: «05.11.2026 12:47»; нет метки — пусто, а не нули (D10)."""
+    value = _ts(ts)
+    if value is None:
+        return ""
+    try:
+        return time.strftime("%d.%m.%Y %H:%M:%S" if with_seconds else "%d.%m.%Y %H:%M",
+                             time.localtime(value))
+    except (ValueError, OSError, OverflowError):
+        return ""
+
+
+def _prompt_file(root: Path, cfg: dict, plan_id, step_id) -> Path | None:
+    """Постановка шага: `<prompts_dir>/<дата>_<план>-<шаг>_prompt.md` (дата в имени любая).
+
+    Тот же поиск, что у стража (`gate.py:prompt_rel`): панель показывает состояние
+    постановки, но своего представления о её имени не заводит.
+    """
+    plan_id, step_id = str(plan_id or ""), str(step_id or "")
+    if not plan_id or not step_id:
+        return None
+    folder = Path(root) / str((cfg.get("paths") or {}).get("prompts") or "docs/prompts")
+    if not folder.is_dir():
+        return None
+    matches = sorted(folder.glob(f"*_{plan_id}-{step_id}_prompt.md"))
+    return matches[-1] if matches else None
+
+
+def _relative(root: Path, path: Path | None) -> str:
+    """Путь для показа: относительно проекта, если он внутри проекта."""
+    if path is None:
+        return ""
+    try:
+        return Path(path).relative_to(Path(root)).as_posix()
+    except ValueError:
+        return str(path)
+
+
+def _headings(lines: list[str]) -> list[tuple[int, int, str]]:
+    """(индекс строки, уровень, заголовок) по всем заголовкам файла плана."""
+    found: list[tuple[int, int, str]] = []
+    for index, line in enumerate(lines):
+        match = _HEADING_RE.match(line)
+        if match:
+            found.append((index, len(match.group("hashes")), match.group("title")))
+    return found
+
+
+def _section_end(found: list[tuple[int, int, str]], pos: int, limit: int) -> int:
+    """Первый заголовок того же или более высокого уровня — граница раздела."""
+    level = found[pos][1]
+    for index in range(pos + 1, len(found)):
+        if found[index][1] <= level:
+            return found[index][0]
+    return limit
+
+
+def _duration(seconds) -> str:
+    """Длительность по-русски: «4 ч 10 мин», «4 ч», «45 мин», «меньше минуты».
+
+    Формат — как у стража (`gate.py:_ago`); копия нужна потому, что движок вендорится в
+    проект и импортировать его из плагина нельзя (D5).
+    """
+    try:
+        total = max(0, int(seconds))
+    except (TypeError, ValueError):
+        return "меньше минуты"
+    hours, minutes = total // 3600, total % 3600 // 60
+    if hours and minutes:
+        return f"{hours} ч {minutes} мин"
+    if hours:
+        return f"{hours} ч"
+    if minutes:
+        return f"{minutes} мин"
+    return "меньше минуты"
+
+
+def _fmt_ms(ms) -> str:
+    """Время метрики по-русски: «12,5 с» до минуты, «5,2 мин» до часа, дальше «1 ч 4 мин».
+
+    Формат — требование шага 17-S1 к строке карточки; панель его только печатает, поэтому
+    правило живёт здесь, а не в разметке.
+    """
+    try:
+        seconds = max(0.0, float(ms) / 1000.0)
+    except (TypeError, ValueError):
+        seconds = 0.0
+    if seconds < 60:
+        return f"{seconds:.1f}".replace(".", ",") + " с"
+    if seconds < 3600:
+        return f"{seconds / 60:.1f}".replace(".", ",") + " мин"
+    total = int(round(seconds / 60))
+    return f"{total // 60} ч {total % 60} мин"
+
+
+def _metric_int(value) -> int:
+    """Целое из поля строки метрики; мусор и `None` — ноль, а не исключение."""
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _metrics_by_card(root: Path) -> dict[str, list[dict]]:
+    """Строки `state/metrics.jsonl` по номеру карточки (17-S1).
+
+    Движок в панель не импортируется (D5 стража), поэтому файл читается здесь своим
+    разбором: JSONL, битые и чужие строки пропускаются. Нет файла, каталога или строки
+    без карточки — пустой словарь: экран отвечает на вопрос «что было», а не падает.
+    """
+    path = proj.state_dir(Path(root)) / METRICS_FILE
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {}
+    result: dict[str, list[dict]] = {}
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        card_id = str(row.get("card") or "")
+        if card_id:
+            result.setdefault(card_id, []).append(row)
+    return result
+
+
+def _metrics_summary(rows: list[dict]) -> dict:
+    """Свод метрики по карточке шага: попытки, фазы, имена инструментов, чем кончилась.
+
+    Суммы — по всем попыткам карточки: вопрос экрана «сколько шаг стоил», а не «сколько
+    стоила последняя попытка». `killed_by` — из последней строки: это исход последней
+    попытки, и он один на карточку.
+    """
+    if not rows:
+        return {}
+    tools: dict[str, int] = {}
+    for row in rows:
+        pairs = row.get("tools_ms") if isinstance(row.get("tools_ms"), dict) else {}
+        for name, value in pairs.items():
+            tools[str(name)] = tools.get(str(name), 0) + _metric_int(value)
+    last = rows[-1]
+    return {
+        "attempts": len(rows),
+        "model_ms": sum(_metric_int(row.get("model_ms")) for row in rows),
+        "tools_ms": tools,
+        "tools_total_ms": sum(tools.values()),
+        "tool_timeouts": sum(_metric_int(row.get("tool_timeouts")) for row in rows),
+        "wall_ms": sum(_metric_int(row.get("wall_ms")) for row in rows),
+        "killed_by": str(last.get("killed_by") or "none"),
+    }
+
+
+def _metrics_text(summary: dict) -> str:
+    """Одна строка метрики для карточки шага; свода нет — пустая строка.
+
+    Состав — контракт шага 17-S1: `попыток N` (когда попыток больше одной), время модели,
+    время инструментов с тремя самыми дорогими именами, число таймаутов (когда не ноль) и
+    чем кончилась последняя попытка.
+    """
+    if not summary:
+        return ""
+    parts: list[str] = []
+    attempts = _metric_int(summary.get("attempts"))
+    if attempts > 1:
+        parts.append(f"попыток {attempts}")
+    parts.append(f"модель {_fmt_ms(summary.get('model_ms'))}")
+    tools = summary.get("tools_ms") if isinstance(summary.get("tools_ms"), dict) else {}
+    top = sorted(((str(name), _metric_int(value)) for name, value in tools.items()),
+                 key=lambda item: -item[1])[:3]
+    named = ", ".join(f"{name} {_fmt_ms(ms)}" for name, ms in top if ms > 0)
+    total = f"инструменты {_fmt_ms(summary.get('tools_total_ms'))}"
+    parts.append(f"{total} ({named})" if named else total)
+    timeouts = _metric_int(summary.get("tool_timeouts"))
+    if timeouts:
+        parts.append(f"таймаутов {timeouts}")
+    killed = str(summary.get("killed_by") or "")
+    if killed == "runtime":
+        parts.append("убита по лимиту")
+    elif killed == "review":
+        parts.append("остановлена ревью")
+    return ", ".join(parts)
+
+
+def _plan_state(root: Path, plan_id) -> dict:
+    """Состояние плана из `state_dir/plan_N_state.json`; нет файла или битый — пустой словарь."""
+    if str(plan_id or "") == "":
+        return {}
+    path = proj.state_dir(Path(root)) / f"plan_{plan_id}_state.json"
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _plan_stop(root: Path, plan_id) -> dict:
+    """Стоп-флаг плана из `state_dir/plan_N_stop.json`; его наличие — не повод гасить допуск."""
+    if str(plan_id or "") == "":
+        return {}
+    path = proj.state_dir(Path(root)) / f"plan_{plan_id}_stop.json"
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+STEP_LINES = 200                        # строк на блок экрана «Шаг»
+
+
+CARD_TEXT_LIMIT = 2000                  # символов результата карточки: с пометкой обрезки
+
+
+FINDING_TEXT_LIMIT = 1200               # символов текста одной находки: с пометкой обрезки
+
+
+# Вердикт и коммит разбираются теми же выражениями, что у стража (`gate.py`): копия нужна
+# потому, что движок вендорится в проект и импортировать его из плагина нельзя (D5).
+_VERDICT_RE = re.compile(r"^#{0,4}\s*ВЕРДИКТ\s*:\s*(APPROVE|REQUEST_CHANGES)\s*$",
+                         re.IGNORECASE | re.MULTILINE)
+
+
+_COMMIT_RE = re.compile(r"коммит\S*\s*`([0-9a-f]{7,40})`", re.IGNORECASE)
+
+
+_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
+
+
+_BULLET_RE = re.compile(r"^\s*[-*]\s+(?P<text>.+?)\s*$")
+
+
+_LABEL_RE = re.compile(r"^(?P<label>[^:=]{1,24}?)\s*[:=]\s*(?P<value>.*)$")
+
+
+_TICK_RE = re.compile(r"`([^`]+)`")
+
+
+def _lines_word(count: int) -> str:
+    """Форма слова «строка»: 1 строка, 3 строки, 5 строк — пометка читается человеком."""
+    if count % 10 == 1 and count % 100 != 11:
+        return "строка"
+    if count % 10 in (2, 3, 4) and count % 100 not in (12, 13, 14):
+        return "строки"
+    return "строк"
+
+
+def _clip(text: str, limit: int = STEP_LINES) -> dict:
+    """Обрезать текст по строкам с явной пометкой: тихого усечения быть не должно."""
+    lines = str(text or "").splitlines()
+    total = len(lines)
+    cap = max(1, int(limit or STEP_LINES))
+    shown = lines[:cap]
+    cut = total > len(shown)
+    return {"text": "\n".join(shown), "shown": len(shown), "total": total, "truncated": cut,
+            "note": (f"показаны первые {len(shown)} {_lines_word(len(shown))}, всего {total}"
+                     if cut else "")}
+
+
+def _clip_chars(text: str, limit: int) -> dict:
+    """Обрезка по символам для текста без строк: та же явная пометка, что у `_clip`."""
+    raw = str(text or "")
+    cap = max(1, int(limit))
+    cut = len(raw) > cap
+    return {"text": raw[:cap], "shown": min(len(raw), cap), "total": len(raw),
+            "truncated": cut,
+            "note": f"показаны первые {cap} символов, всего {len(raw)}" if cut else ""}
+
+
+def comments(db: Path, task_id: str, limit: int = 20) -> list[dict]:
+    """Комментарии карточки: на них ведёт ссылка «комментарии» с экрана шага."""
+    if not task_id:
+        return []
+    con = _ro(db)
+    if con is None:
+        return []
+    try:
+        rows = con.execute("SELECT author, body, created_at FROM task_comments"
+                           " WHERE task_id = ? ORDER BY created_at LIMIT ?",
+                           (str(task_id), int(limit))).fetchall()
+    except sqlite3.Error:                    # борда старой версии: таблицы может не быть
+        return []
+    finally:
+        con.close()
+    return [{"author": str(row[0] or ""), "body": str(row[1] or "")[:2000],
+             "created_at": row[2]} for row in rows]
+
+
+def comments_total(db: Path, task_id: str) -> int:
+    """Сколько комментариев у карточки всего: нужно для пометки обрезки."""
+    if not task_id:
+        return 0
+    con = _ro(db)
+    if con is None:
+        return 0
+    try:
+        row = con.execute("SELECT COUNT(*) FROM task_comments WHERE task_id = ?",
+                          (str(task_id),)).fetchone()
+    except sqlite3.Error:
+        return 0
+    finally:
+        con.close()
+    return int(row[0] or 0) if row else 0
+
+
+def _plan_file_of(root: Path, cfg: dict, plan_id: str) -> Path | None:
+    """Файл плана `<номер>-*.md` — то же имя, что распознаёт реестр движка."""
+    folder = Path(root) / str((cfg.get("paths") or {}).get("plans") or "docs/plans")
+    if not folder.is_dir():
+        return None
+    prefix = f"{plan_id}-"
+    matches = sorted(path for path in folder.glob("*.md")
+                     if re.match(rf"^{re.escape(prefix)}\d*", path.name))
+    return matches[0] if matches else None
+
+
+def _closed_steps(root: Path, cfg: dict, plan_id: str) -> set[str]:
+    """Номера шагов, закрытых журналом, — по файлу плана, без запуска движка.
+
+    Экран «Шаг» открывается сам по себе (пара план + шаг), поэтому брать список закрытых
+    из `next_step.py` значило бы запускать движок на каждый показ шага.
+    """
+    path = _plan_file_of(root, cfg, plan_id)
+    if path is None:
+        return set()
+    closed: set[str] = set()
+    for row in journal_tail(root, _relative(root, path), limit=200):
+        if len(row) >= 2 and "закрыт" in str(row[-1]).lower():
+            # В журнале номер шага идёт с заголовком: «T1 (Закрытый контур…)» — берём токен.
+            key = str(row[1]).strip()
+            match = re.match(r"[^\s(]+", key)
+            closed.add((match.group(0) if match else key).upper())
+    return closed
+
+
+def _progress_settings(cfg: dict) -> dict | None:
+    """Секция `ui.progress` из `pipeline.json`: веса, порог замеров, обучение (P2)."""
+    ui = cfg.get("ui")
+    section = ui.get("progress") if isinstance(ui, dict) else None
+    return section if isinstance(section, dict) else None
+
+
+def _bullets(lines: list[str]) -> list[str]:
+    """Пункты `- …` с приклеенными строками переноса (в плане они переносятся по ширине)."""
+    out: list[str] = []
+    current: str | None = None
+    for line in lines:
+        match = _BULLET_RE.match(line)
+        if match:
+            if current:
+                out.append(current)
+            current = match.group("text")
+        elif current is not None and line.strip() and not line.lstrip().startswith(("#", "|")):
+            current += " " + line.strip()
+        elif current is not None and not line.strip():
+            out.append(current)
+            current = None
+    if current:
+        out.append(current)
+    return out
+
+
+def _contract(root: Path, cfg: dict, plan_id: str, step_id: str) -> dict:
+    """Контракт шага из плана: цель, файлы, гейты, «что сделать» и «Готово =»."""
+    empty = {"found": False, "title": "", "goal": "", "files": [], "gates": [], "what": "",
+             "done": ""}
+    path = _plan_file_of(root, cfg, plan_id)
+    if path is None:
+        return {**empty, "error": f"файл плана {plan_id} не найден"}
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError as exc:
+        return {**empty, "error": f"план не прочитан: {exc}"}
+    try:
+        step_re = re.compile(str(cfg.get("step_id_regex") or _DEFAULT_STEP_ID))
+    except re.error:
+        step_re = re.compile(_DEFAULT_STEP_ID)
+    found = _headings(lines)
+    for pos, (index, _level, title) in enumerate(found):
+        match = step_re.match(title)
+        if not match or match.group("id").upper() != step_id:
+            continue
+        title_text = title[match.end():].strip().lstrip(".").strip()
+        body = lines[index + 1:_section_end(found, pos, len(lines))]
+        rows = {"found": True, "title": title_text, "goal": "", "files": [], "gates": [],
+                "what": "", "done": ""}
+        for bullet in _bullets(body):
+            label = _LABEL_RE.match(bullet)
+            if label is None:
+                continue
+            key = label.group("label").strip().lower()
+            value = label.group("value").strip()
+            if key.startswith("цель"):
+                rows["goal"] = value
+            elif key.startswith("файл"):
+                rows["files"] = [item.strip() for item in _TICK_RE.findall(value)] or [value]
+            elif key.startswith(("тест", "гейт")):
+                rows["gates"] = [item.strip() for item in _TICK_RE.findall(value)] or [value]
+            elif key.startswith("что сделать"):
+                rows["what"] = value
+            elif key.startswith("готово"):
+                rows["done"] = value
+        return {**rows, "path": _relative(root, path)}
+    return {**empty, "error": f"шаг {step_id} в плане {plan_id} не найден",
+            "path": _relative(root, path)}
+
+
+_FINDING_NUMBER_RE = re.compile(r"^\s{0,8}(?P<num>\d{1,3})[.)]\s+(?P<text>\S.*)$")
+
+
+_FINDING_ROLE_RE = re.compile(r"^\s{0,8}(?:\*\*)?\[(?P<cls>[^\]]{1,60})\](?:\*\*)?\s*"
+                              r"(?P<text>\S.*)$")
+
+
+_FINDING_BOLD_RE = re.compile(r"^\s{0,8}\*\*(?P<head>[^*]{1,160})\*\*\s*(?P<text>.*)$")
+
+
+_FINDING_CLASS_RE = re.compile(r"блокирующ\w*|значим\w*|стилистическ\w*|критичн\w*|"
+                               r"незначительн\w*", re.IGNORECASE)
+
+
+# Строки, которые означают «находок нет», а не находку: их разбор не считает пунктами.
+# Формы — как пишут отчёты: «Находок нет.», «Блокирующих и значимых находок нет.»,
+# «Замечаний нет.»; проверяются только на самостоятельной строке (абзац или свой пункт).
+_NO_FINDINGS_RE = re.compile(r"^(?:—|-|\*)?\s*(?:нет\b|не\s+найден\w*|отсутству\w*|"
+                             r"(?:(?:блокирующих|значимых|стилистических|критичных)"
+                             r"(?:\s+и\s+(?:блокирующих|значимых|стилистических|критичных))*\s+)?"
+                             r"(?:находок|замечаний|проблем)\s+нет\b)",
+                             re.IGNORECASE)
+
+
+# Раздел находок шага: точный заголовок «Находки» (допускается нумерация «6. Находки»).
+_STEP_FINDINGS_TITLE = re.compile(r"^\s*(?:\d{1,3}[.)]\s*)?находки\s*$", re.IGNORECASE)
+
+
+# Итоги прошлых кругов и наблюдения — не раздел находок шага.
+_CLOSED_FINDINGS_RE = re.compile(r"закрыт|не\s+наход", re.IGNORECASE)
+
+
+def _finding_class(text: str) -> str:
+    """Явный класс находки из строки (`[блокирующая]`, `**[значимая]**`, `З1 (значимая…)`)."""
+    match = _FINDING_CLASS_RE.search(str(text or ""))
+    return match.group(0).lower() if match else ""
+
+
+def _findings_section(text: str, limit: int = 40) -> tuple[list[dict], str]:
+    """Находки ревью и пометка, если раздел непустой, но не разобран.
+
+    Раздел ищется по точному заголовку «Находки» (допускается нумерация «6. Находки»), иначе
+    берётся последний раздел про находки, кроме итогов прошлых кругов («Находки круга 1 —
+    закрыты», «Закрытие находок круга 1») и «не находок»: первый подходящий заголовок как раз
+    и оказывался закрытым.
+    Разбираются все форматы, которыми пишут отчёты: пункты `- …`/`* …`, нумерованные
+    `1. …`, строки роли `[класс] file:line — …` и жирные `**[класс] …**`/`**З1 (класс).**`.
+    Пустой блок находок читается как «их нет», поэтому неразобранный раздел помечается.
+    """
+    lines = text.splitlines()
+    found = _headings(lines)
+    sections = [pos for pos, (_i, level, _title) in enumerate(found) if level in (2, 3)]
+    start = next((pos for pos in sections
+                  if _STEP_FINDINGS_TITLE.match(found[pos][2])), None)
+    if start is None:
+        tail = [pos for pos in sections
+                if "наход" in found[pos][2].lower()
+                and not _CLOSED_FINDINGS_RE.search(found[pos][2])]
+        start = tail[-1] if tail else None
+    if start is None:
+        return [], ""
+    end = _section_end(found, start, len(lines))
+    body = lines[found[start][0] + 1:end]
+    rows: list[dict] = []
+    group = ""
+    substantive = False
+    fresh = True                    # строка начинает абзац, а не продолжает пункт
+    for line in body:
+        head = _HEADING_RE.match(line)
+        if head:
+            group = head.group("title").strip()
+            fresh = True
+            continue
+        stripped = line.strip()
+        if not stripped:
+            fresh = True
+            continue
+        # «Находок нет.» — самостоятельное утверждение: целый абзац или свой пункт.
+        # Продолжение пункта («Нет адресов …») им не считается и приклеивается ниже.
+        match = _BULLET_RE.match(line)
+        numbered = _FINDING_NUMBER_RE.match(line)
+        role = _FINDING_ROLE_RE.match(line)
+        bold = _FINDING_BOLD_RE.match(line)
+        if (fresh or match or numbered or role or bold) and _NO_FINDINGS_RE.match(stripped):
+            continue
+        # Строка без метки сразу после пункта (без пустой строки) — перенос внутри пункта:
+        # в отчётах он бывает и с отступом, и без него.
+        continues = bool(rows) and (not fresh or line.startswith((" ", "\t")))
+        fresh = False
+        if match:
+            rows.append(_finding_item(match.group("text"), group))
+        else:
+            if numbered:
+                rows.append(_finding_item(numbered.group("text"), group))
+            elif role:
+                rows.append(_finding_item(role.group("text"), group, role.group("cls")))
+            elif bold and bold.group("text").strip():
+                rows.append(_finding_item((bold.group("head") + " " +
+                                           bold.group("text")).strip(), group))
+            elif bold:
+                rows.append(_finding_item(bold.group("head"), group))
+            elif continues:
+                rows[-1]["text"] = rows[-1]["text"] + " " + stripped
+            else:
+                substantive = True
+                continue
+        if len(rows) >= limit:
+            break
+    # Обрезка текста находки — с явной пометкой, как у остальных блоков экрана.
+    for row in rows:
+        clipped = _clip_chars(row["text"], FINDING_TEXT_LIMIT)
+        row["text"] = clipped["text"]
+        row["truncated"] = clipped["truncated"]
+        row["total"] = clipped["total"]
+        if clipped["truncated"]:
+            row["note"] = clipped["note"]
+    note = ""
+    if not rows and substantive:
+        note = ("раздел «Находки» есть, но разобрать пункты не удалось — "
+                "смотри текст отчёта")
+    return rows, note
+
+
+def _finding_item(text: str, group: str, explicit: str = "") -> dict:
+    """Один пункт находки: класс из явной метки, иначе — из подзаголовка раздела."""
+    # `**` в тексте — разметка отчёта, а не содержимое: панель показывает пункт одной строкой.
+    body = str(text or "").replace("**", "").strip()
+    cls = _finding_class(explicit) or _finding_class(body)
+    return {"level": cls or group or "находка", "text": body, "class": cls}
+
+
+def _review(root: Path, cfg: dict, plan_id: str, step_id: str,
+            limit: int = STEP_LINES) -> dict:
+    """Отчёт ревью: путь, текст, вердикт (ровно как у стража), коммит шага, находки."""
+    rel = (f"{((cfg.get('paths') or {}).get('reviews') or 'docs/reviews').rstrip('/')}"
+           f"/{plan_id}-{step_id}.md")
+    path = Path(root) / rel
+    rows = {"exists": False, "path": rel, "verdict": "NONE", "occurrences": 0,
+            "commit": "", "findings": [], "findings_note": "", "text": "", "shown": 0,
+            "total": 0, "truncated": False, "note": ""}
+    if not path.is_file():
+        rows["note"] = "отчёта ревью нет"
+        return rows
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        rows["note"] = f"отчёт не прочитан: {exc}"
+        return rows
+    found = [match.group(1).upper() for match in _VERDICT_RE.finditer(text)]
+    unique = sorted(set(found))
+    verdict = "NONE" if not found else (unique[0] if len(unique) == 1 else "AMBIGUOUS")
+    commit = _COMMIT_RE.search(text)
+    findings, findings_note = _findings_section(text)
+    return {"exists": True, "path": rel, "verdict": verdict, "occurrences": len(found),
+            "commit": commit.group(1) if commit else "",
+            "findings": findings, "findings_note": findings_note, **_clip(text, limit)}
+
+
+def _plan_findings(root: Path, cfg: dict, plan_id: str) -> dict:
+    """Реестр находок плана для показа: путь берётся из того же каталога, что у отчёта.
+
+    `docs/reviews/plan-<N>-findings.md` — файл, по которому страж считает вердикт. Панель
+    только показывает строки (`findings_view`): своего счёта вердикта она не заводит.
+    """
+    rel = f"{((cfg.get('paths') or {}).get('reviews') or 'docs/reviews').rstrip('/')}"
+    return findings_view.load(Path(root) / rel / f"plan-{plan_id}-findings.md")
+
+
+def _git_show(root: Path, sha: str, limit: int = STEP_LINES, timeout: int = 30) -> dict:
+    """`git show` коммита шага: сводка целиком, дифф — с обрезкой и явной пометкой.
+
+    Успешный результат кэшируется по `(root, sha, limit)` (Д3): `limit` в ключе, потому
+    что дифф обрезан по нему; ошибки не кэшируются, наружу — глубокая копия записи.
+    """
+    sha = str(sha or "").strip().lower()
+    rows = {"sha": sha, "short": sha[:7], "available": False, "error": "",
+            "stat": "", "diff": {"text": "", "shown": 0, "total": 0, "truncated": False,
+                                 "note": ""}}
+    if not _SHA_RE.match(sha):
+        rows["error"] = "в отчёте ревью нет коммита шага"
+        return rows
+    key = (str(root), sha, int(limit))
+    with _GIT_SHOW_LOCK:
+        cached = _GIT_SHOW_CACHE.get(key)
+    if cached is not None:
+        return copy.deepcopy(cached)
+    base = ["git", "-C", str(root)]
+    try:
+        stat = proj.run([*base, "show", "--stat", "--no-color", "--format=%h %s", sha],
+                        timeout=timeout)
+        patch = proj.run([*base, "show", "--patch", "--no-color", "--format=", sha],
+                         timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as exc:
+        rows["error"] = f"git недоступен: {exc}"
+        return rows
+    if stat.returncode != 0:
+        rows["error"] = ((stat.stderr or stat.stdout or "").strip() or
+                         f"git show {sha}: код {stat.returncode}")[:400]
+        return rows
+    rows["available"] = True
+    rows["stat"] = (stat.stdout or "").strip()
+    if patch.returncode != 0:
+        rows["error"] = ((patch.stderr or patch.stdout or "").strip() or
+                         f"git show --patch {sha}: код {patch.returncode}")[:400]
+        return rows
+    rows["diff"] = _clip((patch.stdout or "").strip(), limit)
+    if rows["available"] and not rows["error"]:
+        with _GIT_SHOW_LOCK:
+            _GIT_SHOW_CACHE[key] = copy.deepcopy(rows)
+            extra = len(_GIT_SHOW_CACHE) - GIT_SHOW_CACHE_LIMIT
+            if extra > 0:
+                for stale in list(_GIT_SHOW_CACHE)[:extra]:
+                    _GIT_SHOW_CACHE.pop(stale, None)
+    return rows
+
+
+def clear_git_show_cache() -> None:
+    """Сбросить кэш `git show` (Д4): зовёт `snapshot.clear_cache`, порядок очистки прежний."""
+    with _GIT_SHOW_LOCK:
+        _GIT_SHOW_CACHE.clear()
+
+
+HEARTBEAT_STALE = 300        # секунд без heartbeat: карточка «молчит», а не «идёт» (D6)
+
+
+ROLE_LABELS = {"prompter": "постановщик", "reviewer": "ревьюер",
+               "executor": "исполнитель", "unknown": "—"}
+
+
+ROLE_ORDER = ("prompter", "executor", "reviewer", "unknown")
+
+
+# Подписи этапов: точное совпадение суффикса ключа, у остальных — номер через двоеточие (D7).
+STAGE_TITLES = {"prompt": "Постановка", "promptreview": "Ревью постановки",
+                "step": "Исполнение"}
+
+
+STAGE_TITLES_NUMBERED = {"review": "Ревью", "rereview": "Повторное ревью",
+                         "fix": "Правки", "promptfix": "Переписывание постановки"}
+
+
+RUN_LABELS = {"completed": "завершена", "blocked": "заблокирована", "crashed": "упала",
+              "timed_out": "лимит времени", "gave_up": "сдалась",
+              "spawn_failed": "не запустилась", "reclaimed": "перехвачена",
+              "rate_limited": "квота провайдера"}
+
+
+RUN_BAD = {"crashed", "timed_out", "gave_up", "spawn_failed", "rate_limited"}
+
+
+def _stage_title(stage: str) -> tuple[str, str]:
+    """(этап, подпись) по суффиксу ключа `planloop:<план>:<шаг>:<этап>` (D7)."""
+    base, _, number = str(stage or "").partition(":")
+    if base in STAGE_TITLES:
+        return stage, STAGE_TITLES[base]
+    if base in STAGE_TITLES_NUMBERED:
+        title = STAGE_TITLES_NUMBERED[base]
+        return stage, f"{title} {number}" if number else title
+    return stage, stage or "—"
+
+
+def _stage_of(card: dict) -> tuple[str, str]:
+    """Этап карточки по ключу идемпотентности: `planloop:<план>:<шаг>:<этап>`."""
+    parts = str(card.get("idempotency_key") or "").split(":")
+    return _stage_title(":".join(parts[3:]) if len(parts) > 3 else "")
+
+
+def _role_of(assignee, cfg: dict) -> tuple[str, str]:
+    """(роль, подпись) по `assignee` карточки, а не по тексту её заголовка (D7).
+
+    Карточки правок создаёт движок с исполнителем шага (`create_fix`), поэтому их роль —
+    «исполнитель», хотя план и называл правки ревьюером (Р2).
+    """
+    name = str(assignee or "")
+    if not name:
+        return "unknown", ROLE_LABELS["unknown"]
+    profiles = cfg.get("profiles") or {}
+    if name == str(profiles.get("prompter") or ""):
+        return "prompter", ROLE_LABELS["prompter"]
+    if name == str(profiles.get("reviewer") or ""):
+        return "reviewer", ROLE_LABELS["reviewer"]
+    return "executor", ROLE_LABELS["executor"]
+
+
+def _card_start(card: dict, runs: list[dict]) -> float | None:
+    """Начало карточки: `started_at`, иначе первая попытка, иначе `created_at` (D6)."""
+    started = _ts(card.get("started_at"))
+    if started is not None:
+        return started
+    starts = [_ts(run.get("started_at")) for run in runs or []]
+    starts = [value for value in starts if value is not None]
+    return min(starts) if starts else _ts(card.get("created_at"))
+
+
+def _current_run(runs: list[dict]) -> dict:
+    """Текущая попытка карточки: последняя без `ended_at` (D6)."""
+    for run in reversed(runs or []):
+        if _ts(run.get("ended_at")) is None:
+            return run
+    return {}
+
+
+def _step_times(cards: list[dict], runs: dict, now: float) -> dict:
+    """Начало, окончание и длительность шага по карточкам и попыткам (D6, D10).
+
+    Закрытый шаг — от первой карточки до последнего `completed_at`; открытый — от первой
+    карточки до «сейчас» плюс длительность текущей попытки. Дата журнала в расчёте не
+    участвует: она знает только день (тест 8).
+    """
+    ordered = sorted((card for card in cards or [] if _ts(card.get("created_at")) is not None),
+                     key=lambda card: _ts(card.get("created_at")) or 0.0)
+    if not ordered:
+        return {"live": False, "start_ts": None, "end_ts": None, "start": "", "end": "",
+                "seconds": None, "duration": "", "attempt_ts": None, "attempt_seconds": None,
+                "attempt": "", "note": "карточек шага нет — время считать не из чего"}
+    start_ts = _ts(ordered[0].get("created_at"))
+    last = ordered[-1]
+    finishes = [_ts(card.get("completed_at")) for card in ordered]
+    finishes = [value for value in finishes if value is not None]
+    live = _ts(last.get("completed_at")) is None
+    attempt_ts, attempt_seconds = None, None
+    note = ""
+    if live:
+        end_ts = None
+        seconds = max(0, int(now - start_ts)) if start_ts is not None else None
+        attempt_ts = _ts(_current_run(runs.get(str(last.get("id") or "")) or []).get("started_at"))
+        if attempt_ts is not None:
+            attempt_seconds = max(0, int(now - attempt_ts))
+        else:
+            note = "текущей попытки нет — длительность попытки неизвестна"
+    else:
+        end_ts = max(finishes) if finishes else start_ts
+        seconds = (max(0, int(end_ts - start_ts))
+                   if start_ts is not None and end_ts is not None else None)
+    return {"live": live, "start_ts": start_ts, "end_ts": end_ts,
+            "start": _fmt_ts(start_ts), "end": _fmt_ts(end_ts),
+            "seconds": seconds, "duration": "" if seconds is None else _duration(seconds),
+            "attempt_ts": attempt_ts, "attempt_seconds": attempt_seconds,
+            "attempt": _fmt_ts(attempt_ts), "note": note}
+
+
+def _stages(cards: list[dict], runs: dict, cfg: dict, times: dict, now: float) -> list[dict]:
+    """Этапы шага по карточкам (D7): роль, начало, конец, длительность и живость.
+
+    Этапы идут по началу и схлопываются: начало — не раньше конца предыдущего, конец — не
+    позже границы шага. Поэтому сумма этапов не превышает длительность шага по построению.
+    «Идёт» — только последняя карточка открытого шага (D6): карточка без `completed_at`
+    внутри закрытого шага или перед следующей карточкой — давно отработавший этап, её конец
+    берётся из следующей карточки, иначе она съедала бы весь шаг как «идущая».
+    """
+    boundary = _ts(times.get("end_ts"))
+    if boundary is None:
+        boundary = now
+    floor = _ts(times.get("start_ts"))
+    step_live = bool(times.get("live"))
+    prepared: list[tuple[float, float | None, dict, list[dict]]] = []
+    for card in cards or []:
+        card_runs = runs.get(str(card.get("id") or "")) or []
+        start_ts = _card_start(card, card_runs)
+        prepared.append((start_ts if start_ts is not None else now,
+                         _ts(card.get("completed_at")), card, card_runs))
+    prepared.sort(key=lambda item: item[0])
+    stages: list[dict] = []
+    previous_end: float | None = None
+    for index, (start_ts, end_ts, card, card_runs) in enumerate(prepared):
+        stage, title = _stage_of(card)
+        role, role_label = _role_of(card.get("assignee"), cfg)
+        last = index == len(prepared) - 1
+        live = end_ts is None and step_live and last
+        if end_ts is not None:
+            eff_end = min(end_ts, boundary)
+        elif live:
+            eff_end = boundary
+        elif not last:
+            eff_end = min(prepared[index + 1][0], boundary)
+        else:
+            eff_end = boundary
+        eff_start = start_ts if floor is None else max(start_ts, floor)
+        if previous_end is not None:
+            eff_start = max(eff_start, previous_end)
+        eff_end = max(eff_end, eff_start)
+        seconds = max(0, int(eff_end - eff_start))
+        heartbeat_ts = _ts(card.get("last_heartbeat_at"))
+        heartbeat_age = max(0, int(now - heartbeat_ts)) if heartbeat_ts is not None else None
+        stale = bool(heartbeat_age is not None and heartbeat_age > HEARTBEAT_STALE)
+        note = ""
+        if live:
+            note = (f"идёт (молчит {_duration(heartbeat_age)})" if stale
+                    else "идёт")
+        stages.append({
+            "stage": stage, "title": title, "role": role, "role_label": role_label,
+            "card": str(card.get("id") or ""), "key": str(card.get("idempotency_key") or ""),
+            "status": str(card.get("status") or ""),
+            "start_ts": eff_start, "end_ts": None if live else eff_end,
+            "start": _fmt_ts(eff_start), "end": "" if live else _fmt_ts(eff_end),
+            "seconds": seconds, "duration": _duration(seconds),
+            "live": live, "heartbeat_ts": heartbeat_ts, "heartbeat_age": heartbeat_age,
+            "stale": stale, "note": note})
+        previous_end = eff_end
+    return stages
+
+
+def _role_rows(stages: list[dict]) -> list[dict]:
+    """Строки «роль / этапов / сумма времени» из списка этапов; порядок ролей постоянный."""
+    totals: dict[str, dict] = {}
+    for stage in stages or []:
+        role = str(stage.get("role") or "unknown")
+        row = totals.setdefault(role, {"role": role, "label": str(stage.get("role_label") or ""),
+                                       "stages": 0, "seconds": 0})
+        row["stages"] += 1
+        row["seconds"] += int(stage.get("seconds") or 0)
+    rows = [totals[role] for role in ROLE_ORDER if role in totals]
+    for role, row in totals.items():
+        if role not in ROLE_ORDER:
+            rows.append(row)
+    for row in rows:
+        row["duration"] = _duration(row["seconds"])
+    return rows
+
+
+def _step_roles(stages: list[dict]) -> list[dict]:
+    """Свод по самому шагу: только его этапы (ключ `step_roles`, D8)."""
+    return _role_rows(stages)
+
+
+def _plan_roles(cards: list[dict], cfg: dict, runs: dict, now: float) -> list[dict]:
+    """Свод по плану: все шаги, каждый со своим временем и схлопыванием (ключ `roles`, D8).
+
+    `runs` нужен, чтобы плановый свод применял D6 так же, как шаговый: иначе длительности
+    идущей карточки в двух таблицах разошлись бы.
+    """
+    groups: dict[str, list[dict]] = {}
+    for card in cards or []:
+        parts = str(card.get("idempotency_key") or "").split(":")
+        if len(parts) < 4:
+            continue
+        groups.setdefault(parts[2].upper(), []).append(card)
+    merged: list[dict] = []
+    for step_cards in groups.values():
+        times = _step_times(step_cards, runs, now)
+        merged.extend(_stages(step_cards, runs, cfg, times, now))
+    return _role_rows(merged)
+
+
+def _card_runs(db: Path, card_ids: list[str]) -> dict[str, list[dict]]:
+    """Попытки карточек из `task_runs`; таблицы нет — пустой список на каждую (D9).
+
+    Схема читается по факту (`PRAGMA table_info`), как у `_capacity` из S8: в борде старой
+    версии колонок и таблиц может не быть, и это не ошибка экрана.
+    """
+    wanted = [str(card_id) for card_id in card_ids or [] if card_id]
+    result: dict[str, list[dict]] = {card_id: [] for card_id in wanted}
+    con = _ro(db)
+    if con is None or not wanted:
+        return result
+    try:
+        present = {row[1] for row in con.execute("PRAGMA table_info(task_runs)")}
+        if not present:
+            return result
+        cols = [name for name in ("id", "task_id", "profile", "status", "started_at", "ended_at",
+                                  "outcome", "summary", "metadata", "error",
+                                  "last_heartbeat_at", "max_runtime_seconds")
+                if name in present]
+        order = "started_at" if "started_at" in present else "rowid"
+        # IN-список режется на куски: у SQLite исторический предел числа параметров — 999.
+        for start in range(0, len(wanted), 400):
+            chunk = wanted[start:start + 400]
+            marks = ", ".join("?" * len(chunk))
+            rows = con.execute(f"SELECT {', '.join(cols)} FROM task_runs"
+                               f" WHERE task_id IN ({marks}) ORDER BY {order}", chunk).fetchall()
+            for row in rows:
+                item = dict(zip(cols, row))
+                result.setdefault(str(item.get("task_id") or ""), []).append(item)
+    except sqlite3.Error:
+        return result
+    finally:
+        con.close()
+    return result
+
+
+def _attempts(card: dict, runs: list[dict], now: float) -> list[dict]:
+    """История исполнения карточки: попытка, начало, длительность, исход, ожидание (D9).
+
+    `waited` — сколько карточка ждала слота: от создания до старта попытки. `rate_limited`
+    ставится по значению исхода или по тексту вывода (`rate`, `429`): в комментарии схемы
+    борды такого исхода нет, а живая борда его пишет (Р3).
+    """
+    created = _ts(card.get("created_at"))
+    rows: list[dict] = []
+    for index, run in enumerate(runs or [], start=1):
+        started = _ts(run.get("started_at"))
+        ended = _ts(run.get("ended_at"))
+        outcome = str(run.get("outcome") or "")
+        text = "\n".join(part for part in (str(run.get("summary") or ""),
+                                           str(run.get("error") or "")) if part.strip())
+        clipped = _clip_chars(text, CARD_TEXT_LIMIT) if text else {"text": "", "shown": 0,
+                                                                   "total": 0, "truncated": False,
+                                                                   "note": ""}
+        rate_limited = (outcome == "rate_limited" or "rate" in text.lower()
+                        or "429" in text)
+        waited = (max(0, int(started - created))
+                  if started is not None and created is not None else None)
+        rows.append({
+            "index": index, "id": str(run.get("id") or ""),
+            "started_at": started, "ended_at": ended,
+            "start": _fmt_ts(started, with_seconds=True),
+            "end": _fmt_ts(ended, with_seconds=True),
+            "seconds": (max(0, int((ended if ended is not None else now) - started))
+                        if started is not None else None),
+            "duration": ("" if started is None else
+                         _duration(max(0, (ended if ended is not None else now) - started))),
+            "outcome": outcome,
+            "label": RUN_LABELS.get(outcome) or ("идёт" if ended is None else outcome or "—"),
+            "bad": outcome in RUN_BAD,
+            "rate_limited": rate_limited,
+            "waited": waited,
+            "waited_text": "" if waited is None else _duration(waited),
+            "current": ended is None and index == len(runs),
+            "output": clipped["text"], "output_note": clipped["note"],
+        })
+    return rows
+
+
+def step_detail(project: Path | str | None = None, plan_id: str | int = "",
+                step_id: str = "", limit: int = STEP_LINES,
+                board: str | None = None) -> dict:
+    """Экран «Шаг»: контракт из плана, постановка, отчёт ревью, коммит и карточки шага.
+
+    Ничего не пишет и движок не запускает: только файлы проекта, `git show` и борда.
+    Контракт ищется по файлу плана `<номер>-*.md` — того же вида, что ведёт страж.
+    """
+    root = Path(project).resolve() if project else proj.find_project()
+    cfg = proj.read_config(root)
+    plan = str(plan_id).strip()
+    if plan.isdecimal():
+        plan = str(int(plan))
+    step = str(step_id or "").strip().upper()
+    if not plan or not step:
+        raise ValueError("нужны параметр plan и id шага")
+    cap = max(1, int(limit or STEP_LINES))
+    contract = _contract(root, cfg, plan, step)
+    prompt_path = _prompt_file(root, cfg, plan, step)
+    prompt: dict = {"exists": prompt_path is not None,
+                    "path": _relative(root, prompt_path),
+                    "text": "", "shown": 0, "total": 0, "truncated": False,
+                    "note": "" if prompt_path else "постановки нет"}
+    if prompt_path is not None:
+        try:
+            prompt.update(_clip(prompt_path.read_text(encoding="utf-8", errors="replace"), cap))
+        except OSError as exc:
+            prompt["note"] = f"постановка не прочитана: {exc}"
+            prompt["exists"] = False
+    review = _review(root, cfg, plan, step, cap)
+    held = [str(item) for item in (_plan_state(root, plan).get("hold_steps") or [])]
+    stop = _plan_stop(root, plan)
+    db = proj.board_db(root, board)
+    prefix = f"planloop:{plan}:{step}:"
+    now = time.time()
+    # Карточки — запросом по префиксу ключа: окно «последние N задач» теряло старый шаг.
+    raw_cards = cards(db, limit=100, key_prefix=prefix)
+    runs = _card_runs(db, [str(card.get("id") or "") for card in raw_cards])
+    # Метрика попыток шага (17-S1): файл журнала читается один раз на экран, строки
+    # раскладываются по карточкам. Нет файла — пустой словарь, ключи карточек на месте.
+    metric_rows = _metrics_by_card(root)
+    times = _step_times(raw_cards, runs, now)
+    stages = _stages(raw_cards, runs, cfg, times, now)
+    step_cards: list[dict] = []
+    for card in raw_cards:
+        card_id = str(card.get("id") or "")
+        result = _clip_chars(str(card.get("result") or ""), CARD_TEXT_LIMIT)
+        shown_comments = comments(db, card_id)
+        total_comments = comments_total(db, card_id)
+        card_metrics = _metrics_summary(metric_rows.get(card_id) or [])
+        step_cards.append({"id": card_id, "title": str(card.get("title") or ""),
+                           "status": str(card.get("status") or ""),
+                           "assignee": str(card.get("assignee") or ""),
+                           "key": str(card.get("idempotency_key") or ""),
+                           "result": result["text"], "result_note": result["note"],
+                           "result_truncated": result["truncated"],
+                           "completed_at": card.get("completed_at"),
+                           "attempts": _attempts(card, runs.get(card_id) or [], now),
+                           # Метрика попыток (17-S1): числа фаз и одна строка для карточки.
+                           "metrics": card_metrics,
+                           "metrics_text": _metrics_text(card_metrics),
+                           "comments": shown_comments,
+                           "comments_note": (f"показаны первые {len(shown_comments)} "
+                                             f"комментариев, всего {total_comments}"
+                                             if total_comments > len(shown_comments) else "")})
+    # Свод по плану — по всем его карточкам: свод по шагу (`step_roles`) и по плану (`roles`)
+    # отвечают на разные вопросы, поэтому это два ключа, а не один (D8).
+    plan_cards = cards(db, limit=1000, key_prefix=f"planloop:{plan}:")
+    plan_runs = _card_runs(db, [str(card.get("id") or "") for card in plan_cards])
+    # Прогресс шага: процент по каноническому пути, находки ревью и остаток времени.
+    # Веса учатся по замерам всего плана, а не этого шага: у одного шага замеров мало (P2).
+    weight_rows = progress.weights(progress.samples(plan_cards, plan_runs),
+                                   _progress_settings(cfg))
+    step_progress = progress.step(raw_cards, runs, weight_rows,
+                                  closed=step in _closed_steps(root, cfg, plan),
+                                  review=review, now=now)
+    # Блок «Ревью плана» для вкладки «Шаг»: карточки и прогоны плана уже прочитаны выше,
+    # поэтому второго запроса к борде нет — только сборка формы.
+    extra = plan_rounds.extra_fix_rounds(root, plan)
+    plan_review = plan_review_progress.build(
+        plan, plan_cards, plan_runs, plan_rounds.budget(cfg, extra), extra,
+        plan_rounds.reset_at(root, plan), _review(root, cfg, "plan", plan, cap), now)
+    return {"ok": True, "plan": plan, "step": step, "title": contract.get("title") or "",
+            "contract": contract, "prompt": prompt, "review": review,
+            # Прогоны шага (9-S2): блок доказательства для панели — sha, счётчик и
+            # пошаговый исход. Снимок прогоны не исполняет, читает файл стража.
+            "runs": _step_runs(root, plan, step),
+            "commit": _git_show(root, review.get("commit") or "", cap),
+            "cards": step_cards, "progress": step_progress, "plan_review": plan_review,
+            "plan_findings": _plan_findings(root, cfg, plan),
+            "times": times, "stages": stages,
+            "roles": _plan_roles(plan_cards, cfg, plan_runs, now),
+            "step_roles": _step_roles(stages),
+            # `allowed` — правило «стоп-флаг допуск не гасит» в снимке, а не в разметке:
+            # так его проверяет тест, а страница только рисует.
+            "hold": {"steps": held, "held": step in held, "allowed": step not in held,
+                     "stop": str(stop.get("kind") or ""),
+                     "stop_reason": str(stop.get("reason") or "")},
+            "limit": cap}
+
+
+def _step_runs(root: Path, plan_id, step_id) -> dict:
+    """Прогоны шага из доказательства стража (план 9, S2, §4 п.9).
+
+    Снимок прогоны НЕ исполняет и не пересчитывает: он читает свежайший файл
+    `state/runs/plan-{план}-{шаг}-{sha}.json` (по mtime) и отдаёт те же числа, что страж
+    пишет в карточку ревью, уведомление и журнал. Свежий по mtime, а не «последний в
+    сортировке»: sha меняется с каждым коммитом шага, и панели нужен файл текущего sha.
+    Файлов нет или файл не читается — пустая форма (`sha: ""`, `items: []`), а не ошибка:
+    панель отвечает на вопрос «что гонялось», а не падает на битом файле.
+    """
+    empty = {"sha": "", "total": 0, "green": 0, "seconds": 0.0, "items": []}
+    if not plan_id or not step_id:
+        return empty
+    folder = proj.state_dir(root) / "runs"
+    prefix = f"plan-{plan_id}-{str(step_id).upper()}-"
+    try:
+        files = sorted((path for path in folder.glob(f"{prefix}*.json")),
+                       key=lambda path: path.stat().st_mtime, reverse=True)
+    except OSError:
+        return empty
+    if not files:
+        return empty
+    try:
+        data = json.loads(files[0].read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return empty
+    if not isinstance(data, dict):
+        return empty
+    items = [{"command": str(row.get("command") or ""),
+              "outcome": str(row.get("outcome") or ""),
+              "seconds": float(row.get("seconds") or 0)}
+             for row in data.get("runs") or [] if isinstance(row, dict)]
+    return {"sha": str(data.get("sha") or ""),
+            "total": int(data.get("total") or len(items)),
+            "green": int(data.get("green") or 0),
+            "seconds": float(data.get("seconds") or 0),
+            "items": items[:20]}

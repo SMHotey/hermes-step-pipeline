@@ -68,6 +68,7 @@ step_pipeline/
   setup_flow.py      мастер установки/обновления проекта (1991 строка)
   project.py         проект-приёмник: поиск корня, конфиг, вызов движка, реестр проектов
   snapshot.py        снимок состояния для панели и инструментов агента
+  step_view.py       экран «Шаг» и его чтения: экран шага, отчёт ревью, находки, карточки/прогоны шага, `git show`
   ui_server.py       локальный HTTP-сервер панели (2797 строк)
   ui/index.html      панель: один файл без сборки и зависимостей (≈167 КБ)
   ui_control.py      фоновый запуск панели (`ui --detach`), PID в `.pipeline/ui.json`
@@ -99,7 +100,8 @@ docs/                контекст, формат плана, планы, ре
 
 | Модуль | Отвечает за | Ключевое понятие |
 |---|---|---|
-| `gate.py` | тик, решение стража, карточки, журнал, коммит, уведомления, команды чата | `decide(ctx)` — чистая функция состояния |
+| `gate.py` | тик, решение стража, карточки, уведомления, команды чата | `decide(ctx)` — чистая функция состояния |
+| `journal.py` | журнал плана: строка журнала, хвост объёма, чтение коммита и файлов, git-хелперы коммита | строка журнала и `объём:` шага |
 | `config.py` | чтение `pipeline.json`, умолчания, валидация | `ConfigError` вместо молчаливых умолчаний |
 | `registry.py` | что считается планом, где журнал и файлы состояния | нормализованный номер плана |
 | `next_step.py` | разбор плана в контракты шагов | контракт шага: файлы, гейты, критерий |
@@ -184,22 +186,22 @@ docs/                контекст, формат плана, планы, ре
 
 Артефакты состояния между плагином, движком и ролями: один писатель на файл (или явное
 правило снятия), адрес — символ в коде, а не номер строки. Кэши в памяти процесса
-(`ui_server.py::State.step_cache`, `snapshot.py::_GIT_SHOW_CACHE`, `_CYCLE_CACHE`,
+(`ui_server.py::State.step_cache`, `step_view.py::_GIT_SHOW_CACHE`, `_CYCLE_CACHE`,
 `_CONFIG_CACHE`) файлами не являются и в таблицу не входят.
 
 | Артефакт | Кто пишет | Кто читает | Формат | Инвариант |
 |---|---|---|---|---|
 | `pipeline.json` | владелец; плагин `setup_flow.py` (мастер/обновление), `ui_server.py` (`act_preview_config` → `act_save_config` → `act_revert_config`) | движок `engine/config.py::load`, панель, `doctor.py`, `project.py` | JSON | `driven_plans` и `profiles` меняет только владелец; проектное — в конфиге проекта, правка через предпросмотр и бэкап |
-| `.pipeline/state/plan_N_state.json` | страж `gate.py` через `state_io.save_json` (атомарно, `os.replace`) | страж (`gate.py::build_ctx`, `gate.py::_decide_base`), панель (`snapshot.py::_plan_state`) | JSON (`pending_commit`, `hold_steps`, `last_actions`) | запись атомарна; обрезанный файл читается как пустой и теряет `pending_commit` |
-| `.pipeline/state/plan_N_stop.json` | страж `gate.py`; снимает владелец (`--resume`), страж (инцидентный) и смотритель `keeper_heal.py::stop_clear` (только инцидентный) | страж, панель (`snapshot.py::_plan_stop`), `dispatcher.py::_stop_flags`, `health.py::_stops`, `keeper_scan.py` | JSON (`reason`, `code`, `kind`) | инцидентный стоп снимается сам, владельческий — только руками |
+| `.pipeline/state/plan_N_state.json` | страж `gate.py` через `state_io.save_json` (атомарно, `os.replace`) | страж (`gate.py::build_ctx`, `gate.py::_decide_base`), панель (`step_view.py::_plan_state`) | JSON (`pending_commit`, `hold_steps`, `last_actions`) | запись атомарна; обрезанный файл читается как пустой и теряет `pending_commit` |
+| `.pipeline/state/plan_N_stop.json` | страж `gate.py`; снимает владелец (`--resume`), страж (инцидентный) и смотритель `keeper_heal.py::stop_clear` (только инцидентный) | страж, панель (`step_view.py::_plan_stop`), `dispatcher.py::_stop_flags`, `health.py::_stops`, `keeper_scan.py` | JSON (`reason`, `code`, `kind`) | инцидентный стоп снимается сам, владельческий — только руками |
 | `.pipeline/state/queue.json` | страж `gate.py::apply_queue` | страж `gate.py::load_queue` (зовётся из `build_ctx`) | JSON, один файл на проект; пустой удаляется | очередь дерева при `one_step_per_repo`; чужой шаг в дереве — ожидание очереди |
 | `.pipeline/state/tick.lock` | страж `state_io.acquire` | страж `state_io`; снимают смотритель `keeper_heal.py::clear_lock` (только мёртвый pid) и `keeper_scan.py`, плагин `watchdog.py` | JSON (что за замок, pid, хост, время) | один тик за раз; живой замок держит, протухший снимается |
-| `.pipeline/state/runs/` | страж `gate.py::runs_dir` (файл `plan-{план}-{шаг}-{sha}.json`) | страж (гейт прогонов шага), панель `snapshot.py::_step_runs`, `ui_server.py` | JSON | доказательство привязано к плану, шагу и sha коммита |
-| `.pipeline/state/metrics.jsonl` | страж `engine/step_metrics.py::record` (зовётся из `gate.py`) | страж `step_metrics.py::read_rows`, `engine/card_texts.py`, панель (`snapshot.py::_metrics_by_card`, `METRICS_FILE`) | JSONL | журнал попыток append-only, 30 ключей строки |
+| `.pipeline/state/runs/` | страж `gate.py::runs_dir` (файл `plan-{план}-{шаг}-{sha}.json`) | страж (гейт прогонов шага), панель `step_view.py::_step_runs`, `ui_server.py` | JSON | доказательство привязано к плану, шагу и sha коммита |
+| `.pipeline/state/metrics.jsonl` | страж `engine/step_metrics.py::record` (зовётся из `gate.py`) | страж `step_metrics.py::read_rows`, `engine/card_texts.py`, панель (`step_view.py::_metrics_by_card`, `METRICS_FILE`) | JSONL | журнал попыток append-only, 30 ключей строки |
 | `.pipeline/state/notify.jsonl` | страж `gate.py::notify` (через `_notify_record`) | витрина `engine/health.py::_notify` (показ — `doctor.py::vitrine_rows`) | JSONL | строка на попытку доставки; токен не пишется |
 | `.pipeline/state/health.json` | страж `gate.py::write_health` (единственный писатель) | `hermes pipeline health` (`cli.py::cmd_health` → движок `--health`), панель `snapshot.py::_health_block`, `doctor.py::vitrine_rows` | JSON | витрина — данные, а не решение; пересобирает только тик |
-| реестры находок `docs/reviews/` (`plan-N-findings.md`, `step-N-S-findings.md`, `prompt-N-S-findings.md`) | роли-ревьюеры и страж (`gate.py::ensure_step_findings`, `add_findings`, `write_findings`) | страж (`load_findings`, `effective_prompt_verdict`, гейт закрытия), панель (`snapshot.py::_plan_findings` через `findings_view`) | markdown-таблица из пяти колонок | открытая находка держит шаг; `не блокирует` код не снимает; снять — `закрыто` или `принято` с причиной |
-| `kanban.db` (путь — `project.py::board_db`) | Hermes CLI и диспетчер канбана (вне пакета плагина) | страж (sqlite только чтение), `snapshot.py::cards`, `dispatcher.py::_cards`, `step_metrics.py` | SQLite | движок борду только читает; терминальные статусы — `gate.py::TERMINAL` (`done`, `blocked`, `crashed`, `timed_out`, `gave_up`) |
+| реестры находок `docs/reviews/` (`plan-N-findings.md`, `step-N-S-findings.md`, `prompt-N-S-findings.md`) | роли-ревьюеры и страж (`gate.py::ensure_step_findings`, `add_findings`, `write_findings`) | страж (`load_findings`, `effective_prompt_verdict`, гейт закрытия), панель (`step_view.py::_plan_findings` через `findings_view`) | markdown-таблица из пяти колонок | открытая находка держит шаг; `не блокирует` код не снимает; снять — `закрыто` или `принято` с причиной |
+| `kanban.db` (путь — `project.py::board_db`) | Hermes CLI и диспетчер канбана (вне пакета плагина) | страж (sqlite только чтение), `step_view.py::cards`, `dispatcher.py::_cards`, `step_metrics.py` | SQLite | движок борду только читает; терминальные статусы — `gate.py::TERMINAL` (`done`, `blocked`, `crashed`, `timed_out`, `gave_up`) |
 | `projects.json` (путь — `project.py::projects_file`) | плагин: `project.py::_write_registry` (через `add_project`/`remove_project`, `ui_server.py`, `setup_flow.py`, `rollout.py`) | `project.py::read_projects`, панель, `watchdog.py`, `engine/observer.py` | JSON (`projects`, `pause`) | один писатель `_write_registry`, id уникальны |
 | снимок панели (`snapshot.py::snapshot`, кэш в памяти `_CACHE` по отпечатку `snapshot.py::fingerprint`) | плагин `snapshot.py::snapshot` (`_CONFIG_CACHE` через `_cached_config`, поле `last_build_at`) | `ui_server.py` (`/api/snapshot`, `/api/events`), инструмент `pipeline_status` (`step_pipeline/tools.py`), `cli.py::cmd_status` | JSON-словарь и ETag | кэш по отпечатку (mtime + размер); снимок ничего не пишет на диск и не меняет состояние |
 
