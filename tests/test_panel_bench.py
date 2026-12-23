@@ -24,12 +24,13 @@ from step_pipeline import dispatcher, panel_pause, snapshot  # noqa: E402
 SCRIPT = PLUGIN / "tools" / "panel_bench.py"
 KEYS = (
     "cold_snapshot_ms", "warm_snapshot_ms", "fingerprint_ms", "step_ms",
-    "dispatcher_ms", "projects_ms", "stats_ms", "html_bytes", "snapshot_bytes",
-    "idle_builds_per_min", "idle_engine_runs_per_min", "reconnect_builds",
+    "dispatcher_ms", "projects_ms", "stats_ms", "tick_ms", "step_http_ms",
+    "html_bytes", "snapshot_bytes", "html_gzip_bytes", "snapshot_gzip_bytes",
+    "idle_builds_per_min", "idle_engine_runs_per_min", "reconnect_builds", "idle_cpu_ms",
 )
 TIME_KEYS = (
     "cold_snapshot_ms", "warm_snapshot_ms", "fingerprint_ms", "step_ms",
-    "dispatcher_ms", "projects_ms", "stats_ms",
+    "dispatcher_ms", "projects_ms", "stats_ms", "tick_ms", "step_http_ms",
 )
 BENCH_TIMEOUT = 300
 
@@ -59,7 +60,7 @@ def run_bench(root: Path, out: Path) -> dict:
 
 
 def test_json_has_all_keys_and_numbers(tmp_path: Path, hermes_stub: Path) -> None:
-    """T1: JSON читается, все 12 ключей — целые (не bool) и >= 0; meta, samples, typical на месте."""
+    """T1: JSON читается, все 17 ключей — целые (не bool) и >= 0; meta, samples, typical на месте."""
     root = install_project(tmp_path / "bench-project")
     data = run_bench(root, tmp_path / "bench.json")
     for key in KEYS:

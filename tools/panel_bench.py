@@ -11,12 +11,21 @@
     python tools/panel_bench.py --root . --out docs/reports/2026-12-15_panel-baseline.json
     python tools/panel_bench.py --root . --runs 1 --idle-seconds 5
 
-JSON (12 контрактных ключей, все целые >= 0): `cold_snapshot_ms`, `warm_snapshot_ms`,
-`fingerprint_ms`, `step_ms`, `dispatcher_ms`, `projects_ms`, `stats_ms`, `html_bytes`,
-`snapshot_bytes`, `idle_builds_per_min`, `idle_engine_runs_per_min`, `reconnect_builds`;
-сверх контракта — `meta`, `samples` (по прогону) и `typical` (медианы семи `*_ms`
+JSON (17 контрактных ключей, все целые >= 0):
+
+- время: `cold_snapshot_ms`, `warm_snapshot_ms`, `fingerprint_ms`, `step_ms`,
+  `dispatcher_ms`, `projects_ms`, `stats_ms`, `tick_ms` (ответ 202 на
+  `POST /api/action` `tick` с `async`), `step_http_ms` (второй, тёплый `GET /api/step`);
+- размеры: `html_bytes`, `snapshot_bytes`, `html_gzip_bytes`, `snapshot_gzip_bytes`
+  (длины тел `/` и `/api/snapshot` с `Accept-Encoding: gzip`);
+- счётчики: `idle_builds_per_min`, `idle_engine_runs_per_min`, `reconnect_builds`,
+  `idle_cpu_ms` (`time.process_time` процесса стенда за окно простоя).
+
+Сверх контракта — `meta`, `samples` (по прогону) и `typical` (медианы девяти `*_ms`
 по прогонам: лучшее и типичное видны из одного JSON, Д3). Метрики времени — лучшее
-(минимум) по прогонам, размеры — последний прогон, счётчики — медиана.
+(минимум) по прогонам, размеры — последний прогон, счётчики — медиана. Движок на
+стенде заглушен для `--run`/`--stop`/`--resume` (Д4), иначе тик запускал бы настоящий
+движок и его время попало бы в окно простоя.
 """
 from __future__ import annotations
 
@@ -29,6 +38,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 from datetime import datetime
 from pathlib import Path
@@ -44,14 +54,16 @@ from step_pipeline import dispatcher, panel_pause, project, snapshot, stats, ui_
 #: Контрактные ключи JSON — их набор проверяет тест и фиксирует отчёт «до».
 CONTRACT_KEYS = (
     "cold_snapshot_ms", "warm_snapshot_ms", "fingerprint_ms", "step_ms",
-    "dispatcher_ms", "projects_ms", "stats_ms", "html_bytes", "snapshot_bytes",
-    "idle_builds_per_min", "idle_engine_runs_per_min", "reconnect_builds",
+    "dispatcher_ms", "projects_ms", "stats_ms", "tick_ms", "step_http_ms",
+    "html_bytes", "snapshot_bytes", "html_gzip_bytes", "snapshot_gzip_bytes",
+    "idle_builds_per_min", "idle_engine_runs_per_min", "reconnect_builds", "idle_cpu_ms",
 )
 #: Ключи-минимумы по прогонам; остальные — последний прогон или медиана.
 TIME_KEYS = ("cold_snapshot_ms", "warm_snapshot_ms", "fingerprint_ms", "step_ms",
-             "dispatcher_ms", "projects_ms", "stats_ms")
-SIZE_KEYS = ("html_bytes", "snapshot_bytes")
-COUNTER_KEYS = ("idle_builds_per_min", "idle_engine_runs_per_min", "reconnect_builds")
+             "dispatcher_ms", "projects_ms", "stats_ms", "tick_ms", "step_http_ms")
+SIZE_KEYS = ("html_bytes", "snapshot_bytes", "html_gzip_bytes", "snapshot_gzip_bytes")
+COUNTER_KEYS = ("idle_builds_per_min", "idle_engine_runs_per_min", "reconnect_builds",
+                "idle_cpu_ms")
 #: Сколько раз подряд открывается `/api/events` для счёта `reconnect_builds` (Д6).
 RECONNECT_OPENS = 3
 HTTP_TIMEOUT = 120.0
@@ -175,9 +187,89 @@ def _reset_caches(state=None) -> None:
         state.projects_cache = None
 
 
+def _install_engine_stub():
+    """Заглушка движка на стенде (Д4): `--run`/`--stop`/`--resume` отвечают сразу.
+
+    Остальные вызовы (сборка снимка, `--plans`) идут настоящим путём. Ставится поверх
+    счётчика движка: заглушенный запуск — не запуск движка, в `idle_engine_runs_per_min`
+    он не попадает.
+    """
+    current_run = project.run_engine
+
+    def stubbed(root, name, *args, **kwargs):
+        if any(str(arg) in ("--run", "--stop", "--resume") for arg in args):
+            return subprocess.CompletedProcess([name, *args], 0, "тик выполнен (стенд)", "")
+        return current_run(root, name, *args, **kwargs)
+
+    project.run_engine = stubbed
+
+    def restore() -> None:
+        project.run_engine = current_run
+
+    return restore
+
+
 def _http_get(url: str, timeout: float = HTTP_TIMEOUT) -> bytes:
     with urllib.request.urlopen(url, timeout=max(0.1, timeout)) as response:
         return response.read()
+
+
+def _http_get_raw(url: str, headers: dict | None = None,
+                  timeout: float = HTTP_TIMEOUT) -> tuple[dict, bytes]:
+    """GET с заголовками: заголовки ответа в нижнем регистре и тело как пришло."""
+    request = urllib.request.Request(url, headers=headers or {})
+    with urllib.request.urlopen(request, timeout=max(0.1, timeout)) as response:
+        return ({key.lower(): value for key, value in response.headers.items()},
+                response.read())
+
+
+def _http_post_json(url: str, payload: dict,
+                    timeout: float = HTTP_TIMEOUT) -> tuple[int, bytes]:
+    """POST JSON: код ответа и тело (ошибки 4xx/5xx — тоже ответ, а не исключение)."""
+    data = json.dumps(payload).encode("utf-8")
+    request = urllib.request.Request(url, data=data,
+                                     headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=max(0.1, timeout)) as response:
+            return response.status, response.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read()
+
+
+def _wait_job(state, job_id: str | None, limit: float = 120.0) -> str:
+    """Дождаться окончания задания панели (`ui_server.jobs_view`); вернуть статус."""
+    deadline = time.monotonic() + max(0.0, limit)
+    status = ""
+    while time.monotonic() < deadline:
+        rows = ui_server.jobs_view(state)
+        found = next((job for job in rows if job.get("id") == job_id), None)
+        if found is not None:
+            status = str(found.get("status") or "")
+            if status != "running":
+                return status
+        time.sleep(0.02)
+    return status
+
+
+def _tick_once(base: str, plan: str, state) -> tuple[int, int]:
+    """Время ответа «Тика» (`POST /api/action` `tick`, `async`) и код ответа (Д3)."""
+    started = time.perf_counter()
+    code, body = _http_post_json(base + "/api/action",
+                                 {"action": "tick", "plan": plan, "async": True})
+    tick_ms = _ms(started)
+    if code == 202:
+        try:
+            job_id = json.loads(body.decode("utf-8") or "{}").get("job_id")
+        except (ValueError, UnicodeDecodeError):
+            job_id = None
+        _wait_job(state, job_id, 120.0)
+    return tick_ms, int(code)
+
+
+def _gzip_bytes(base: str, path: str) -> int:
+    """Длина тела ответа с `Accept-Encoding: gzip` (заголовок ответа — `Content-Encoding: gzip`)."""
+    _, body = _http_get_raw(base + path, {"Accept-Encoding": "gzip"})
+    return len(body)
 
 
 def _open_events_once(url: str, timeout: float = HTTP_TIMEOUT) -> None:
@@ -216,9 +308,9 @@ def _idle_window(url: str, seconds: float) -> None:
 
 
 def _measure_once(root: Path, cfg: dict, plan: str, step: str,
-                  idle_seconds: float, reconnect_pause: float) -> tuple[dict, int]:
-    """Один прогон по порядку Д5/Д6/Д7/Д8; результат — 12 контрактных ключей и
-    число проектов реестра сервера."""
+                  idle_seconds: float, reconnect_pause: float) -> tuple[dict, int, int]:
+    """Один прогон по порядку Д5/Д6/Д7/Д8; результат — 17 контрактных ключей,
+    число проектов реестра сервера и код ответа на «Тик» (`tick_status`)."""
     _reset_caches()
 
     started = time.perf_counter()
@@ -243,6 +335,7 @@ def _measure_once(root: Path, cfg: dict, plan: str, step: str,
     thread = threading.Thread(target=server.serve_forever, daemon=True, name="panel-bench-ui")
     thread.start()
     counter, restore = _install_counters()
+    restore_stub = _install_engine_stub()
     try:
         state = getattr(server, "state")
         registry = server.RequestHandlerClass.registry
@@ -267,6 +360,21 @@ def _measure_once(root: Path, cfg: dict, plan: str, step: str,
         projects_ms = _ms(started)
 
         snapshot_bytes = len(_http_get(base + "/api/snapshot"))
+        html_gzip_bytes = _gzip_bytes(base, "/")
+        snapshot_gzip_bytes = _gzip_bytes(base, "/api/snapshot")
+
+        # тик: ответ 202 и окончание задания — до reconnect/простоя (Д4), чтобы фоновое
+        # задание не попало в их счётчики; движок на стенде заглушен (Д4).
+        tick_ms, tick_status = _tick_once(base, plan, state)
+        _reset_caches(state)
+
+        # тёплый HTTP /api/step: первый запрос греет кэш шага и `_GIT_SHOW_CACHE`,
+        # замер — второй (Д3).
+        step_path = f"/api/step?plan={plan}&id={step}"
+        _http_get(base + step_path)
+        started = time.perf_counter()
+        _http_get(base + step_path)
+        step_http_ms = _ms(started)
 
         # reconnect: три открытия /api/events с паузой --reconnect-pause (Д6).
         _reset_caches(state)
@@ -278,16 +386,23 @@ def _measure_once(root: Path, cfg: dict, plan: str, step: str,
         reconnect_builds, _ = counter.snapshot()
 
         # простой: окно --idle-seconds на том же сервере (Д7). Перед окном сбрасываем
-        # кэш снимка, чтобы первое открытие /api/events строило снимок с нуля, а не
-        # получало закэшированный снимок reconnect-фазы (CACHE_TTL = 2.5 с).
+        # кэш снимка и открываем поток один раз: первичная сборка снимка — цена
+        # подключения (её меряют `cold_snapshot_ms` и `reconnect_builds`), а окно
+        # простоя считает только пересборки уже открытого потока. С кэшем
+        # `SNAPSHOT_MAX_AGE` (60 с) их ноль: поток живёт, watcher считает отпечаток,
+        # источники не меняются.
         snapshot.clear_cache()
+        _open_events_once(base + "/api/events")
         counter.reset()
+        cpu_started = time.process_time()
         _idle_window(base + "/api/events", idle_seconds)
+        idle_cpu_ms = max(0, int(round((time.process_time() - cpu_started) * 1000)))
         idle_builds, idle_engines = counter.snapshot()
         scale = 60.0 / idle_seconds if idle_seconds > 0 else 0.0
         idle_builds_per_min = int(round(idle_builds * scale))
         idle_engine_runs_per_min = int(round(idle_engines * scale))
     finally:
+        restore_stub()
         restore()
         ui_server.close_server(server)
 
@@ -299,13 +414,18 @@ def _measure_once(root: Path, cfg: dict, plan: str, step: str,
         "dispatcher_ms": dispatcher_ms,
         "projects_ms": projects_ms,
         "stats_ms": stats_ms,
+        "tick_ms": tick_ms,
+        "step_http_ms": step_http_ms,
         "html_bytes": html_bytes,
         "snapshot_bytes": snapshot_bytes,
+        "html_gzip_bytes": int(html_gzip_bytes),
+        "snapshot_gzip_bytes": int(snapshot_gzip_bytes),
         "idle_builds_per_min": int(idle_builds_per_min),
         "idle_engine_runs_per_min": int(idle_engine_runs_per_min),
         "reconnect_builds": int(reconnect_builds),
+        "idle_cpu_ms": int(idle_cpu_ms),
     }
-    return sample, int(registry_projects)
+    return sample, int(registry_projects), int(tick_status)
 
 
 def _summarise(samples: list[dict]) -> dict:
@@ -333,20 +453,23 @@ def _git_head(root: Path) -> str:
 def measure(root: Path, runs: int = 3, idle_seconds: float = 60.0,
             reconnect_pause: float = 3.0, plan: str | None = None,
             step: str | None = None, command: str = "") -> dict:
-    """Полный замер панели: `runs` прогонов, JSON по Д3."""
+    """Полный замер панели: `runs` прогонов, JSON по Д3 (17 контрактных ключей)."""
     root = Path(root).resolve()
     cfg = project.read_config(root)
     chosen_plan, chosen_step = _resolve_plan_step(root, cfg, plan, step)
     count = max(1, int(runs))
     samples: list[dict] = []
     registry_projects = 0
+    tick_status = 202
     for _ in range(count):
-        sample, found = _measure_once(root, cfg, chosen_plan, chosen_step,
-                                      max(0.0, float(idle_seconds)),
-                                      max(0.0, float(reconnect_pause)))
+        sample, found, code = _measure_once(root, cfg, chosen_plan, chosen_step,
+                                            max(0.0, float(idle_seconds)),
+                                            max(0.0, float(reconnect_pause)))
         samples.append(sample)
         if found:
             registry_projects = found
+        if code != 202:
+            tick_status = code
     result = _summarise(samples)
     result["meta"] = {
         "date": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
@@ -360,6 +483,7 @@ def measure(root: Path, runs: int = 3, idle_seconds: float = 60.0,
         "idle_seconds": float(idle_seconds),
         "reconnect_pause_s": float(reconnect_pause),
         "registry_projects": int(registry_projects),
+        "tick_status": int(tick_status),
     }
     result["samples"] = samples
     result["typical"] = {
