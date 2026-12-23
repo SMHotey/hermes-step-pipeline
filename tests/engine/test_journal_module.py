@@ -74,12 +74,13 @@ def test_journal_imports_without_gate(tmp_path: Path):
         f"sys.path.insert(0, {str(ENGINE)!r})\n"
         "import journal\n"
         "assert 'journal' in sys.modules\n"
+        "print('gate' if 'gate' in sys.modules else 'clean')\n"
         "sys.exit(1 if 'gate' in sys.modules else 0)\n"
     )
     res = subprocess.run([sys.executable, "-c", script], cwd=str(tmp_path),
                          capture_output=True, text=True, encoding="utf-8", errors="replace")
     assert res.returncode == 0, res.stdout + res.stderr
-    assert "gate" not in res.stdout
+    assert res.stdout.strip() == "clean"
 
 
 def test_append_journal_row_same_line(tmp_path: Path):

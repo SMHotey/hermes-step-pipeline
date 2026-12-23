@@ -3,7 +3,8 @@
 
 Четыре случая договора шага:
 T1 — `step_detail` из `step_view` отдаёт прежний контракт полей и равен `snapshot.step_detail`;
-T2 — `_git_show` кэшируется по `(root, sha, limit)`, наружу — `deepcopy`, ошибки не кэшируются;
+T2 — `_git_show` кэшируется по `(root, sha, limit)`, наружу — `deepcopy`, невалидный sha и
+ошибка git не кэшируются;
 T3 — поверхность `snapshot` не сузилась: перенесённые имена — те же объекты `step_view`;
 T4 — `snapshot.clear_cache()` сбрасывает кэш `git show` (повторные вызовы git).
 
@@ -67,7 +68,7 @@ def test_step_detail_same_contract_fields(tmp_path):
 
 
 def test_git_show_cached_by_sha(tmp_path, monkeypatch):
-    """T2: кэш по `(root, sha, limit)`, `deepcopy` наружу, невалидный sha не зовёт git."""
+    """T2: кэш по `(root, sha, limit)`, `deepcopy` наружу, невалидный sha и ошибка git не кэшируются."""
     root = helpers.install_project(tmp_path / "step-view-project")
     runs: list = []
 
@@ -92,6 +93,19 @@ def test_git_show_cached_by_sha(tmp_path, monkeypatch):
     bad = step_view._git_show(root, "не-sha", 20)
     assert bad["available"] is False
     assert len(runs) == 6
+
+    def failing_run(cmd, *args, **kwargs):
+        runs.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 1, "", "fatal: bad object")
+
+    monkeypatch.setattr(project, "run", failing_run)
+    err1 = step_view._git_show(root, "def5678", 20)
+    assert err1["available"] is False
+    assert err1["error"]
+    assert len(runs) == 8
+    err2 = step_view._git_show(root, "def5678", 20)
+    assert err2 == err1
+    assert len(runs) == 10
 
 
 def test_snapshot_surface_not_narrowed():
