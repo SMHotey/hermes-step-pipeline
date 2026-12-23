@@ -23,7 +23,7 @@ ARCHITECTURE = REPO / "docs" / "ARCHITECTURE.md"
 FILE_BUDGETS = {
     "step_pipeline/engine/gate.py": 11704,
     "step_pipeline/ui_server.py": 5228,
-    "step_pipeline/snapshot.py": 1875,
+    "step_pipeline/snapshot.py": 1916,
     "step_pipeline/engine/keeper_heal.py": 2104,
 }
 

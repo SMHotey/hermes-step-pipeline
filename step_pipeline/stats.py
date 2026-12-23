@@ -88,12 +88,21 @@ R17. Git вызывается один раз на проект: `git show --nam
     однозначному префиксу. Git недоступен, каталог не репозиторий или команда вернула
     ошибку — числа пятого пункта `None` и строка в `errors`, а не исключение (R8 действует
     и здесь).
+R18. Индекс артефактов (`ArtifactIndex`, план 27 S5) — только ускорение повторного разбора:
+    запись `Path → (mtime_ns, size, разобранное)`, ключ — файл. Источник истины — markdown
+    и JSON на диске, а не индекс: запись сбрасывается по изменению `mtime_ns`/`size`,
+    удалению файла (листинг каталога её не содержит) и `clear_cache()` панели. Каталоги
+    обходятся `os.scandir`, всё чтение файлов модуля идёт через `_read_bytes`; расчёт с
+    индексом и без него дают одинаковый словарь, включая `errors` и порядок строк.
 """
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
+import os
 import re
+import stat as stat_mod
 import subprocess
 import sys
 from pathlib import Path
@@ -194,13 +203,135 @@ def _settings(cfg: dict | None) -> tuple[dict, str, str]:
     return paths, marker, regex
 
 
+def _read_bytes(path: Path, errors: list[str] | None, kind: str) -> bytes | None:
+    """Сырые байты файла — единственное место чтения в модуле (R18, Д2).
+
+    `OSError` — строка `f"{kind} {path.name}: {exc}"` в `errors` (если список передан;
+    `errors=None` — молча `None`, так `_review_state` читает отчёт ревью) и `None`.
+    """
+    try:
+        return path.read_bytes()
+    except OSError as exc:
+        if errors is not None:
+            errors.append(f"{kind} {path.name}: {exc}")
+        return None
+
+
+def _decode(data: bytes) -> str:
+    """Текст из байтов: utf-8 с заменой и перевод строк как у `Path.read_text`."""
+    return data.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+
+
 def _read(path: Path, errors: list[str], kind: str) -> str | None:
     """Текст файла; нечитаемый — строка в `errors` и `None` (R8)."""
+    data = _read_bytes(path, errors, kind)
+    return None if data is None else _decode(data)
+
+
+# ─────────────────────────── индекс артефактов (S5) ───────────────────────────
+
+class ArtifactIndex:
+    """Индекс разобранных артефактов проекта по `(mtime_ns, size)` (R18, план 27 S5).
+
+    Запись — путь файла → `(mtime_ns, size, группа, разобранное, ошибки разбора)`.
+    Группы (`plan`, `registry`, `artifact`, `proof`, `package`, `history`, `review`)
+    разводят файлы одного каталога: синхронизация группы удаляет записи, которых больше
+    нет в листинге её каталога. Источник истины — файл на диске, не запись индекса.
+    """
+
+    def __init__(self) -> None:
+        self._entries: dict[Path, tuple[int, int, str, object, list[str]]] = {}
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def __contains__(self, path) -> bool:
+        return Path(path) in self._entries
+
+    def lookup(self, path: Path, group: str):
+        """Запись индекса `(mtime_ns, size, parsed, errors)` пути и группы, иначе `None`."""
+        entry = self._entries.get(Path(path))
+        if entry is None or entry[2] != group:
+            return None
+        return entry[0], entry[1], entry[3], entry[4]
+
+    def store(self, path: Path, mtime_ns: int, size: int, group: str,
+              parsed, errors: list[str]) -> None:
+        """Положить разобранную запись; ошибки разбора хранятся рядом и повторяются."""
+        self._entries[Path(path)] = (mtime_ns, size, group, parsed, list(errors))
+
+    def drop(self, path: Path) -> None:
+        """Убрать запись файла (файл удалён или больше не читается)."""
+        self._entries.pop(Path(path), None)
+
+    def sync(self, group: str, present: set[Path]) -> None:
+        """Убрать записи группы, чьих путей нет в листинге каталога."""
+        stale = [key for key, value in self._entries.items()
+                 if value[2] == group and key not in present]
+        for key in stale:
+            del self._entries[key]
+
+
+def _scan_dir(directory: Path, pattern: str) -> list[tuple[str, Path, os.stat_result | None]]:
+    """Файлы каталога по шаблону имён через `os.scandir` (Д1, Д4).
+
+    Возвращает `(имя, путь, stat|None)` по возрастанию имени; `stat=None` — запись была в
+    листинге, но исчезла до `stat`: файл всё равно попадёт в разбор и даст строку в
+    `errors`. Каталога нет — пустой список, не ошибка (R8). На Windows `entry.stat()`
+    берёт `mtime_ns` и `size` из данных листинга, без отдельного syscall.
+    """
     try:
-        return path.read_text(encoding="utf-8", errors="replace")
-    except OSError as exc:
-        errors.append(f"{kind} {path.name}: {exc}")
+        entries = list(os.scandir(directory))
+    except OSError:
+        return []
+    selected: list[tuple[str, Path, os.stat_result | None]] = []
+    for entry in entries:
+        if not fnmatch.fnmatch(entry.name, pattern):
+            continue
+        try:
+            st = entry.stat()
+        except OSError:
+            selected.append((entry.name, Path(entry.path), None))
+            continue
+        if not stat_mod.S_ISREG(st.st_mode):
+            continue
+        selected.append((entry.name, Path(entry.path), st))
+    return sorted(selected, key=lambda item: item[0])
+
+
+def _file_stat(path: Path) -> os.stat_result | None:
+    """`stat` существующего regular-файла, иначе `None` (нет файла, каталог, сбой)."""
+    try:
+        st = path.stat()
+    except OSError:
         return None
+    return st if stat_mod.S_ISREG(st.st_mode) else None
+
+
+def _indexed_load(index: ArtifactIndex | None, path: Path, st: os.stat_result | None,
+                  group: str, loader):
+    """Разобранная запись файла по `(mtime_ns, size)` или разбор заново (Д1, Д3).
+
+    `loader()` возвращает `(parsed, errors, cacheable)`: `parsed=None` допустим (файл без
+    шапки таблицы и т.п.), `cacheable=False` — файл не прочитался, запись не кэшируется.
+    """
+    cached = index.lookup(path, group) if index is not None and st is not None else None
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2], list(cached[3])
+    parsed, errs, cacheable = loader()
+    if index is not None and st is not None and cacheable:
+        index.store(path, st.st_mtime_ns, st.st_size, group, parsed, errs)
+    return parsed, errs
+
+
+def _indexed_file(index: ArtifactIndex | None, path: Path, group: str, loader):
+    """То же для файла по явному пути (история, отчёт ревью, артефакт разведки)."""
+    st = _file_stat(path)
+    if st is None:
+        if index is not None:
+            index.drop(path)
+        return None, []
+    return _indexed_load(index, path, st, group, loader)
 
 
 def _step_regex(regex: str, errors: list[str]) -> re.Pattern:
@@ -377,38 +508,69 @@ def _verdict(report: str) -> str:
 
 def _sha256(path: Path) -> str | None:
     """sha256 сырых байтов файла (`approval.sha256_file`); не читается — `None`."""
-    try:
-        return hashlib.sha256(path.read_bytes()).hexdigest()
-    except OSError:
-        return None
+    data = _read_bytes(path, None, "план")
+    return hashlib.sha256(data).hexdigest() if data is not None else None
+
+
+def _parse_review_report(report: Path):
+    """Разбор отчёта ревью плана: вердикт, метка `plan_sha256`, ссылка на конституцию."""
+    errs: list[str] = []
+    raw = _read_bytes(report, None, "")
+    if raw is None:
+        return None, errs, False
+    text = _decode(raw)
+    match = PLAN_SHA_RE.search(text)
+    parsed = {"verdict": _verdict(text),
+              "label": match.group(1).lower() if match else None,
+              "ref": bool(CONSTITUTION_REF_RE.search(text))}
+    return parsed, errs, True
+
+
+def _review_state_parts(plan_text: str, file_sha: str | None, version_sha: str | None,
+                        report: dict | None) -> str:
+    """Состояние ревью по уже разобранным плану и существующему отчёту (R6, Д3)."""
+    if not _has_constitution(plan_text):
+        return "skipped"
+    if report is None:
+        return "invalid"
+    verdict = report["verdict"]
+    if verdict not in ("APPROVE", "REQUEST_CHANGES"):
+        return "invalid"
+    if verdict == "REQUEST_CHANGES":
+        return "pending"
+    label = report["label"]
+    if label is None:
+        return "unbound"
+    if not report["ref"]:
+        return "unreferenced"
+    # 0.22.1: метка пишется по версии плана (файл без содержимого журнала), поэтому
+    # закрытие шага отчёт не старит; метка по сырому хэшу принимается, пока файл не менялся.
+    return "fresh" if label in (version_sha, file_sha) else "stale"
 
 
 def _review_state(plan_text: str, plan_file: Path, report: Path) -> str:
     """Состояние ревью плана (R6): одно из `skipped/missing/invalid/pending/unbound/unreferenced/stale/fresh`."""
     if not _has_constitution(plan_text):
         return "skipped"
-    if not report.is_file():
+    if _file_stat(report) is None:
         return "missing"
-    try:
-        text = report.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return "invalid"
-    verdict = _verdict(text)
-    if verdict not in ("APPROVE", "REQUEST_CHANGES"):
-        return "invalid"
-    if verdict == "REQUEST_CHANGES":
-        return "pending"
-    match = PLAN_SHA_RE.search(text)
-    if not match:
-        return "unbound"
-    if not CONSTITUTION_REF_RE.search(text):
-        return "unreferenced"
-    file_sha = _sha256(plan_file)
-    label = match.group(1).lower()
-    # 0.22.1: метка пишется по версии плана (файл без содержимого журнала), поэтому
-    # закрытие шага отчёт не старит; метка по сырому хэшу принимается, пока файл не менялся.
-    version_sha = _version_sha(plan_file)
-    return "fresh" if label in (version_sha, file_sha) else "stale"
+    parsed, _errs, _ok = _parse_review_report(report)
+    return _review_state_parts(plan_text, _sha256(plan_file), _version_sha(plan_file), parsed)
+
+
+def _review_state_indexed(index: ArtifactIndex | None, plan_parsed: dict,
+                          report: Path) -> str:
+    """Состояние ревью по разобранному плану и отчёту из индекса (R6, Д3, R18)."""
+    if not _has_constitution(plan_parsed["text"]):
+        return "skipped"
+    if _file_stat(report) is None:
+        if index is not None:
+            index.drop(report)
+        return "missing"
+    parsed, _errs = _indexed_file(index, report, "review",
+                                  lambda p=report: _parse_review_report(p))
+    return _review_state_parts(plan_parsed["text"], plan_parsed["sha"],
+                               plan_parsed["version_sha"], parsed)
 
 
 def _version_sha(plan_file: Path) -> str | None:
@@ -428,19 +590,15 @@ def _version_sha(plan_file: Path) -> str | None:
         return None
 
 
-def _history(state_dir: Path, errors: list[str]) -> list[dict]:
-    """Записи истории тиков (`state/history.jsonl`); битые строки — в `errors` (R8)."""
-    path = state_dir / "history.jsonl"
-    if not path.is_file():
-        return []
-    try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError as exc:
-        errors.append(f"история {path.name}: {exc}")
-        return []
+def _parse_history(path: Path):
+    """Разбор `history.jsonl` (R7): валидные записи и число битых строк (R8)."""
+    errs: list[str] = []
+    raw = _read_bytes(path, errs, "история")
+    if raw is None:
+        return {"records": []}, errs, False
     records: list[dict] = []
     bad = 0
-    for line in lines:
+    for line in _decode(raw).splitlines():
         line = line.strip()
         if not line:
             continue
@@ -454,8 +612,16 @@ def _history(state_dir: Path, errors: list[str]) -> list[dict]:
             continue
         records.append(record)
     if bad:
-        errors.append(f"история: пропущено строк {bad}")
-    return records
+        errs.append(f"история: пропущено строк {bad}")
+    return {"records": records}, errs, True
+
+
+def _history(state_dir: Path, errors: list[str], index=None) -> list[dict]:
+    """Записи истории тиков (`state/history.jsonl`); битые строки — в `errors` (R8)."""
+    path = state_dir / "history.jsonl"
+    parsed, errs = _indexed_file(index, path, "history", lambda: _parse_history(path))
+    errors.extend(errs)
+    return parsed["records"] if parsed is not None else []
 
 
 def _rounds(records: list[dict]) -> dict[str, int]:
@@ -663,7 +829,21 @@ def _registry_counts(text: str) -> tuple[int, int] | None:
     return rows, closed
 
 
-def _prompt_registries(reviews_dir: Path, errors: list[str]) -> dict[tuple[str, str], dict]:
+def _parse_registry(path: Path):
+    """Разбор реестра находок постановки (R11): числа строк или «нет шапки»."""
+    errs: list[str] = []
+    raw = _read_bytes(path, errs, "реестр находок постановки")
+    if raw is None:
+        return None, errs, False
+    counts = _registry_counts(_decode(raw))
+    if counts is None:
+        errs.append(f"реестр находок постановки {path.name}: нет шапки таблицы")
+        return None, errs, True
+    return {"rows": counts[0], "closed": counts[1]}, errs, True
+
+
+def _prompt_registries(reviews_dir: Path, errors: list[str],
+                       index=None) -> dict[tuple[str, str], dict]:
     """Реестры находок постановок (R11): пара «план + шаг» → `{"rows", "closed"}`.
 
     Имя файла `prompt-<план>-<шаг>-findings.md` даёт ключ; файлов нет — пустой словарь
@@ -673,20 +853,24 @@ def _prompt_registries(reviews_dir: Path, errors: list[str]) -> dict[tuple[str, 
     """
     data: dict[tuple[str, str], dict] = {}
     if not reviews_dir.is_dir():
+        if index is not None:
+            index.sync("registry", set())
         return data
-    for path in sorted(reviews_dir.glob("prompt-*-findings.md")):
-        match = PROMPT_FINDINGS_FILE_RE.match(path.name)
+    present: set[Path] = set()
+    for name, path, st in _scan_dir(reviews_dir, "prompt-*-findings.md"):
+        match = PROMPT_FINDINGS_FILE_RE.match(name)
         if not match:
             continue
-        text = _read(path, errors, "реестр находок постановки")
-        if text is None:
+        present.add(path)
+        parsed, errs = _indexed_load(index, path, st, "registry",
+                                     lambda p=path: _parse_registry(p))
+        errors.extend(errs)
+        if parsed is None:
             continue
-        counts = _registry_counts(text)
-        if counts is None:
-            errors.append(f"реестр находок постановки {path.name}: нет шапки таблицы")
-            continue
-        data[(str(int(match.group(1))), match.group(2))] = {"rows": counts[0],
-                                                           "closed": counts[1]}
+        data[(str(int(match.group(1))), match.group(2))] = {"rows": parsed["rows"],
+                                                           "closed": parsed["closed"]}
+    if index is not None:
+        index.sync("registry", present)
     return data
 
 
@@ -700,11 +884,42 @@ def _rel(root: Path, path: Path) -> str:
 
 # ─────────────────────────────── публичный API ───────────────────────────────
 
-def cycle_metrics(root, cfg: dict | None = None) -> dict:
+def _parse_plan_file(path: Path, marker: str, step_re: re.Pattern):
+    """Разбор плана (R1, R2, R5, R6): текст, sha, версия, журнал, разведка, правки."""
+    errs: list[str] = []
+    raw = _read_bytes(path, errs, "план")
+    if raw is None:
+        return None, errs, False
+    text = _decode(raw)
+    parsed = {
+        "text": text,
+        "sha": hashlib.sha256(raw).hexdigest(),
+        "journal": _journal_section(text.splitlines(), marker, step_re),
+        "research": _research_section(text) is not None,
+        "edits": _edits_count(text),
+        "version_sha": _version_sha(path),
+    }
+    return parsed, errs, True
+
+
+def _parse_artifact(path: Path, rel: str):
+    """Разбор артефакта разведки (R4): вердикты кандидатов или строка в `errors`."""
+    errs: list[str] = []
+    raw = _read_bytes(path, errs, "артефакт разведки")
+    if raw is None:
+        return None, errs, False
+    counts = _artifact_counts(_decode(raw), rel, errs)
+    return {"counts": counts}, errs, True
+
+
+def cycle_metrics(root, cfg: dict | None = None, index: ArtifactIndex | None = None) -> dict:
     """Все числа цикла по файлам проекта. Исключений наружу не бросает (R8).
 
     *root* — корень проекта (`Path` или строка), *cfg* — сырой словарь
     `pipeline.json` (`paths`, `markers`, `step_id_regex`); `None` — умолчания.
+    *index* — `ArtifactIndex` (`snapshot._artifact_index`): разбираются только файлы,
+    у которых изменились `mtime_ns`/`size`, удалённые уходят из индекса; без индекса —
+    полный расчёт с тем же результатом (R18).
     """
     root = Path(root)
     paths, marker, regex = _settings(cfg)
@@ -716,26 +931,30 @@ def cycle_metrics(root, cfg: dict | None = None) -> dict:
     state_dir = root / paths["state"]
 
     plans: list[dict] = []
-    if plans_dir.is_dir():
-        for path in sorted(plans_dir.glob("*.md")):
-            match = PLAN_FILE_RE.match(path.name)
-            if not match:
-                continue
-            text = _read(path, errors, "план")
-            if text is None:
-                continue
-            lines = text.splitlines()
-            if not _journal_section(lines, marker, step_re):
-                continue
-            plans.append({"plan": str(int(match.group(1))), "file": path, "text": text})
+    present_plans: set[Path] = set()
+    for name, path, st in _scan_dir(plans_dir, "*.md"):
+        match = PLAN_FILE_RE.match(name)
+        if not match:
+            continue
+        present_plans.add(path)
+        parsed, errs = _indexed_load(
+            index, path, st, "plan",
+            lambda p=path: _parse_plan_file(p, marker, step_re))
+        errors.extend(errs)
+        if parsed is None or not parsed["journal"]:
+            continue
+        plans.append({"plan": str(int(match.group(1))), "file": path,
+                      "text": parsed["text"], "parsed": parsed})
+    if index is not None:
+        index.sync("plan", present_plans)
     plans.sort(key=lambda item: int(item["plan"]))
 
-    records = _history(state_dir, errors)
+    records = _history(state_dir, errors, index)
     rounds = _rounds(records)
     step_rounds = _step_rounds(records)
     round_report = step_rounds_report(records)
-    registries = _prompt_registries(reviews_dir, errors)
-    artifacts: dict[Path, dict[str, int]] = {}
+    registries = _prompt_registries(reviews_dir, errors, index)
+    artifacts: dict[Path, tuple[dict | None, list[str]]] = {}
     by_plan: list[dict] = []
     plans_with_research = 0
     research_gap: list[str] = []
@@ -745,26 +964,26 @@ def cycle_metrics(root, cfg: dict | None = None) -> dict:
     unknown_total = 0
     for plan in plans:
         plan_id = plan["plan"]
-        text = plan["text"]
-        research = _research_section(text) is not None
+        parsed_plan = plan["parsed"]
+        research = parsed_plan["research"]
         artifact = research_dir / f"{plan_id}-prior-art.md"
-        artifact_text = None
-        if artifact.is_file():
-            artifact_text = _read(artifact, errors, "артефакт разведки")
-        has_artifact = artifact_text is not None
+        if artifact not in artifacts:
+            artifacts[artifact] = _indexed_file(
+                index, artifact, "artifact",
+                lambda p=artifact: _parse_artifact(p, _rel(root, p)))
+        artifact_entry, artifact_errs = artifacts[artifact]
+        errors.extend(artifact_errs)
+        has_artifact = artifact_entry is not None
         if research and has_artifact:
             plans_with_research += 1
         elif research:
             research_gap.append(plan_id)
         counts = {"candidates": 0, "own": 0, "with_solution": 0, "unknown": 0}
         if has_artifact:
-            if artifact not in artifacts:
-                artifacts[artifact] = _artifact_counts(
-                    artifact_text or "", _rel(root, artifact), errors)
-            counts = artifacts[artifact]
+            counts = artifact_entry["counts"]
             ready_total += counts["with_solution"]
             unknown_total += counts["unknown"]
-        edits = _edits_count(text) if has_artifact else None
+        edits = parsed_plan["edits"] if has_artifact else None
         if edits is not None:
             edits_total += edits
             edits_plans += 1
@@ -779,7 +998,8 @@ def cycle_metrics(root, cfg: dict | None = None) -> dict:
             "candidates": counts["candidates"],
             "own": counts["own"],
             "edits": edits,
-            "review": _review_state(text, plan["file"], reviews_dir / f"plan-{plan_id}.md"),
+            "review": _review_state_indexed(index, parsed_plan,
+                                            reviews_dir / f"plan-{plan_id}.md"),
             "rounds": rounds.get(plan_id, 0),
             "fix_rounds": sum(item["fix"] for item in plan_pairs),
             "stale_rebuilds": sum(item["stale"] for item in plan_pairs),
@@ -810,7 +1030,7 @@ def cycle_metrics(root, cfg: dict | None = None) -> dict:
     first_try_steps = sum(1 for pair in closed_pairs if pair not in with_rounds)
     # Метрики автономии (план 9, S6, R13–R17): шесть чисел рядом с числами цикла.
     autonomy = _autonomy_metrics(root, state_dir, plans, records, step_rounds,
-                                 step_re, errors)
+                                 step_re, errors, index)
     return {
         "plans_total": len(by_plan),
         "plans_with_research": plans_with_research,
@@ -893,52 +1113,53 @@ def _declared_by_step(text: str, step_re: re.Pattern) -> dict[str, list[str]]:
     return declared
 
 
-def _autonomy_runs(runs_dir: Path, errors: list[str]) -> tuple[int, int]:
+def _parse_proof(path: Path):
+    """Разбор доказательства прогонов (R13): пара «план + шаг» и красный первый прогон."""
+    errs: list[str] = []
+    raw = _read_bytes(path, errs, "доказательство прогонов")
+    if raw is None:
+        return None, errs, False
+    try:
+        data = json.loads(_decode(raw))
+    except ValueError:
+        errs.append(f"доказательство {path.name}: битый JSON")
+        return None, errs, True
+    if not isinstance(data, dict):
+        errs.append(f"доказательство {path.name}: не объект")
+        return None, errs, True
+    pair = (str(data.get("plan")), str(data.get("step") or ""))
+    if not pair[1]:
+        return {"pair": None, "red": False}, errs, True
+    rows = data.get("runs")
+    red = any(isinstance(row, dict) and str(row.get("outcome") or "") in FAILED_OUTCOMES
+              for row in rows or [])
+    return {"pair": pair, "red": red}, errs, True
+
+
+def _autonomy_runs(runs_dir: Path, errors: list[str], index=None) -> tuple[int, int]:
     """Красные первые прогоны и их база по файлам доказательств (R13).
 
     Пара «план + шаг» даёт одно первое доказательство — файл с наименьшим `mtime`;
     красным он считается, если хоть один прогон этого файла кончился `red` или `timeout`.
     Файл без пары в записях истории всё равно участвует: доказательство измеряет прогон.
     """
-    if not runs_dir.is_dir():
-        return 0, 0
-    first: dict[tuple[str, str], tuple[int, Path]] = {}
-    for path in sorted(runs_dir.glob("plan-*-*.json")):
-        try:
-            stamp = path.stat().st_mtime_ns
-        except OSError as exc:
-            errors.append(f"доказательство {path.name}: {exc}")
+    first: dict[tuple[str, str], tuple[int, bool]] = {}
+    present: set[Path] = set()
+    for path_name, path, st in _scan_dir(runs_dir, "plan-*-*.json"):
+        present.add(path)
+        parsed, errs = _indexed_load(index, path, st, "proof",
+                                     lambda p=path: _parse_proof(p))
+        errors.extend(errs)
+        if parsed is None or parsed["pair"] is None:
             continue
-        text = _read(path, errors, "доказательство прогонов")
-        if text is None:
-            continue
-        try:
-            data = json.loads(text)
-        except ValueError:
-            errors.append(f"доказательство {path.name}: битый JSON")
-            continue
-        if not isinstance(data, dict):
-            errors.append(f"доказательство {path.name}: не объект")
-            continue
-        pair = (str(data.get("plan")), str(data.get("step") or ""))
-        if not pair[1]:
-            continue
+        stamp = st.st_mtime_ns if st is not None else 0
+        pair = parsed["pair"]
         known = first.get(pair)
         if known is None or stamp < known[0]:
-            first[pair] = (stamp, path)
-    red = 0
-    for _stamp, path in first.values():
-        text = _read(path, errors, "доказательство прогонов")
-        if text is None:
-            continue
-        try:
-            data = json.loads(text)
-        except ValueError:
-            continue
-        rows = data.get("runs") if isinstance(data, dict) else None
-        if any(isinstance(row, dict) and str(row.get("outcome") or "") in FAILED_OUTCOMES
-               for row in rows or []):
-            red += 1
+            first[pair] = (stamp, parsed["red"])
+    if index is not None:
+        index.sync("proof", present)
+    red = sum(1 for _stamp, is_red in first.values() if is_red)
     return red, len(first)
 
 
@@ -998,9 +1219,49 @@ def _f01_allowed(name: str, declared: set[str]) -> bool:
     return any(name.startswith(prefix) for prefix in F01_ALLOWED_PREFIXES)
 
 
+def _parse_package(path: Path):
+    """Разбор файла пакета шага (R16): режим сборки из строки чисел шапки."""
+    errs: list[str] = []
+    raw = _read_bytes(path, errs, "пакет шага")
+    if raw is None:
+        return None, errs, False
+    match = DIGEST_COUNTS_RE.search(_decode(raw))
+    if match is None:
+        errs.append(f"пакет {path.name}: без строки чисел")
+        return None, errs, True
+    return {"full": match.group(2).strip() == "целиком"}, errs, True
+
+
+def _packages_counts(state_dir: Path, errors: list[str], index=None) -> tuple[int | None, int | None]:
+    """Файлы пакетов шагов (R16): (всего с числами, из них целиком) или `None` без файлов."""
+    package_files = _scan_dir(state_dir, "package-plan-*.md")
+    package_steps: int | None = None
+    package_full: int | None = None
+    present: set[Path] = set()
+    if package_files:
+        package_steps = 0
+        package_full = 0
+        for _name, path, st in package_files:
+            present.add(path)
+            parsed, errs = _indexed_load(index, path, st, "package",
+                                         lambda p=path: _parse_package(p))
+            errors.extend(errs)
+            if parsed is None:
+                continue
+            package_steps += 1
+            if parsed["full"]:
+                package_full += 1
+        if not package_steps:
+            package_steps = None
+            package_full = None
+    if index is not None:
+        index.sync("package", present)
+    return package_steps, package_full
+
+
 def _autonomy_metrics(root: Path, state_dir: Path, plans: list[dict],
                       records: list[dict], step_rounds: dict[tuple[str, str], dict],
-                      step_re: re.Pattern, errors: list[str]) -> dict:
+                      step_re: re.Pattern, errors: list[str], index=None) -> dict:
     """Шесть чисел автономии (R13–R17); нет данных — `None`, а не ноль (D4)."""
     closed: dict[tuple[str, str], dict] = {}
     first_ts: dict[tuple[str, str], float] = {}
@@ -1030,7 +1291,7 @@ def _autonomy_metrics(root: Path, state_dir: Path, plans: list[dict],
                if closed[pair]["ts"] is not None and pair in first_ts]
     step_median = _median_min(seconds)
 
-    red_steps, first_base = _autonomy_runs(state_dir / RUNS_DIR_NAME, errors)
+    red_steps, first_base = _autonomy_runs(state_dir / RUNS_DIR_NAME, errors, index)
 
     # Пятое число (R15, R17): объявленные файлы по планам, файлы коммитов — одним git.
     shas = sorted({item["commit"] for item in closed.values() if item["commit"]})
@@ -1053,26 +1314,7 @@ def _autonomy_metrics(root: Path, state_dir: Path, plans: list[dict],
                 edits_outside += 1
 
     # Шестое число (R16): файлы пакета шага и режим сборки в их шапке чисел.
-    package_files = sorted(state_dir.glob("package-plan-*.md"))
-    package_steps: int | None = None
-    package_full: int | None = None
-    if package_files:
-        package_steps = 0
-        package_full = 0
-        for path in package_files:
-            text = _read(path, errors, "пакет шага")
-            if text is None:
-                continue
-            match = DIGEST_COUNTS_RE.search(text)
-            if match is None:
-                errors.append(f"пакет {path.name}: без строки чисел")
-                continue
-            package_steps += 1
-            if match.group(2).strip() == "целиком":
-                package_full += 1
-        if not package_steps:
-            package_steps = None
-            package_full = None
+    package_steps, package_full = _packages_counts(state_dir, errors, index)
 
     return {
         "closed_steps": closed_steps,

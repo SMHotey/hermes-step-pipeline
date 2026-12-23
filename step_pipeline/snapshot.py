@@ -25,9 +25,11 @@ from __future__ import annotations
 
 import dataclasses
 import datetime
+import fnmatch
 import json
 import os
 import re
+import stat as stat_mod
 import threading
 import time
 from pathlib import Path
@@ -174,6 +176,9 @@ _SNAPSHOT_CHECK: dict[str, tuple[tuple[int, int], bool]] = {}
 
 # Кэш метрик цикла (план 25 S4, Д9): ключ `str(root)` → (отпечаток источников, метрики).
 _CYCLE_CACHE: dict[str, tuple[tuple, dict]] = {}
+# Индекс артефактов на процесс (план 27 S5, Д5): ключ `str(root)` → `stats.ArtifactIndex`.
+# Живёт столько же, сколько кэш цикла; `clear_cache()` очищает вместе с ним.
+_ARTIFACT_INDEX: dict[str, "stats.ArtifactIndex"] = {}
 # Кэш конфига проекта (план 25 S4, Д2): ключ `(root, mtime_ns, size)` → `pipeline.json`.
 # `step_fingerprint` зовётся на каждый `/api/step`: пути `paths.*` нужны до `stat`, а
 # читать и разбирать конфиг при неизменном файле — лишняя работа на запрос.
@@ -334,6 +339,54 @@ def _stat_entry(label: str, path: Path) -> tuple:
         return (label, 0, 0)
 
 
+def _dir_entries(directory: Path, pattern: str) -> list[tuple[Path, os.stat_result | None]]:
+    """Файлы каталога по шаблону имён через `os.scandir` (план 27 S5, Д4).
+
+    Возвращает `(путь, stat|None)` по возрастанию имени; `stat=None` — запись была в
+    листинге, но исчезла до `stat`: тройка отпечатка у неё `(метка, 0, 0)`. Каталога нет —
+    пустой список. На Windows `entry.stat()` берёт `mtime_ns` и `size` из данных листинга,
+    без отдельного syscall — на этом и выигрыш `fingerprint`.
+    """
+    try:
+        entries = list(os.scandir(directory))
+    except OSError:
+        return []
+    selected: list[tuple[Path, os.stat_result | None]] = []
+    for entry in entries:
+        if not fnmatch.fnmatch(entry.name, pattern):
+            continue
+        try:
+            st = entry.stat()
+        except OSError:
+            selected.append((Path(entry.path), None))
+            continue
+        if not stat_mod.S_ISREG(st.st_mode):
+            continue
+        selected.append((Path(entry.path), st))
+    return sorted(selected, key=lambda item: item[0].name)
+
+
+def _dir_stat(label: str, directory: Path, pattern: str) -> list[tuple]:
+    """Тройки отпечатка файлов каталога: `label + ":" + имя` и `stat` из листинга."""
+    entries: list[tuple] = []
+    for path, st in _dir_entries(directory, pattern):
+        name = label + ":" + path.name
+        entries.append((name, 0, 0) if st is None
+                       else (name, st.st_mtime_ns, st.st_size))
+    return entries
+
+
+def _artifact_index(root: Path) -> "stats.ArtifactIndex":
+    """Индекс артефактов проекта на процесс: один объект на `root` (план 27 S5, Д5)."""
+    key = str(Path(root))
+    with _CACHE_LOCK:
+        index = _ARTIFACT_INDEX.get(key)
+        if index is None:
+            index = stats.ArtifactIndex()
+            _ARTIFACT_INDEX[key] = index
+        return index
+
+
 def _cached_config(root: Path) -> dict:
     """`pipeline.json` проекта из кэша по `(root, mtime_ns, size)` (план 25 S4, Д2).
 
@@ -367,34 +420,25 @@ def fingerprint(root: Path, plan: str | None = None, preview: bool = False,
     борды, файл реестра профиля (в нём живёт статус раскатки) и сам ключ кэша (проект,
     план, предпросмотр, борда) — чтобы отпечатки разных планов одного проекта не совпали.
     Результат отсортирован: порядок обхода не влияет.
+
+    План 27 S5 (Д4): обход каталогов — `os.scandir` с `entry.stat()` (на Windows тройка
+    берётся из данных листинга), конфиг — из `_cached_config`. Временного кэша результата
+    нет намеренно: правка файла обязана быть видна на следующем же вызове (тесты
+    `tests/test_ui_server.py::test_panel_snapshot_lives_by_fingerprint_not_by_ttl` и др.).
     """
     root = Path(root)
-    cfg = proj.read_config(root)
+    cfg = _cached_config(root)
+    paths = cfg.get("paths") or {}
     entries: list[tuple] = [_stat_entry("config", root / "pipeline.json")]
-    plans_dir = root / ((cfg.get("paths") or {}).get("plans") or "docs/plans")
-    try:
-        plan_files = sorted(plans_dir.glob("*.md"))
-    except OSError:
-        plan_files = []
-    entries.extend(_stat_entry("plan:" + path.name, path) for path in plan_files)
-    try:
-        draft_files = sorted((plans_dir / "drafts").glob("*.md"))
-    except OSError:
-        draft_files = []
-    entries.extend(_stat_entry("draft:" + path.name, path) for path in draft_files)
-    try:
-        state_files = sorted(path for path in proj.state_dir(root).glob("*") if path.is_file())
-    except OSError:
-        state_files = []
-    entries.extend(_stat_entry("state:" + path.name, path) for path in state_files)
+    plans_dir = root / str(paths.get("plans") or "docs/plans")
+    entries.extend(_dir_stat("plan", plans_dir, "*.md"))
+    entries.extend(_dir_stat("draft", plans_dir / "drafts", "*.md"))
+    state_dir = root / str(paths.get("state") or ".pipeline/state")
+    entries.extend(_dir_stat("state", state_dir, "*"))
     # Отчёты ревью: по ним считаются вердикт и счётчик находок в прогрессе, поэтому их
     # появление обязано поднимать отпечаток — иначе панель показала бы прошлый круг.
-    reviews_dir = root / ((cfg.get("paths") or {}).get("reviews") or "docs/reviews")
-    try:
-        review_files = sorted(reviews_dir.glob("*.md"))
-    except OSError:
-        review_files = []
-    entries.extend(_stat_entry("review:" + path.name, path) for path in review_files)
+    reviews_dir = root / str(paths.get("reviews") or "docs/reviews")
+    entries.extend(_dir_stat("review", reviews_dir, "*.md"))
     entries.append(_stat_entry("board", proj.board_db(root, board)))
     # Статус раскатки движка (S8B) читается из реестра профиля, поэтому его `stat` входит
     # в отпечаток: иначе панель отдала бы статус прошлого жеста до истечения CACHE_TTL.
@@ -518,11 +562,7 @@ def _cycle_fingerprint(root: Path, cfg: dict, plan: str | None, preview: bool,
     """Отпечаток источников метрик цикла: отпечаток снимка плюс артефакты разведки (Д9)."""
     entries = list(fingerprint(root, plan, preview, board))
     research = root / str((cfg.get("paths") or {}).get("research") or "docs/research")
-    try:
-        files = sorted(research.glob("*.md"))
-    except OSError:
-        files = []
-    entries.extend(_stat_entry("research:" + path.name, path) for path in files)
+    entries.extend(_dir_stat("research", research, "*.md"))
     return tuple(sorted(entries))
 
 
@@ -545,6 +585,7 @@ def clear_cache() -> None:
         step_view.clear_git_show_cache()
         _CYCLE_CACHE.clear()
         _CONFIG_CACHE.clear()
+        _ARTIFACT_INDEX.clear()
     try:
         from . import panel_pause
     except ImportError:          # pragma: no cover - ручной запуск файлом
@@ -1740,7 +1781,7 @@ def _build_snapshot(root: Path, plan: str | None, preview: bool, board: str | No
     if cycle_cached is not None and cycle_cached[0] == cycle_stamp:
         cycle = dict(cycle_cached[1])
     else:
-        cycle = stats.cycle_metrics(root, cfg)
+        cycle = stats.cycle_metrics(root, cfg, index=_artifact_index(root))
         with _CACHE_LOCK:
             _CYCLE_CACHE[str(root)] = (cycle_stamp, dict(cycle))
     cycle["tiles"] = stats.cycle_tiles(cycle)
