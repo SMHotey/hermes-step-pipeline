@@ -42,9 +42,11 @@ jobs:
         with:
           python-version: "3.11"
       - name: Зависимости
-        run: python -m pip install --upgrade pip pytest coverage==7.17.0 ruff==0.17.4
+        run: python -m pip install --upgrade pip pytest coverage==7.17.0 ruff==0.17.4 mypy==2.5.0
       - name: Линтер (ruff)
         run: ruff check .
+      - name: Типизация (mypy)
+        run: python -m mypy --config-file mypy.ini step_pipeline/ui_server.py step_pipeline/snapshot.py step_pipeline/stats.py step_pipeline/dispatcher.py
       - name: Тесты с покрытием (подпроцессы движка тоже меряются)
         run: python -m coverage run --parallel-mode -m pytest
       - name: Свести данные покрытия
@@ -53,6 +55,13 @@ jobs:
         run: python -m coverage report -m
       - name: Гейт покрытия gate.py
         run: python -m coverage report --include="**/step_pipeline/engine/gate.py" --fail-under=78
+      # Пороги по модулям: факт «после» минус 2 пункта (шаг 27-S7; ui_server 78, snapshot 86, stats 90).
+      - name: Порог ветвевого покрытия ui_server.py
+        run: python -m coverage report --include="**/step_pipeline/ui_server.py" --fail-under=76
+      - name: Порог ветвевого покрытия snapshot.py
+        run: python -m coverage report --include="**/step_pipeline/snapshot.py" --fail-under=84
+      - name: Порог ветвевого покрытия stats.py
+        run: python -m coverage report --include="**/step_pipeline/stats.py" --fail-under=88
 
   # Полная матрица: PR, теги и ручной запуск.
   tests-matrix:
@@ -74,9 +83,11 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Зависимости
-        run: python -m pip install --upgrade pip pytest coverage==7.17.0 ruff==0.17.4
+        run: python -m pip install --upgrade pip pytest coverage==7.17.0 ruff==0.17.4 mypy==2.5.0
       - name: Линтер (ruff)
         run: ruff check .
+      - name: Типизация (mypy)
+        run: python -m mypy --config-file mypy.ini step_pipeline/ui_server.py step_pipeline/snapshot.py step_pipeline/stats.py step_pipeline/dispatcher.py
       - name: Тесты с покрытием (подпроцессы движка тоже меряются)
         run: python -m coverage run --parallel-mode -m pytest
       - name: Свести данные покрытия
@@ -85,6 +96,13 @@ jobs:
         run: python -m coverage report -m
       - name: Гейт покрытия gate.py
         run: python -m coverage report --include="**/step_pipeline/engine/gate.py" --fail-under=78
+      # Пороги по модулям: факт «после» минус 2 пункта (шаг 27-S7; ui_server 78, snapshot 86, stats 90).
+      - name: Порог ветвевого покрытия ui_server.py
+        run: python -m coverage report --include="**/step_pipeline/ui_server.py" --fail-under=76
+      - name: Порог ветвевого покрытия snapshot.py
+        run: python -m coverage report --include="**/step_pipeline/snapshot.py" --fail-under=84
+      - name: Порог ветвевого покрытия stats.py
+        run: python -m coverage report --include="**/step_pipeline/stats.py" --fail-under=88
       # Манифест проверяется один раз, на ubuntu/3.11 — здесь же, чтобы не платить за третий джоб.
       - name: Копия hermes-agent (тег v2026.9.24)
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.11'
