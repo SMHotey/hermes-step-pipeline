@@ -23,8 +23,14 @@ show_missing = True
 # Временные копии движка под именем gate_full.py (фикстура tests/test_snapshot_batch.py)
 # попадают под include **/.pipeline/*.py, но [paths] engine сводит к gate.py только
 # gate.py — копия под другим именем тянет TOTAL вниз. Сам gate.py меряется на месте.
+# Стенды pytest (`<temp>/pytest-step-pipeline/run-*/…`, реже `pytest-of-<user>`)
+# удаляет хук tests/conftest.py::pytest_sessionfinish после зелёного прогона, а их
+# исходники (поддельные плагины, `.pipeline/probe.py`) уже записаны в `.coverage`;
+# без omit отчёт падает `No source for code` (EXIT=1) вместо замера.
 omit =
     **/.pipeline/gate_full.py
+    **/pytest-step-pipeline/**
+    **/pytest-of-*/**
 # Порог занижен от фактического на запас: на Windows замер 82 % (0.23.0), на Linux
 # часть ветвей не исполняется (платформенные проверки), а падение на 4 пункта —
 # уже регрессия тестов, а не разница платформ.

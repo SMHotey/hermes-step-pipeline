@@ -385,8 +385,12 @@ python tools/panel_bench.py --root . --out docs/reports/2026-12-15_panel-baselin
   его нет — в контрактный набор не входит. Итог замера: `TOTAL` ветвевого покрытия 85 % при
   `omit = **/.pipeline/gate_full.py` в `.coveragerc [report]` — три временные копии `gate_full.py` (фикстура
   `tests/test_snapshot_batch.py`, копия `gate.py` под другим именем) попадали под `include = **/.pipeline/*.py`
-  и в `[paths] engine` не сводились (имя другое), тянули гейт `coverage report -m` к 59 %; порог `fail_under = 78`
-  не снижен, `coverage report -m --fail-under=78` → EXIT=0. Ссылки на строки `step_pipeline/snapshot.py` в планах
+  и в `[paths] engine` не сводились (имя другое), тянули гейт `coverage report -m` к 59 %; `omit` расширен ещё и на
+  временные стенды (`**/pytest-step-pipeline/**`, `**/pytest-of-*/**`): их исходники (поддельные плагины,
+  `.pipeline/probe.py`) попадают в `.coverage` по `include`, а сами стенды удаляет хук
+  `tests/conftest.py::pytest_sessionfinish` — без этого `coverage report -m` падал `No source for code` (EXIT=1)
+  после зелёного прогона; порог `fail_under = 78` не снижен, `coverage report -m --fail-under=78` на `.coverage`
+  полного прогона → EXIT=0, `TOTAL` 85 %. Ссылки на строки `step_pipeline/snapshot.py` в планах
   25 и 27 обновлены (файл укоротился в 27-S5/S6), `tests/test_plan_lint.py::test_repo_plans_warn_only_legacy`
   зелёный (9 предупреждений).
 - **Один машинный контракт плагин↔движок и координация `setup --upgrade` с тиком — 23.12.2026 (план 27 S6, шаг 27-S6).**
