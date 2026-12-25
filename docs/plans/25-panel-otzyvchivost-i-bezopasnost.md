@@ -31,7 +31,7 @@ SSE-подписчики делят один watcher отпечатка; кли�
 Что уже есть (проверено чтением 15.12.2026):
 
 - `snapshot.snapshot()` кэширует снимок по отпечатку и собирает его на ключ в одиночку
-  (`_INFLIGHT`) — `step_pipeline/snapshot.py:2482`; кэш на `CACHE_TTL = 2.5 с`
+  (`_INFLIGHT`) — `step_pipeline/snapshot.py:1844`; кэш на `CACHE_TTL = 2.5 с`
   (`snapshot.py:82`), а `max_age=None` в `snapshot()` означает именно `CACHE_TTL`
   (`snapshot.py:2503`).
 - SSE-поток `_events` (`step_pipeline/ui_server.py:2920`): первый кадр и пересборка зовут
@@ -88,7 +88,7 @@ docs/research/25-prior-art.md` → PASS.
 | Кандидат | Ссылка | Звёзды | Дата коммита | Лицензия | Что даёт | Стоимость, дн | Вердикт |
 |---|---|---|---|---|---|---|---|
 | `ui_server._events` | `step_pipeline/ui_server.py:2920` | свой код | 2026-12-15 | MIT | поток и кадры; меняем первый кадр на кэш и выносим отпечаток в watcher | 0.6 | форкаем |
-| `snapshot.snapshot` | `step_pipeline/snapshot.py:2482` | свой код | 2026-12-15 | MIT | кэш по отпечатку и `_INFLIGHT` уже готовы | 0.3 | форкаем |
+| `snapshot.snapshot` | `step_pipeline/snapshot.py:1844` | свой код | 2026-12-15 | MIT | кэш по отпечатку и `_INFLIGHT` уже готовы | 0.3 | форкаем |
 | `ui_server._start_gesture` | `step_pipeline/ui_server.py:569` | свой код | 2026-12-15 | MIT | образец фонового жеста для реестра заданий | 0.6 | форкаем |
 | `dispatcher._cards`/`_token_stats` | `step_pipeline/dispatcher.py:120` | свой код | 2026-12-15 | MIT | SQL и кэш; фильтр по нетерминальным карточкам и mtime | 0.5 | форкаем |
 | `ui_server._guard_post` | `step_pipeline/ui_server.py:2398` | свой код | 2026-12-15 | MIT | проверки Origin/Sec-Fetch-Site; добавляем Host и все GET | 0.4 | форкаем |

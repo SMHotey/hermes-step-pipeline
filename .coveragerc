@@ -20,6 +20,11 @@ engine =
 
 [report]
 show_missing = True
+# Временные копии движка под именем gate_full.py (фикстура tests/test_snapshot_batch.py)
+# попадают под include **/.pipeline/*.py, но [paths] engine сводит к gate.py только
+# gate.py — копия под другим именем тянет TOTAL вниз. Сам gate.py меряется на месте.
+omit =
+    **/.pipeline/gate_full.py
 # Порог занижен от фактического на запас: на Windows замер 82 % (0.23.0), на Linux
 # часть ветвей не исполняется (платформенные проверки), а падение на 4 пункта —
 # уже регрессия тестов, а не разница платформ.

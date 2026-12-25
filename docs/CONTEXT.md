@@ -382,12 +382,13 @@ python tools/panel_bench.py --root . --out docs/reports/2026-12-15_panel-baselin
   только с `--fail-under=0`, иначе сработает общий `fail_under = 78` из `.coveragerc` и команда вернёт код 2 на модуле
   ниже 78. Символ NUL (`chr(0)`) в `safe_path` даёт `ValueError` из `Path.resolve`, а не `UnsafePath` — в генератор не
   входит. Ключ `update` в `/api/snapshot` условный (только при непустом `state.update_info`), у тестового `make_server`
-  его нет — в контрактный набор не входит. Итог замера: `TOTAL` ветвевого покрытия 59 % при 85.8 % по файлам
-  `step_pipeline/` — три временные копии `gate_full.py` (фикстура `tests/test_snapshot_batch.py`, копия `gate.py` под
-  другим именем) попадают под `include = **/.pipeline/*.py` и в `[paths] engine` не сводятся (имя другое), поэтому
-  тянут гейт `coverage report -m` ниже 78; порог не снижен, вопрос владельцу — в отчёте шага. Тест
-  `tests/test_plan_lint.py::test_repo_plans_warn_only_legacy` красный не из-за шага: 11 предупреждений вместо 9 — две
-  устаревшие ссылки на строки `step_pipeline/snapshot.py` в планах 25 и 27 (файл укоротился в 27-S5/S6).
+  его нет — в контрактный набор не входит. Итог замера: `TOTAL` ветвевого покрытия 85 % при
+  `omit = **/.pipeline/gate_full.py` в `.coveragerc [report]` — три временные копии `gate_full.py` (фикстура
+  `tests/test_snapshot_batch.py`, копия `gate.py` под другим именем) попадали под `include = **/.pipeline/*.py`
+  и в `[paths] engine` не сводились (имя другое), тянули гейт `coverage report -m` к 59 %; порог `fail_under = 78`
+  не снижен, `coverage report -m --fail-under=78` → EXIT=0. Ссылки на строки `step_pipeline/snapshot.py` в планах
+  25 и 27 обновлены (файл укоротился в 27-S5/S6), `tests/test_plan_lint.py::test_repo_plans_warn_only_legacy`
+  зелёный (9 предупреждений).
 - **Один машинный контракт плагин↔движок и координация `setup --upgrade` с тиком — 23.12.2026 (план 27 S6, шаг 27-S6).**
   `step_pipeline/contract.json` — десять ключей (`protocol` = 1 целым, `roles`, `runtimes_defaults`, `risk_gate_modes`,
   `prompt_review_modes`, `budget_roles`, `budget_fields`, `config_keys`, `role_defaults`, `status_labels`): словари плагина
