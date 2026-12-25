@@ -650,7 +650,13 @@ def _apply_contract(contract: dict | None = None) -> dict:
     return data
 
 
-_apply_contract()
+try:
+    _apply_contract()
+except ConfigError:
+    # Битый `contract.json` на импорте не роняет движок трейсбеком (план 27 S6): значения
+    # остаются встроенными, а чистый отказ `ошибка: …` с кодом 2 отдаёт `load()` — та же
+    # единая точка, что и для чужого протокола.
+    pass
 
 
 def _budgets(value: object) -> dict:

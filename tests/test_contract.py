@@ -7,8 +7,9 @@ T1 — контракт плагина совпадает со словарям�
      копия `.pipeline/contract.json` равна контракту плагина, повтор ничего не копирует;
 T2 — изменение словаря в одном месте (копия контракта в `tmp_path`) ловится одним
      сравнивателем `contract_mismatches` и называет ключ;
-T3 — чужой протокол проекта: движок не стартует (`ConfigError`, код 2), панель держит
-     проект только на чтение (409 на действия и планы, строка в журнале и поле в снимке);
+T3 — чужой или битый протокол проекта: движок не стартует (`ConfigError`, код 2, без
+     трейсбека), панель держит проект только на чтение (409 на действия и планы, строка
+     в журнале и поле в снимке);
 T4 — проект без `contract.json`: движок и панель работают как прежде.
 
 Стенд — `tmp_path` и `helpers`; настоящий файл контракта в репозитории тест не пишет.
@@ -156,7 +157,7 @@ def test_dict_drift_in_one_place_is_caught() -> None:
 
 def test_foreign_protocol_stops_engine_and_locks_panel(tmp_path: Path, hermes_stub: Path
                                                         ) -> None:
-    """T3: чужой протокол проекта — движок кодом 2, панель только читает."""
+    """T3: чужой или битый протокол проекта — движок кодом 2 без трейсбека, панель только читает."""
     root = helpers.install_project(tmp_path / "proto")
     (root / ".pipeline" / "contract.json").write_text(
         json.dumps({"protocol": 2}), encoding="utf-8")
@@ -194,6 +195,19 @@ def test_foreign_protocol_stops_engine_and_locks_panel(tmp_path: Path, hermes_st
         assert status == 200 and view["ok"] is True, view
     finally:
         ui_server.close_server(httpd)
+
+    # Битый контракт проекта — тот же чистый отказ движка (`ошибка: …`, код 2), что и чужой
+    # протокол: ошибка разбора не вылезает трейсбеком из импорта `engine/config.py`.
+    contract_path = root / ".pipeline" / "contract.json"
+    for broken_text in ("{not json", '{"protocol": "1"}'):
+        contract_path.write_text(broken_text, encoding="utf-8")
+        res = helpers.run_gate(root, "--status")
+        assert res.returncode == 2, res
+        assert "ошибка:" in res.stderr, res.stderr
+        assert "Traceback" not in res.stderr, res.stderr
+        state = ui_server.state_contract(root)
+        assert state["status"] == "invalid" and state["read_only"] is True, state
+        assert ".pipeline/contract.json" in state["message"], state
 
 
 def test_project_without_contract_works_as_before(tmp_path: Path, hermes_stub: Path

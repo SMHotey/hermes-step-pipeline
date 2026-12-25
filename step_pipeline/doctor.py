@@ -513,18 +513,26 @@ def _contract_rows(project: Path, notes: list[str], problems: list[str]) -> None
         notes.append("контракт: файла contract.json нет — проект без контракта (прежнее поведение)")
         return
     plugin_path = proj.PLUGIN_DIR / "contract.json"
-    unreadable = "контракт: .pipeline/contract.json не читается — hermes pipeline setup --upgrade"
+    copy_bad = "контракт: .pipeline/contract.json не читается — hermes pipeline setup --upgrade"
+    plugin_bad = ("контракт: step_pipeline/contract.json не читается — виноват пакет плагина, "
+                  "переустанови плагин")
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        plugin = json.loads(plugin_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        problems.append(unreadable)
+        problems.append(copy_bad)
         return
     got = data.get("protocol") if isinstance(data, dict) else None
+    if isinstance(got, bool) or not isinstance(got, int):
+        problems.append(copy_bad)
+        return
+    try:
+        plugin = json.loads(plugin_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        problems.append(plugin_bad)
+        return
     expected = plugin.get("protocol") if isinstance(plugin, dict) else None
-    if isinstance(got, bool) or not isinstance(got, int) \
-            or isinstance(expected, bool) or not isinstance(expected, int):
-        problems.append(unreadable)
+    if isinstance(expected, bool) or not isinstance(expected, int):
+        problems.append(plugin_bad)
         return
     if got != expected:
         problems.append(f"контракт: протокол {got}, ожидался {expected} — "
