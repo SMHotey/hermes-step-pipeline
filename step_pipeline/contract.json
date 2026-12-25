@@ -1,0 +1,61 @@
+{
+  "protocol": 1,
+  "roles": {
+    "driver": "default",
+    "prompter": "prompter",
+    "reviewer": "reviewer"
+  },
+  "runtimes_defaults": {
+    "step": "3h",
+    "review": "150m",
+    "prompt": "45m"
+  },
+  "risk_gate_modes": [
+    "spec",
+    "hold"
+  ],
+  "prompt_review_modes": [
+    "auto",
+    "always",
+    "never"
+  ],
+  "budget_roles": [
+    "step",
+    "review",
+    "prompt"
+  ],
+  "budget_fields": [
+    "max_calls",
+    "max_output_tokens"
+  ],
+  "config_keys": [
+    "project",
+    "board",
+    "driven_plans",
+    "require_prompt",
+    "quiet_hours",
+    "max_fix_rounds",
+    "max_fix_rounds_high",
+    "max_stale_rebuilds",
+    "max_actions",
+    "risk_gate",
+    "prompt_review",
+    "git",
+    "watchdog",
+    "budgets"
+  ],
+  "role_defaults": {
+    "driver": "шаг и правки шага",
+    "prompter": "постановка шага",
+    "reviewer": "ревью шага и постановки",
+    "scout": "разведка",
+    "plan_reviewer": "ревью плана",
+    "plan_fixer": "правка плана"
+  },
+  "status_labels": {
+    "running": "идёт",
+    "stopped": "остановлен",
+    "closed": "закрыт",
+    "not-driven": "не ведётся"
+  }
+}

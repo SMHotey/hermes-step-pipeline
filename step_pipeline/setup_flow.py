@@ -28,11 +28,13 @@ try:
     from . import project as proj
     from . import telegram
     from .engine import config as engine_config
+    from .engine import state_io as engine_state_io
 except ImportError:  # pragma: no cover - запуск файлом при отладке
     from engine import plan_lint  # type: ignore
     import project as proj  # type: ignore
     import telegram  # type: ignore
     import config as engine_config  # type: ignore
+    import state_io as engine_state_io  # type: ignore
 
 #: Список файлов движка — один на весь конвейер: живёт в движке (`engine/config.py`),
 #: потому что движок копируется в проект и обязан работать без плагина. Мастер установки
@@ -48,6 +50,13 @@ ENGINE_MARKER = "ENGINE.sha256"
 ENGINE_LIST = engine_config.ENGINE_LIST
 #: Куда `setup --upgrade` складывает прежнюю копию роли перед перезаписью.
 ROLES_BACKUP = ".pipeline/roles-backup"
+#: Ожидание живого `tick.lock` при `setup --upgrade` (план 27 S6): бюджет и шаг опроса.
+UPGRADE_WAIT_SECONDS = 60.0
+UPGRADE_POLL_SECONDS = 2.0
+#: Повтор `os.replace` при `PermissionError` (Windows: файл цели открыт читателем):
+#: те же числа, что у `project.py::_atomic_write`.
+_REPLACE_ATTEMPTS = 40
+_REPLACE_PAUSE = 0.05
 
 
 def engine_source_files() -> tuple[str, ...]:
@@ -351,27 +360,63 @@ def write_env(profile: str, values: dict[str, str]) -> Path:
     return path
 
 
+def _replace_file(tmp: Path, dest: Path) -> None:
+    """Подменить файл `os.replace`, пережив короткий замок Windows."""
+    for attempt in range(_REPLACE_ATTEMPTS):
+        try:
+            os.replace(tmp, dest)
+            return
+        except PermissionError:
+            if attempt == _REPLACE_ATTEMPTS - 1:
+                raise
+            time.sleep(_REPLACE_PAUSE)
+
+
 def copy_engine(project: Path, force: bool) -> list[str]:
     """Движок в `<проект>/.pipeline/` (существующие файлы обновляются).
 
-    Копируется весь каталог `engine/*.py` плагина на момент вызова, а не литеральный
-    список имён (план 19, S12): новый модуль доезжает установкой без правки списков.
+    Копируется весь каталог `engine/*.py` плагина на момент вызова и `contract.json`
+    рядом с `plugin.yaml` (план 27 S6): новый модуль доезжает установкой без правки
+    списков. Изменившиеся файлы сначала кладутся во временный каталог внутри `.pipeline/`,
+    затем подменяются `os.replace` по одному — тик не видит полузаписанный файл.
     """
     dest_dir = project / ".pipeline"
     dest_dir.mkdir(parents=True, exist_ok=True)
-    copied: list[str] = []
+    pairs: list[tuple[Path, Path]] = []
     for name in engine_source_files():
         src = proj.ENGINE_SRC / name
         if not src.is_file():
             raise FileNotFoundError(f"в плагине нет движка: {src}")
-        dest = dest_dir / name
+        pairs.append((src, dest_dir / name))
+    contract = proj.PLUGIN_DIR / "contract.json"
+    if contract.is_file():
+        pairs.append((contract, dest_dir / "contract.json"))
+    pending: list[tuple[Path, Path]] = []
+    for src, dest in pairs:
         # Сверка по байтам, а не по тексту: `read_text` съедает CRLF, и копия с виндовыми
         # переводами строк считалась идентичной — файл не перезаписывался, а `doctor`
         # (сверка по байтам) потом вечно показывал «копия расходится при равной версии».
         if dest.is_file() and not force and dest.read_bytes() == src.read_bytes():
             continue
-        shutil.copy2(src, dest)
-        copied.append(f".pipeline/{name}")
+        pending.append((src, dest))
+    copied: list[str] = []
+    if not pending:
+        return copied
+    stage = dest_dir / f".upgrade-tmp-{os.getpid()}"
+    try:
+        if stage.exists():
+            shutil.rmtree(stage)
+        stage.mkdir(parents=True, exist_ok=True)
+        staged: list[tuple[Path, Path]] = []
+        for src, dest in pending:
+            tmp = stage / dest.name
+            shutil.copy2(src, tmp)
+            staged.append((tmp, dest))
+        for tmp, dest in staged:
+            _replace_file(tmp, dest)
+            copied.append(f".pipeline/{dest.name}")
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
     return copied
 
 
@@ -684,7 +729,36 @@ def ensure_plans_legacy(project: Path, log: Log) -> list[str]:
     return filled
 
 
-def upgrade(project: Path, log: Log, *, trust: bool = True) -> int:
+def _wait_live_tick(project: Path, wait_seconds: float, poll_seconds: float,
+                    sleep) -> tuple[object, str] | None:
+    """Ждать освобождения живого `tick.lock` (план 27 S6): `(pid, HH:MM)` при отказе.
+
+    `None` — замка нет или он протух (его снимет движок), можно копировать. Бюджет
+    ожидания уменьшается на запрошенную у `sleep` секунду, а не по часам: подмена
+    `sleep` в тестах не ждёт настоящие 60 с.
+    """
+    left = float(wait_seconds)
+    while True:
+        payload = engine_state_io.holder(proj.state_dir(project))
+        if payload is None or engine_state_io._stale(payload, engine_state_io.STALE_AFTER):
+            return None
+        if left <= 0:
+            pid = payload.get("pid", "?")
+            at_ts = payload.get("at_ts")
+            if isinstance(at_ts, bool) or not isinstance(at_ts, (int, float)):
+                started = "?"
+            else:
+                started = time.strftime("%H:%M", time.localtime(float(at_ts)))
+            return pid, started
+        chunk = min(float(poll_seconds), left) if poll_seconds > 0 else left
+        sleep(chunk)
+        left -= chunk
+
+
+def upgrade(project: Path, log: Log, *, trust: bool = True,
+            upgrade_wait_seconds: float = UPGRADE_WAIT_SECONDS,
+            upgrade_poll_seconds: float = UPGRADE_POLL_SECONDS,
+            sleep=time.sleep) -> int:
     """Обновить движок и роли в уже поставленном проекте, не трогая конфиг.
 
     Единственное исключение — однократное заполнение `plans.legacy` (`ensure_plans_legacy`):
@@ -694,9 +768,18 @@ def upgrade(project: Path, log: Log, *, trust: bool = True) -> int:
     иначе правки `step_pipeline/roles/` до поставленного проекта не доезжают вовсе.
     Доверие проекту оформляется тем же ролям, что и при установке; `trust=False`
     (флаг `--no-trust`) пропускает его и пишет предупреждение.
+
+    Перед копированием движка ждёт освобождения живого `tick.lock` до
+    `upgrade_wait_seconds` (план 27 S6): замок протухший или исчез — копирование идёт,
+    живой на момент выхода бюджета — отказ с PID и временем начала (код 2).
     """
     if not (project / ".pipeline").is_dir():
         print(f"ошибка: конвейер не установлен в {project} — нужен `hermes pipeline setup`",
+              file=sys.stderr)
+        return 2
+    busy = _wait_live_tick(project, upgrade_wait_seconds, upgrade_poll_seconds, sleep)
+    if busy is not None:
+        print(f"ошибка: идёт тик (PID {busy[0]}, начат {busy[1]}), повторите позже",
               file=sys.stderr)
         return 2
     was = engine_version(project) or "?"

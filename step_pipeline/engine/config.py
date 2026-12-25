@@ -26,6 +26,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 CONFIG_NAME = "pipeline.json"
+#: Машинный контракт плагин↔движок рядом с движком (план 27 S6): словари и протокол.
+CONTRACT_NAME = "contract.json"
+#: Версия протокола плагин↔движок: контракт с другим целым движок не запускает.
+PROTOCOL = 1
 # Чтение конфига: 10 попыток по 20 мс (0.46.0). См. `_read_text`.
 _READ_ATTEMPTS = 10
 _READ_PAUSE = 0.02
@@ -33,6 +37,29 @@ _READ_PAUSE = 0.02
 
 class ConfigError(RuntimeError):
     """Конфигурация отсутствует или непригодна — конвейер стартовать не должен."""
+
+
+def _load_contract(folder: Path | None = None) -> dict:
+    """Прочитать машинный контракт плагин↔движок (`contract.json` рядом с движком).
+
+    Файла нет (репозиторий, стенды без контракта) — пустой словарь: значения остаются
+    встроенными литералами, поведение прежнее. Файл есть, но не объект JSON или
+    `protocol` не целое — `ConfigError`: движок не угадывает протокол, с которым говорит.
+    """
+    base = Path(folder) if folder is not None else Path(__file__).resolve().parent
+    path = base / CONTRACT_NAME
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ConfigError(f"{CONTRACT_NAME} не читается: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ConfigError(f"{CONTRACT_NAME} должен быть объектом JSON")
+    protocol = data.get("protocol")
+    if isinstance(protocol, bool) or not isinstance(protocol, int):
+        raise ConfigError(f"{CONTRACT_NAME}: protocol должен быть целым числом, получено: {protocol!r}")
+    return data
 
 
 DEFAULTS: dict = {
@@ -593,6 +620,37 @@ def _novice(value: object) -> dict:
 #: на тике нечем.
 BUDGET_ROLES = ("step", "review", "prompt")
 BUDGET_FIELDS = ("max_calls", "max_output_tokens")
+
+
+def _apply_contract(contract: dict | None = None) -> dict:
+    """Перекрыть словари-умолчания движка значениями `contract.json` (план 27 S6).
+
+    Строки-литералы выше остаются в тексте модуля как умолчание: их находит регулярка
+    `tests/test_ui_server.py::test_new_key_rules_match_engine`. Значения контракта ложатся
+    переприсваиванием; файла нет — всё остаётся как было.
+    """
+    data = _load_contract() if contract is None else contract
+    if not data:
+        return data
+    global PROMPT_REVIEW_MODES, RISK_GATE_MODES, BUDGET_ROLES, BUDGET_FIELDS
+    if isinstance(data.get("prompt_review_modes"), list):
+        PROMPT_REVIEW_MODES = tuple(str(item) for item in data["prompt_review_modes"])
+    if isinstance(data.get("risk_gate_modes"), list):
+        RISK_GATE_MODES = tuple(str(item) for item in data["risk_gate_modes"])
+    if isinstance(data.get("budget_roles"), list):
+        BUDGET_ROLES = tuple(str(item) for item in data["budget_roles"])
+    if isinstance(data.get("budget_fields"), list):
+        BUDGET_FIELDS = tuple(str(item) for item in data["budget_fields"])
+    roles = data.get("roles")
+    if isinstance(roles, dict) and roles:
+        DEFAULTS["profiles"] = {str(key): str(value) for key, value in roles.items()}
+    runtimes = data.get("runtimes_defaults")
+    if isinstance(runtimes, dict) and runtimes:
+        DEFAULTS["runtimes"] = {str(key): str(value) for key, value in runtimes.items()}
+    return data
+
+
+_apply_contract()
 
 
 def _budgets(value: object) -> dict:
@@ -1170,6 +1228,9 @@ def _read_text(path: Path) -> str:
 
 def load(repo: Path | str | None = None) -> Config:
     """Прочитать `pipeline.json` проекта. Нет файла — ошибка, а не молчаливые умолчания."""
+    contract = _load_contract()
+    if contract and contract["protocol"] != PROTOCOL:
+        raise ConfigError(f"протокол {contract['protocol']}, ожидался {PROTOCOL}")
     root = Path(repo or os.environ.get("PIPELINE_REPO")
                 or Path(__file__).resolve().parents[1]).resolve()
     path = Path(os.environ.get("PIPELINE_CONFIG") or root / CONFIG_NAME)

@@ -199,20 +199,39 @@ def busy_version(host: str, port: int, timeout: float = 0.5) -> str | None:
         return None
     return str(data.get("version") or "?")
 
+# Машинный контракт плагин↔движок (план 27 S6): один файл `contract.json` рядом с
+# `plugin.yaml` несёт словари и версию протокола. Панель берёт значения оттуда, а не
+# держит собственные литералы; движок читает свою копию `.pipeline/contract.json`.
+CONTRACT_PATH = Path(__file__).resolve().parent / "contract.json"
+
+
+def load_contract(path: Path | None = None) -> dict:
+    """Прочитать контракт плагина (`contract.json` рядом с модулем).
+
+    Битый или нечитаемый файл — `RuntimeError`: контракт в пакете есть всегда, молча
+    подменять значения нельзя.
+    """
+    target = Path(path) if path is not None else CONTRACT_PATH
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"contract.json не читается: {target}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise RuntimeError(f"contract.json должен быть объектом JSON: {target}")
+    return data
+
+
+CONTRACT = load_contract()
 # Ключи конфигурации, которыми форма настроек управляет на верхнем уровне (6.6, S8).
-CONFIG_KEYS = ("project", "board", "driven_plans", "require_prompt", "quiet_hours",
-               "max_fix_rounds", "max_fix_rounds_high", "max_stale_rebuilds", "max_actions",
-               "risk_gate", "prompt_review", "git", "watchdog", "budgets")
+CONFIG_KEYS = tuple(CONTRACT["config_keys"])
 # Значения таймаутов движка: только `45m`/`3h` (D2). Единица обязательна, дробных
 # и нулевых нет: `0m` — тот же вечный ожидатель, что и `-5m` (только под видом времени).
 RUNTIME_RE = re.compile(r"^\d+[mh]$")
-RUNTIME_KEYS = ("step", "review", "prompt")
-# Режимы допуска шага и ревью постановок: значения и порядок те же, что у движка
-# (`engine/config.py::RISK_GATE_MODES`, `::PROMPT_REVIEW_MODES`). Движок не
-# импортируется (инвариант `project.py`), поэтому кортежи продублированы и стерегутся
-# тестом паритета — как шаблон окон паузы выше.
-RISK_GATE_MODES = ("spec", "hold")
-PROMPT_REVIEW_MODES = ("auto", "always", "never")
+RUNTIME_KEYS = tuple(CONTRACT["runtimes_defaults"])
+# Режимы допуска шага и ревью постановок — из контракта (план 27 S6), прежде держались
+# двумя кортежами-литералами.
+RISK_GATE_MODES = tuple(CONTRACT["risk_gate_modes"])
+PROMPT_REVIEW_MODES = tuple(CONTRACT["prompt_review_modes"])
 # Остальные ключи конфига (план 26 S4): шаблон ключа маршрута и режим доверия — зеркала
 # движка (`engine/config.py::ROUTING_KEY_RE`, `::TRUST_CHECK_MODES`), стерегутся паритетом.
 ROUTING_KEY_RE = re.compile(r"[a-z][a-z0-9_-]{1,30}")
@@ -220,10 +239,10 @@ TRUST_CHECK_MODES = ("warn", "enforce")
 # Ключи владельца: их правка из панели — жест владельца, сохранение только с `confirm: true`
 # (AGENTS.md, границы; допущение 2 плана 26).
 OWNER_KEYS = ("driven_plans", "profiles")
-# Белые списки потолков попытки (`engine/config.py::BUDGET_ROLES`, `::BUDGET_FIELDS`):
-# роли и поля те же и в том же порядке, расхождение ловит тот же тест.
-BUDGET_ROLES = ("step", "review", "prompt")
-BUDGET_FIELDS = ("max_calls", "max_output_tokens")
+# Белые списки потолков попытки — из контракта (`engine/config.py::BUDGET_ROLES`,
+# `::BUDGET_FIELDS` те же значения и порядок).
+BUDGET_ROLES = tuple(CONTRACT["budget_roles"])
+BUDGET_FIELDS = tuple(CONTRACT["budget_fields"])
 # Числовые ключи поведения: имя → минимальное законное значение. Границы те же, что у
 # движка (`::_fix_rounds` и `::_fix_rounds_high` — ≥ 1, `::_stale_rebuilds` — ≥ 0), а у
 # `max_actions` ноль — законное «починки смотрителя выключены»
@@ -474,6 +493,36 @@ class Metrics:
         }
 
 
+def state_contract(project: Path) -> dict:
+    """Сверить протокол контракта плагина и проекта (`.pipeline/contract.json`).
+
+    Словарь: `plugin_protocol`, `project_protocol`, `status` (`ok`/`mismatch`/`absent`/
+    `invalid`), `read_only`, `message`. Файла в проекте нет — `absent`: прежнее поведение,
+    панель пишет как раньше. Чужой протокол или нечитаемый файл — только чтение.
+    """
+    plugin = int(CONTRACT["protocol"])
+    path = Path(project) / ".pipeline" / "contract.json"
+    if not path.is_file():
+        return {"plugin_protocol": plugin, "project_protocol": None,
+                "status": "absent", "read_only": False, "message": ""}
+    invalid = "контракт: .pipeline/contract.json не читается — панель только читает"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"plugin_protocol": plugin, "project_protocol": None,
+                "status": "invalid", "read_only": True, "message": invalid}
+    got = data.get("protocol") if isinstance(data, dict) else None
+    if isinstance(got, bool) or not isinstance(got, int):
+        return {"plugin_protocol": plugin, "project_protocol": None,
+                "status": "invalid", "read_only": True, "message": invalid}
+    if got != plugin:
+        return {"plugin_protocol": plugin, "project_protocol": got,
+                "status": "mismatch", "read_only": True,
+                "message": f"контракт: протокол {got}, ожидался {plugin} — панель только читает"}
+    return {"plugin_protocol": plugin, "project_protocol": got,
+            "status": "ok", "read_only": False, "message": ""}
+
+
 class State:
     """Разделяемое состояние сервера: проект, журнал действий, режим чтения.
 
@@ -491,6 +540,11 @@ class State:
         self.log: deque[str] = deque(maxlen=200)
         self.cache: dict[str, Any] = {}
         self.lock = threading.Lock()
+        # Контракт плагин↔движок (план 27 S6): чужой протокол проекта держит панель
+        # только на чтение; причина остаётся строкой в журнале панели.
+        self.contract = state_contract(project)
+        if self.contract["read_only"]:
+            self.note(self.contract["message"])
         # Проверки (план 3 S5): последний результат и признак «проверка идёт».
         self.checks: dict[str, Any] | None = None
         self.checks_lock = threading.Lock()
@@ -3474,6 +3528,14 @@ class Handler(BaseHTTPRequestHandler):
             return None
         return payload if isinstance(payload, dict) else {}
 
+    def _contract_refusal(self, state: State) -> bool:
+        """Отказ действию проекта с чужим или битым контрактом: 409 и протоколы в тексте."""
+        if not state.contract.get("read_only"):
+            return False
+        self._json(409, {"ok": False, "error": state.contract.get("message") or "",
+                         "contract": dict(state.contract)})
+        return True
+
     # ── снимок и поток событий ──
     def _query(self) -> dict[str, str]:
         """Параметры строки запроса: значения декодируются (путь приходит с `%20` и `/`)."""
@@ -4039,6 +4101,7 @@ class Handler(BaseHTTPRequestHandler):
         data["ok"] = True
         data["version"] = plugin_version()
         data["ui_sha"] = ui_sha()
+        data["contract"] = dict(state.contract)
         return _json_bytes(data)
 
     def _event_frame(self, body: bytes) -> None:
@@ -4796,6 +4859,8 @@ class Handler(BaseHTTPRequestHandler):
         state = self._choose_project(payload.get("project"))
         if state is None:
             return
+        if self._contract_refusal(state):
+            return
         action = str(payload.get("action") or "").strip()
         handler = ACTIONS.get(action)
         if handler is None:
@@ -4969,6 +5034,8 @@ class Handler(BaseHTTPRequestHandler):
         state = self._choose_project(payload.get("project"))
         if state is None:
             return
+        if self._contract_refusal(state):
+            return
         plan_id = str(payload.get("plan") or "").strip()
         if not plan_id.isdecimal():
             self._json(400, {"ok": False, "project": {"id": state.id, "name": state.name},
@@ -5013,6 +5080,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         state = self._choose_project(payload.get("project"))
         if state is None:
+            return
+        if self._contract_refusal(state):
             return
         plan_id = str(payload.get("plan") or "").strip()
         if not plan_id.isdecimal():
@@ -5064,6 +5133,8 @@ class Handler(BaseHTTPRequestHandler):
         state = self._choose_project(payload.get("project"))
         if state is None:
             return
+        if self._contract_refusal(state):
+            return
         source = str(payload.get("path") or "").strip()
         try:
             result = plans_add.add(state.project, source)
@@ -5098,6 +5169,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         state = self._choose_project(payload.get("project"))
         if state is None:
+            return
+        if self._contract_refusal(state):
             return
         try:
             result = set_plan_mode(state, on)

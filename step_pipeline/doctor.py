@@ -500,6 +500,46 @@ def _version_check(project: Path) -> tuple[list[str], list[str], bool]:
     return notes, problems, False
 
 
+def _contract_rows(project: Path, notes: list[str], problems: list[str]) -> None:
+    """Строка о контракте плагин↔движок (план 27 S6).
+
+    Файла `.pipeline/contract.json` нет — заметка о прежнем поведении (проект без
+    контракта не краснит `doctor`). Файл есть: нечитаем или протокол не целое — проблема,
+    протоколы разные — проблема с обоими числами, протоколы равны и байты разошлись —
+    проблема дрейфа копии, равны и байты — заметка.
+    """
+    path = project / ".pipeline" / "contract.json"
+    if not path.is_file():
+        notes.append("контракт: файла contract.json нет — проект без контракта (прежнее поведение)")
+        return
+    plugin_path = proj.PLUGIN_DIR / "contract.json"
+    unreadable = "контракт: .pipeline/contract.json не читается — hermes pipeline setup --upgrade"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        plugin = json.loads(plugin_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        problems.append(unreadable)
+        return
+    got = data.get("protocol") if isinstance(data, dict) else None
+    expected = plugin.get("protocol") if isinstance(plugin, dict) else None
+    if isinstance(got, bool) or not isinstance(got, int) \
+            or isinstance(expected, bool) or not isinstance(expected, int):
+        problems.append(unreadable)
+        return
+    if got != expected:
+        problems.append(f"контракт: протокол {got}, ожидался {expected} — "
+                        f"hermes pipeline setup --upgrade")
+        return
+    try:
+        same_bytes = path.read_bytes() == plugin_path.read_bytes()
+    except OSError:
+        same_bytes = False
+    if not same_bytes:
+        problems.append("контракт: копия расходится с плагином — hermes pipeline setup --upgrade")
+        return
+    notes.append(f"контракт: протокол {expected}, копия совпадает")
+
+
 def collect(project: Path, plan: str = "", *, with_lint: bool = True,
             preview: bool = False, board: str = "") -> Report:
     """Проверить установку конвейера: движок, борда, доверие, ключи, cron, Telegram.
@@ -580,6 +620,7 @@ def collect(project: Path, plan: str = "", *, with_lint: bool = True,
         # но не поднимала код возврата и не запрещала обновление.
         for name in setup_flow.engine_extra(project):
             report.warnings.append(f"в каталоге движка лежит не-движковый файл: {name}")
+        _contract_rows(project, notes, problems)
     if not plans:
         notes.append("! ни одного плана — конвейеру нечего вести")
     db = proj.board_db(project, board or None)

@@ -73,6 +73,7 @@
 ```
 step_pipeline/
   plugin.yaml        манифест (имя, версия, kind: backend, provides_tools)
+  contract.json      машинный контракт плагин↔движок: словари и protocol (план 27 S6)
   __init__.py        регистрация CLI и инструментов агента
   cli.py             hermes pipeline setup|status|run|ui|doctor|notify-test|config
   project.py         поиск корня проекта, чтение pipeline.json, вызовы hermes, UTF-8 stdio
@@ -360,6 +361,23 @@ python tools/panel_bench.py --root . --out docs/reports/2026-12-15_panel-baselin
 **Проверка адаптивности панели.** Сузьте окно до ≤ 600 px (400 px в инструментах разработчика): вкладки листаются по горизонтали и сворачиваются кнопкой «Разделы», таблицы показываются карточками с подписями столбцов (`data-label`), кнопки и поля не ниже 44 px, а при `prefers-reduced-motion: reduce` анимации отключены. В консоли ширина прокрутки документа (`document.documentElement.scrollWidth`) не должна превышать ширину окна (`window.innerWidth`). Отданная страница сверяется с git-блобом: `git show HEAD:step_pipeline/ui/index.html | sha256sum | cut -c1-12` равен `ui_sha` из `/api/health` (у установленной копии `$LOCALAPPDATA/hermes/plugins/step_pipeline/ui/index.html` тот же хеш). Файл рабочего дерева в CRLF-выкладке даёт другой хеш — панель отдаёт LF-копию, совпадающую с git-блобом.
 
 ## 8. Грабли, уже пойманные (не наступать снова)
+
+- **Один машинный контракт плагин↔движок и координация `setup --upgrade` с тиком — 23.12.2026 (план 27 S6, шаг 27-S6).**
+  `step_pipeline/contract.json` — десять ключей (`protocol` = 1 целым, `roles`, `runtimes_defaults`, `risk_gate_modes`,
+  `prompt_review_modes`, `budget_roles`, `budget_fields`, `config_keys`, `role_defaults`, `status_labels`): словари плагина
+  и движка сверяются по одному файлу, паритет держит `contract_mismatches` в `tests/test_contract.py`. Движок
+  (`engine/config.py`) читает `contract.json` рядом с собой (нет файла — встроенные литералы как прежде), протокол
+  проверяется в `load()` до остального: чужой — `ConfigError` «протокол N, ожидался M» (у `gate.py --status` код 2).
+  Панель (`ui_server.py`) берёт константы из контракта плагина и при старте сверяет протокол проекта: чужой/битый —
+  строка в журнале панели, поле `contract` в шапке снимка и 409 на действия (`_contract_refusal` в `/api/action` и
+  четырёх плановых POST-маршрутах), чтение работает; проект без `contract.json` — `absent`, поведение прежнее.
+  `doctor.py` называет состояние контракта (нет файла — заметка, чужой протокол или дрейф байтов — проблема).
+  `setup_flow.copy_engine` копирует ещё и `.pipeline/contract.json`, сначала кладёт всё во временный каталог
+  `.pipeline/.upgrade-tmp-<PID>`, затем подменяет файлы `os.replace` (повтор на `PermissionError`, как в
+  `project.py::_atomic_write`); `upgrade` ждёт освобождения живого `tick.lock` до `upgrade_wait_seconds` (60 с, шаг 2 с,
+  параметры функции) и по истечении отказывает кодом 2 с «идёт тик (PID N, начат HH:MM), повторите позже»; протухший
+  замок не ждёт. Потолок `step_pipeline/ui_server.py` в `tests/test_size_budget.py` 5228 → 5301 (факт после правки).
+  Новые тесты: `tests/test_contract.py` (T1–T4), `tests/test_setup_upgrade_lock.py` (L1–L4).
 
 - **Индекс артефактов по mtime: снимок и метрики цикла не перечитывают архив — 23.12.2026 (план 27 S5, шаг 27-S5).**
   `step_pipeline/stats.py`: класс `ArtifactIndex` (запись `Path → (mtime_ns, size, группа, разобранное, ошибки разбора)`),
