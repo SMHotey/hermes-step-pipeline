@@ -7,7 +7,11 @@ PyYAML не ставится, а инварианты шага — тексто�
 from __future__ import annotations
 
 import re
+import shutil
+import subprocess
 from pathlib import Path
+
+import pytest
 
 REPO = Path(__file__).resolve().parent.parent
 PLUGIN = REPO / "step_pipeline"
@@ -100,3 +104,29 @@ def test_readme_uses_single_plugin_name():
     for command in ("plugins/step_pipeline", "plugins enable step_pipeline",
                     "plugins remove step_pipeline"):
         assert command in text, f"в README нет команды {command}"
+
+
+def test_scaffold_template_has_no_caches_in_index():
+    """Д7: в индекс шаблона не попадают кэши и байткод; в дереве нет `__pycache__` и `.pytest_cache`."""
+    git = shutil.which("git")
+    if not git:
+        pytest.skip("git недоступен")
+    template = PLUGIN / "templates" / "scaffold"
+    proc = subprocess.run(
+        [git, "-C", str(REPO), "ls-files", "--", "step_pipeline/templates/scaffold"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    assert proc.returncode == 0, proc.stderr
+    tracked = [line for line in proc.stdout.splitlines() if line.strip()]
+    assert len(tracked) == 12, tracked
+    bad_parts = {"__pycache__", ".ruff_cache", ".pytest_cache"}
+    for path in tracked:
+        assert not (set(Path(path).parts) & bad_parts), f"кэш в индексе шаблона: {path}"
+        assert not path.endswith(".pyc"), f"байткод в индексе шаблона: {path}"
+    # `.ruff_cache` в каталоге шаблона создаёт сам `ruff check .` (у шаблона свой
+    # pyproject.toml и своя область кэша), поэтому в рабочем дереве его нет только до
+    # первого линтер-прогона; в индекс он не попадает (проверено выше и .gitignore шаблона).
+    worktree_bad = {"__pycache__", ".pytest_cache"}
+    for path in template.rglob("*"):
+        assert not (set(path.parts) & worktree_bad), f"кэш в рабочем дереве шаблона: {path}"
+        assert not path.name.endswith(".pyc"), f"байткод в рабочем дереве шаблона: {path}"
