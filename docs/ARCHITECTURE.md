@@ -206,8 +206,8 @@ docs/                контекст, формат плана, планы, ре
 | `projects.json` (путь — `project.py::projects_file`) | плагин: `project.py::_write_registry` (через `add_project`/`remove_project`, `ui_server.py`, `setup_flow.py`, `rollout.py`) | `project.py::read_projects`, панель, `watchdog.py`, `engine/observer.py` | JSON (`projects`, `pause`) | один писатель `_write_registry`, id уникальны |
 | снимок панели (`snapshot.py::snapshot`, кэш в памяти `_CACHE` по отпечатку `snapshot.py::fingerprint`) | плагин `snapshot.py::snapshot` (`_CONFIG_CACHE` через `_cached_config`, поле `last_build_at`) | `ui_server.py` (`/api/snapshot`, `/api/events`), инструмент `pipeline_status` (`step_pipeline/tools.py`), `cli.py::cmd_status` | JSON-словарь и ETag | кэш по отпечатку (mtime + размер); снимок ничего не пишет на диск и не меняет состояние |
 | `.pipeline/contract.json` | плагин `setup_flow.py::copy_engine` (из `step_pipeline/contract.json`) | движок `engine/config.py::_load_contract`, панель `ui_server.py::load_contract` и `state_contract`, `doctor.py::_contract_rows` | JSON (`protocol` и девять словарей контракта) | `protocol` — целое 1; протокол панели и проекта обязан совпадать, иначе `mismatch`/`invalid` и панель только читает (409) |
-| `.pipeline/ENGINE.sha256`, `.pipeline/ENGINE.files` | плагин `setup_flow.py::write_engine_marker` (установка и `setup --upgrade`) | движок `engine/config.py::engine_digest`, `project.py`, `doctor.py` | текст: `sha256:…` и имена файлов движка | маркер считается от самой копии; тик сверяет его и отказывается работать при расхождении |
-| ключ `rollout` в `projects.json` | плагин `rollout.py::write_engine` (запись раскатки движка в реестре) | `rollout.py::window`, `doctor.py`, панель | JSON внутри записи проекта (`rollout.engine`) | пишется тем же `project.py::_write_registry`; `driven_plans` и `profiles` не касается |
+| `.pipeline/ENGINE.sha256`, `.pipeline/ENGINE.files` | плагин `setup_flow.py::write_engine_marker` (установка и `setup --upgrade`) | движок `engine/gate.py::verify_engine_integrity` (`engine_digest`), `engine/keeper_scan.py::_src_engine` (`engine_digest`), `engine/config.py::_engine_files_here` (`ENGINE.files`); плагин `setup_flow.py::engine_marker_problem` (его зовёт `doctor.py::collect`) | текст: `sha256:…` и имена файлов движка | маркер считается от самой копии; тик сверяет его и отказывается работать при расхождении |
+| ключ `rollout` в `projects.json` | плагин `rollout.py::write_engine` (запись раскатки движка в реестре) | плагин `rollout.py::status` (`_read_record`, `read_engine`), панель `snapshot.py::_rollout_status` | JSON внутри записи проекта (`rollout.engine`) | пишется тем же `project.py::_write_registry`; `driven_plans` и `profiles` не касается |
 
 ---
 
@@ -932,7 +932,8 @@ TLS-контекст строится из найденного набора к�
 
 ## 14. Границы и известный долг
 
-- **`gate.py` — 11704 строки в одном файле**, `run_gate` — самая длинная функция (407 строк).
+- **`gate.py` — 11704 строки в одном файле**, `run_gate` — самая длинная функция `gate.py`
+  (407 строк; длиннее во всём пакете только `ui_server.py::_validate_patch` — 632 строки).
   Первый срез декомпозиции сделан в 0.69.0: журнал и git-хелперы вынесены в
   `engine/journal.py` (264 строки), экран шага и `git show` — в `step_view.py` (1245 строк),
   `gate.py` реэкспортирует их имена; дальше — зоны решений, карточек и уведомлений. Потолки
