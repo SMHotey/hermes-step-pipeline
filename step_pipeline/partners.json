@@ -1,0 +1,74 @@
+[
+  {
+    "id": "ozon",
+    "name": "Ozon",
+    "program": "Партнёрская программа не подтверждена",
+    "category": "маркетплейс",
+    "site": "https://www.ozon.ru/",
+    "model": "other",
+    "region": "Россия",
+    "status": "no_data",
+    "checked_at": "2026-12-26",
+    "disclosure": "Реклама. Партнёрская ссылка. Мы можем получить вознаграждение за покупку по этой ссылке.",
+    "ad_marking": {
+      "erid_required": true,
+      "ord": false
+    },
+    "payout_note": "",
+    "cookie_days": null
+  },
+  {
+    "id": "yandex-market",
+    "name": "Яндекс Маркет",
+    "program": "Партнёрская программа не подтверждена",
+    "category": "маркетплейс",
+    "site": "https://market.yandex.ru/",
+    "model": "other",
+    "region": "Россия",
+    "status": "no_data",
+    "checked_at": "2026-12-26",
+    "disclosure": "Реклама. Партнёрская ссылка. Мы можем получить вознаграждение за покупку по этой ссылке.",
+    "ad_marking": {
+      "erid_required": true,
+      "ord": false
+    },
+    "payout_note": "",
+    "cookie_days": null
+  },
+  {
+    "id": "aviasales",
+    "name": "Aviasales",
+    "program": "Партнёрская программа не подтверждена",
+    "category": "авиабилеты",
+    "site": "https://www.aviasales.ru/",
+    "model": "other",
+    "region": "Россия",
+    "status": "no_data",
+    "checked_at": "2026-12-26",
+    "disclosure": "Реклама. Партнёрская ссылка. Мы можем получить вознаграждение за покупку по этой ссылке.",
+    "ad_marking": {
+      "erid_required": true,
+      "ord": false
+    },
+    "payout_note": "",
+    "cookie_days": null
+  },
+  {
+    "id": "ostrovok",
+    "name": "Островок",
+    "program": "Партнёрская программа не подтверждена",
+    "category": "отели",
+    "site": "https://ostrovok.ru/",
+    "model": "other",
+    "region": "Россия",
+    "status": "no_data",
+    "checked_at": "2026-12-26",
+    "disclosure": "Реклама. Партнёрская ссылка. Мы можем получить вознаграждение за покупку по этой ссылке.",
+    "ad_marking": {
+      "erid_required": true,
+      "ord": false
+    },
+    "payout_note": "",
+    "cookie_days": null
+  }
+]

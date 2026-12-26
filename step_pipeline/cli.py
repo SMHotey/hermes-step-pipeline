@@ -14,6 +14,7 @@ try:
     from . import brief as brief_mod
     from . import doctor
     from . import novice
+    from . import partners as partners_mod
     from . import plan_accept
     from . import plan_mode
     from . import project as proj
@@ -28,6 +29,7 @@ except ImportError:  # pragma: no cover - отладка файлом
     import brief as brief_mod  # type: ignore
     import doctor  # type: ignore
     import novice  # type: ignore
+    import partners as partners_mod  # type: ignore
     import plan_accept  # type: ignore
     import plan_mode  # type: ignore
     import project as proj  # type: ignore
@@ -219,6 +221,16 @@ def build_parser(sp: argparse.ArgumentParser) -> None:
                      help="секунды на запрос к GitHub (0 — умолчание)")
     upd.set_defaults(handler=cmd_update)
 
+    partners = sub.add_parser("partners", help="каталог партнёрских программ: "
+                                               "list | show | check | add | remove")
+    partners.add_argument("action", nargs="?", default="",
+                          help="list | show ID | check [ФАЙЛ] | add ФАЙЛ | remove ID")
+    partners.add_argument("target", nargs="?", default="",
+                          help="id записи или путь к JSON-файлу")
+    partners.add_argument("--json", action="store_true",
+                          help="машинный вывод (list, show)")
+    partners.set_defaults(handler=cmd_partners)
+
 
 def _project(raw: str) -> Path:
     """Проект команды: `--project`, затем проект по умолчанию, затем поиск вверх от cwd.
@@ -249,6 +261,9 @@ PLAN_USAGE = ("usage: hermes pipeline plan --list | --check N|ПУТЬ | --accep
               "| --list-findings ПЛАН-ШАГ [--json] "
               "| --finding ПЛАН-ШАГ ID --fact ТЕКСТ "
               "[--project PATH]")
+PARTNERS_ACTIONS = ("list", "show", "check", "add", "remove")
+PARTNERS_USAGE = ("usage: hermes pipeline partners list [--json] | show ID [--json] "
+                  "| check [ФАЙЛ] | add ФАЙЛ | remove ID")
 
 
 def cmd_setup(args) -> int:
@@ -990,6 +1005,94 @@ def cmd_update(args) -> int:
     return 0 if (report or {}).get("ok", True) else 1
 
 
+def cmd_partners(args) -> int:
+    """Каталог партнёрских программ: list | show | check | add | remove.
+
+    Сеть не используется: `check` проверяет только схему и даты файла или каталога.
+    Действие приходит позиционным аргументом без `choices` — проверка и `usage` живут
+    здесь, в одном месте (как у `plan-mode`): неизвестное действие — код 2.
+    """
+    action = (getattr(args, "action", "") or "").strip().lower()
+    target = (getattr(args, "target", "") or "").strip()
+    as_json = bool(getattr(args, "json", False))
+    if action not in PARTNERS_ACTIONS:
+        print(PARTNERS_USAGE, file=sys.stderr)
+        return 2
+    if action in ("show", "add", "remove") and not target:
+        print(PARTNERS_USAGE, file=sys.stderr)
+        return 2
+    try:
+        if action == "list":
+            catalog = partners_mod.load_catalog()
+            if as_json:
+                print(_dump(list(catalog.values())))
+                return 0
+            columns = ("id", "name", "program", "category", "model", "status", "checked_at")
+            print("  ".join(columns))
+            for entry in catalog.values():
+                print("  ".join(str(entry.get(key, "")) for key in columns))
+            return 0
+        if action == "show":
+            catalog = partners_mod.load_catalog()
+            entry = catalog.get(target)
+            if entry is None:
+                print(f"ошибка: запись не найдена: {target}", file=sys.stderr)
+                return 1
+            if as_json:
+                print(_dump(entry))
+                return 0
+            for key, value in entry.items():
+                if isinstance(value, (dict, list)):
+                    value = json.dumps(value, ensure_ascii=False)
+                print(f"{key}: {value}")
+            return 0
+        if action == "check":
+            if target:
+                path = Path(target).expanduser()
+                if not path.is_file():
+                    print(f"ошибка: файл не найден: {path}", file=sys.stderr)
+                    return 1
+                findings = partners_mod.check_file(path)
+                if findings:
+                    for exc in findings:
+                        print(f"{path}: {exc.field or 'каталог'}: {exc.detail}")
+                    return 1
+                print(f"{path}: ошибок нет")
+                return 0
+            catalog = partners_mod.load_catalog()
+            print(f"каталог партнёрских программ: записей {len(catalog)}, ошибок нет")
+            return 0
+        if action == "add":
+            path = Path(target).expanduser()
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except OSError as exc:
+                print(f"ошибка: файл не прочитан: {path}: {exc}", file=sys.stderr)
+                return 1
+            except json.JSONDecodeError as exc:
+                print(f"ошибка: битый JSON в {path}: {exc}", file=sys.stderr)
+                return 1
+            if isinstance(data, dict):
+                record_data = data
+            elif isinstance(data, list) and len(data) == 1 and isinstance(data[0], dict):
+                # Файлы фикстур и штатный каталог — JSON-массивы; `add` принимает и
+                # массив ровно из одной записи, и одиночный объект (Д8).
+                record_data = data[0]
+            else:
+                print("ошибка: запись: ожидается JSON-объект одной записи "
+                      "(или массив из одной записи)", file=sys.stderr)
+                return 1
+            record = partners_mod.add_entry(record_data)
+            print(f"добавлено: {record['id']}")
+            return 0
+        partners_mod.remove_entry(target)
+        print(f"удалено: {target}")
+        return 0
+    except partners_mod.CatalogError as exc:
+        print(f"ошибка: {exc}", file=sys.stderr)
+        return 1
+
+
 def cmd_plan_mode(args) -> int:
     """Прочитать или переключить режим планировщика проекта.
 
@@ -1047,7 +1150,7 @@ def run(args) -> int:
     handler = getattr(args, "handler", None)
     if handler is None:
         print("команды: setup | start | adopt | status | run | ui | doctor | notify-test | "
-              "config | plan | plan-mode | audit | update")
+              "config | plan | plan-mode | partners | audit | update")
         return 0
     try:
         return handler(args)

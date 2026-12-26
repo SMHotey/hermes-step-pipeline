@@ -1,0 +1,20 @@
+[
+  {
+    "id": "test-programma",
+    "name": "Тестовая программа",
+    "program": "Партнёрская программа не подтверждена",
+    "category": "тест",
+    "site": "ftp://test-programma.example/",
+    "model": "cpa",
+    "region": "Россия",
+    "status": "no_data",
+    "checked_at": "2026-12-26",
+    "disclosure": "Реклама. Партнёрская ссылка. Мы можем получить вознаграждение за покупку по этой ссылке.",
+    "ad_marking": {
+      "erid_required": true,
+      "ord": false
+    },
+    "payout_note": "",
+    "cookie_days": null
+  }
+]
