@@ -90,14 +90,16 @@ def parse_referral_links(values: list[str] | None) -> dict[str, str]:
 
 
 def _check_site_url(url: str) -> None:
-    value = (url or "").strip()
-    if not value:
+    """Проверить `--url` по сырому значению: пробельные символы, включая ведущие и
+    замыкающие, — отказ; адрес не обрезается и попадает в `site.json` как передан."""
+    raw = url or ""
+    if not raw.strip():
         raise AffiliateError("--url не передан: укажи адрес сайта http/https без завершающего /")
-    problem = _url_problem(value)
+    problem = _url_problem(raw)
     if problem:
-        raise AffiliateError(f"--url: {problem}: {url!r}")
-    if value.endswith("/"):
-        raise AffiliateError(f"--url: завершающий / не допускается: {url!r}")
+        raise AffiliateError(f"--url: {problem}: {raw!r}")
+    if raw.endswith("/"):
+        raise AffiliateError(f"--url: завершающий / не допускается: {raw!r}")
 
 
 def _check_email(email: str) -> None:
