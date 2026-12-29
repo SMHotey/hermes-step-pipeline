@@ -15,8 +15,10 @@ from string import Template
 from typing import Any
 
 try:
+    from . import partner_links
     from .markdown import render_markdown
 except ImportError:  # pragma: no cover - запуск файлом
+    import partner_links  # type: ignore
     from markdown import render_markdown  # type: ignore
 
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
@@ -161,12 +163,11 @@ def build(root: Path | str, out: Path | str) -> dict[str, int]:
         f'{html.escape(str(item.get("title") or ""))}</a></li>' for item in nav)
     nav_html = f"<nav><ul>{nav_items}</ul></nav>" if nav_items else ""
 
-    partners: list[dict] = []
-    partners_path = root_path / "data" / "partners.json"
-    if partners_path.is_file():
-        raw_partners = _json_file(partners_path)
-        if isinstance(raw_partners, list):
-            partners = [item for item in raw_partners if isinstance(item, dict)]
+    try:
+        raw_partners = partner_links.load_partners(root_path)
+    except partner_links.PartnerError as exc:
+        raise BuildError(str(exc)) from exc
+    partners = [item for item in raw_partners if isinstance(item, dict)]
 
     templates = _load_templates()
 
@@ -196,10 +197,15 @@ def build(root: Path | str, out: Path | str) -> dict[str, int]:
     for doc in docs:
         partial = {"page": "page.html", "article": "article.html",
                    "program": "program.html"}[doc["kind"]]
+        try:
+            content_html = partner_links.apply(render_markdown(doc["body"]), partners)
+        except partner_links.PartnerError as exc:
+            source = doc["source"].relative_to(root_path).as_posix()
+            raise BuildError(f"{source}: {exc}") from exc
         inner = _render(templates[partial], {
             "title": html.escape(doc["title"]),
             "updated": html.escape(str(doc["updated"])),
-            "content": render_markdown(doc["body"]),
+            "content": content_html,
         })
         pages[doc["output"]] = _render_base(
             templates, lang=lang, site_name=site_name, title=doc["title"],
