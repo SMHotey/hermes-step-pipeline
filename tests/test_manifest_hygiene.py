@@ -107,7 +107,12 @@ def test_readme_uses_single_plugin_name():
 
 
 def test_scaffold_template_has_no_caches_in_index():
-    """Д7: в индекс шаблона не попадают кэши и байткод; в дереве нет `__pycache__` и `.pytest_cache`."""
+    """Д7: в индекс шаблона не попадают кэши и байткод; в дереве нет `__pycache__` и `.pytest_cache`.
+
+    Число файлов в индексе шаблона проверяется по стеку `python-web` (12): стеков у шаблона
+    может быть несколько (`seo-affiliate` добавил план 28), а кэши и байткод проверяются
+    по всему каталогу `scaffold` — для каждого стека.
+    """
     git = shutil.which("git")
     if not git:
         pytest.skip("git недоступен")
@@ -118,7 +123,9 @@ def test_scaffold_template_has_no_caches_in_index():
     )
     assert proc.returncode == 0, proc.stderr
     tracked = [line for line in proc.stdout.splitlines() if line.strip()]
-    assert len(tracked) == 12, tracked
+    python_web = [line for line in tracked
+                  if line.startswith("step_pipeline/templates/scaffold/python-web/")]
+    assert len(python_web) == 12, python_web
     bad_parts = {"__pycache__", ".ruff_cache", ".pytest_cache"}
     for path in tracked:
         assert not (set(Path(path).parts) & bad_parts), f"кэш в индексе шаблона: {path}"
