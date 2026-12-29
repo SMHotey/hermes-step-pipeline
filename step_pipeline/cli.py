@@ -10,6 +10,7 @@ from typing import Any
 
 try:
     from . import adopt
+    from . import affiliate as affiliate_mod
     from . import architect
     from . import brief as brief_mod
     from . import doctor
@@ -25,6 +26,7 @@ try:
     from . import update
 except ImportError:  # pragma: no cover - отладка файлом
     import adopt  # type: ignore
+    import affiliate as affiliate_mod  # type: ignore
     import architect  # type: ignore
     import brief as brief_mod  # type: ignore
     import doctor  # type: ignore
@@ -188,6 +190,17 @@ def build_parser(sp: argparse.ArgumentParser) -> None:
     start.add_argument("--brief", default="", help="готовый файл брифа: проверить и скопировать")
     start.add_argument("--scaffold", default="", metavar="ПУТЬ",
                        help="каталог каркаса: пустой проект с тестами, линтером и CI")
+    start.add_argument("--stack", default="",
+                       help="стек каркаса: python-web (по умолчанию) | seo-affiliate")
+    start.add_argument("--partner", action="append", default=[], metavar="ID[,ID]",
+                       help="партнёрские программы для seo-affiliate (через запятую или несколько раз)")
+    start.add_argument("--url", default="",
+                       help="адрес сайта для seo-affiliate (http/https, без завершающего /)")
+    start.add_argument("--email", default="", help="контактный адрес владельца для seo-affiliate")
+    start.add_argument("--owner", default="",
+                       help="владелец сайта (legal.operator) для seo-affiliate; умолчание — имя")
+    start.add_argument("--referral-link", action="append", default=[], metavar="ID=URL",
+                       help="партнёрская ссылка для seo-affiliate (можно несколько раз)")
     start.add_argument("--name", default=None,
                        help="имя проекта каркаса (по умолчанию — имя каталога назначения)")
     start.add_argument("--yes", action="store_true", help="без подтверждения")
@@ -719,14 +732,17 @@ def _ask_confirm(question: str) -> bool:
 
 
 SCAFFOLD_CONFLICTS = (("answers", "--answers"), ("brief", "--brief"), ("force", "--force"))
+#: ключи `start`, которые принимает только стек `seo-affiliate`: на `python-web` — код 2
+AFFILIATE_ONLY_KEYS = ("partner", "url", "email", "owner", "referral_link")
 
 
 def _cmd_start_scaffold(args) -> int:
-    """Ветка `start --scaffold`: каркас ставится ДО поиска проекта (план 21, S2).
+    """Ветка `start --scaffold`: каркас ставится ДО поиска проекта (план 21, S2; план 28, S2).
 
     Проект не ищется вовсе — ни `--project`, ни `configured_project_root`, ни `find_project`:
     иначе в каталоге без `pipeline.json` команда кончалась бы `ProjectNotFound` и кодом 2
-    «Установи конвейер: `hermes pipeline setup`» вместо каркаса.
+    «Установи конвейер: `hermes pipeline setup`» вместо каркаса. Стек `seo-affiliate`
+    генерируется модулем `affiliate`; новые ключи на `python-web` — ошибка использования (2).
     """
     conflicts = [flag for attr, flag in SCAFFOLD_CONFLICTS if getattr(args, attr, None)]
     if conflicts:
@@ -741,14 +757,35 @@ def _cmd_start_scaffold(args) -> int:
               file=sys.stderr)
         return 1
     dry_run = bool(getattr(args, "dry_run", False))
+    stack = (getattr(args, "stack", "") or "").strip() or scaffold_mod.DEFAULT_STACK
     try:
-        paths = scaffold_mod.scaffold(project, name, dry_run=dry_run)
+        if stack == affiliate_mod.STACK:
+            partner_ids = affiliate_mod.parse_partners(getattr(args, "partner", []))
+            referral_links = affiliate_mod.parse_referral_links(
+                getattr(args, "referral_link", []))
+            paths = affiliate_mod.generate(
+                project, name, partner_ids,
+                str(getattr(args, "url", "") or ""),
+                str(getattr(args, "email", "") or ""),
+                owner=str(getattr(args, "owner", "") or ""),
+                referral_links=referral_links, dry_run=dry_run)
+        elif stack == scaffold_mod.DEFAULT_STACK:
+            extra = ["--" + attr.replace("_", "-") for attr in AFFILIATE_ONLY_KEYS
+                     if getattr(args, attr, None)]
+            if extra:
+                print(f"ошибка: ключи {', '.join(extra)} относятся к стеку "
+                      f"{affiliate_mod.STACK}, а стек {scaffold_mod.DEFAULT_STACK} их не "
+                      "принимает", file=sys.stderr)
+                return 2
+            paths = scaffold_mod.scaffold(project, name, dry_run=dry_run)
+        else:
+            paths = scaffold_mod.scaffold(project, name, stack=stack, dry_run=dry_run)
     except scaffold_mod.ScaffoldError as exc:
         print(f"ошибка: {exc}", file=sys.stderr)
         return 1
     if dry_run:
         print("dry-run: файлы не записаны")
-    print(f"Каркас {scaffold_mod.DEFAULT_STACK}: {len(paths)} файлов")
+    print(f"Каркас {stack}: {len(paths)} файлов")
     for path in paths:
         print(path)
     return 0

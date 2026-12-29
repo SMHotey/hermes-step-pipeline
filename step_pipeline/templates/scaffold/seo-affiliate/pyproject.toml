@@ -1,0 +1,6 @@
+[project]
+name = "{{name}}"
+version = "0.1.0"
+description = "Статический SEO-сайт на stdlib: сборка sitegen"
+requires-python = ">=3.11"
+dependencies = []

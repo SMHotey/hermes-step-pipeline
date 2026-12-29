@@ -15,15 +15,18 @@
 from __future__ import annotations
 
 import py_compile
+import re
 import tempfile
 from pathlib import Path
 
 DEFAULT_STACK = "python-web"
 #: имя стека -> каталог шаблона внутри `step_pipeline/templates/scaffold`
-STACKS: dict[str, str] = {DEFAULT_STACK: "python-web"}
+STACKS: dict[str, str] = {DEFAULT_STACK: "python-web", "seo-affiliate": "seo-affiliate"}
 
 PLACEHOLDER = "{{name}}"
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates" / "scaffold"
+#: ключ контекста каркаса: строчная латиница/цифры/подчёркивание, с буквы
+CONTEXT_KEY_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 
 
 class ScaffoldError(Exception):
@@ -102,10 +105,23 @@ def _compile_written(project: Path, files: list[Path]) -> None:
                     f"{relative.as_posix()}: {exc.msg}") from exc
 
 
+def _render_template(text: str, clean_name: str, context: dict[str, str]) -> str:
+    """Подставить имя проекта и ключи контекста; остаток `{{` — отказ."""
+    result = text.replace(PLACEHOLDER, clean_name)
+    for key, value in context.items():
+        if key == "name":
+            continue
+        result = result.replace("{{" + key + "}}", str(value))
+    return result
+
+
 def scaffold(project: Path | str, name: str, stack: str = DEFAULT_STACK,
-             dry_run: bool = False) -> list[str]:
+             dry_run: bool = False, context: dict[str, str] | None = None) -> list[str]:
     """Записать каркас в `project`; вернуть пути файлов относительно него (posix).
 
+    `context` — дополнительные подстановки `{{ключ}}` (ключ — `^[a-z][a-z0-9_]*$`);
+    ключ `name` в контексте игнорируется: имя проекта главнее. После подстановки текст
+    каждого файла проверяется на остаток `{{` — до записи первого файла.
     `dry_run` возвращает те же пути, ничего не пишет и каталог не создаёт.
     """
     root = stack_dir(stack)
@@ -113,18 +129,33 @@ def scaffold(project: Path | str, name: str, stack: str = DEFAULT_STACK,
     clean_name = (name or "").strip()
     if not clean_name:
         raise ScaffoldError("пустое имя проекта: передай --name или назови каталог назначения")
+    extra = dict(context or {})
+    for key in extra:
+        if not isinstance(key, str) or not CONTEXT_KEY_RE.fullmatch(key):
+            raise ScaffoldError(
+                f"недопустимый ключ контекста {key!r}: ожидается ^[a-z][a-z0-9_]*$")
     files = template_files(stack)
     _check_destination(project)
+    rendered: list[tuple[Path, str]] = []
+    for relative in files:
+        text = _render_template(
+            _normalize((root / relative).read_text(encoding="utf-8")), clean_name, extra)
+        leftover = text.find("{{")
+        if leftover != -1:
+            end = text.find("}}", leftover)
+            fragment = text[leftover:end + 2] if end != -1 else text[leftover:leftover + 40]
+            raise ScaffoldError(
+                f"в файле {relative.as_posix()} остался плейсхолдер: {fragment}")
+        rendered.append((relative, text))
     if dry_run:
         return [relative.as_posix() for relative in files]
 
     project.mkdir(parents=True, exist_ok=True)
     written: list[str] = []
-    for relative in files:
+    for relative, text in rendered:
         target = project / relative
         target.parent.mkdir(parents=True, exist_ok=True)
-        text = _normalize((root / relative).read_text(encoding="utf-8"))
-        target.write_text(text.replace(PLACEHOLDER, clean_name), encoding="utf-8", newline="\n")
+        target.write_text(text, encoding="utf-8", newline="\n")
         written.append(relative.as_posix())
     _compile_written(project, files)
     return sorted(written)
