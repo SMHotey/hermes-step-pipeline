@@ -34,7 +34,7 @@ REL_TOKENS = ("sponsored", "nofollow", "noopener")
 
 def _is_http_url(value: str) -> bool:
     """Проверить, что строка — абсолютный http/https URL (без сети)."""
-    if not isinstance(value, str) or not value.strip():
+    if not isinstance(value, str) or not value.strip() or any(ch.isspace() for ch in value):
         return False
     try:
         parsed = urlparse(value)
@@ -63,28 +63,37 @@ def _validate_entries(entries: list) -> list[tuple[str, str]]:
             findings.append(("схема", f"запись #{index} не объект"))
             continue
         entry_id = entry.get("id")
-        has_id = isinstance(entry_id, str) and bool(entry_id)
+        has_id = isinstance(entry_id, str) and bool(entry_id.strip())
         label = f"запись {entry_id}" if has_id else f"запись #{index}"
         for field in STRING_FIELDS:
             if field not in entry:
                 findings.append(("схема", f"{label}: нет поля {field}"))
             elif not isinstance(entry[field], str):
                 findings.append(("схема", f"{label}: поле {field} должно быть строкой"))
-        if has_id:
-            if not ID_RE.match(entry_id):
-                findings.append(("схема", f"{label}: неверный id {entry_id}"))
-            if entry_id in seen:
-                findings.append(("схема", f"{label}: повтор id {entry_id}"))
-            seen.add(entry_id)
+        if isinstance(entry_id, str):
+            if not entry_id.strip():
+                findings.append(("схема", f"{label}: пустой id"))
+            else:
+                if not ID_RE.match(entry_id):
+                    findings.append(("схема", f"{label}: неверный id {entry_id}"))
+                if entry_id in seen:
+                    findings.append(("схема", f"{label}: повтор id {entry_id}"))
+                seen.add(entry_id)
         status = entry.get("status")
         if isinstance(status, str) and status not in STATUSES:
             findings.append(("схема", f"{label}: недопустимый status {status}"))
         checked = entry.get("checked_at")
-        if isinstance(checked, str) and checked and not _valid_date(checked):
-            findings.append(("схема", f"{label}: checked_at не дата YYYY-MM-DD: {checked}"))
+        if isinstance(checked, str):
+            if not checked.strip():
+                findings.append(("схема", f"{label}: пустой checked_at"))
+            elif not _valid_date(checked):
+                findings.append(("схема", f"{label}: checked_at не дата YYYY-MM-DD: {checked}"))
         site = entry.get("site")
-        if isinstance(site, str) and site and not _is_http_url(site):
-            findings.append(("схема", f"{label}: site не http/https: {site}"))
+        if isinstance(site, str):
+            if not site.strip():
+                findings.append(("схема", f"{label}: пустой site"))
+            elif not _is_http_url(site):
+                findings.append(("схема", f"{label}: site не http/https: {site}"))
         terms = entry.get("terms_url")
         if isinstance(terms, str) and terms and not _is_http_url(terms):
             findings.append(("схема", f"{label}: terms_url не http/https: {terms}"))

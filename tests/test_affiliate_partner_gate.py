@@ -415,6 +415,50 @@ def test_schema_duplicate_id_gate_fails(tmp_path: Path, monkeypatch, capsys) -> 
     assert "повтор id ozon" in gate.stdout
 
 
+def test_schema_empty_id_gate_fails(tmp_path: Path, monkeypatch, capsys) -> None:
+    project = _linked_built(tmp_path, monkeypatch, capsys)
+    entries = _partners(project)
+    entries[0]["id"] = ""
+    _save_partners(project, entries)
+    gate = _gate(project)
+    assert gate.returncode == 1
+    lines = _lines_with(gate, ": схема:")
+    assert any("пустой id" in line for line in lines), gate.stdout
+
+
+def test_schema_empty_checked_at_gate_fails(tmp_path: Path, monkeypatch, capsys) -> None:
+    project = _linked_built(tmp_path, monkeypatch, capsys)
+    entries = _partners(project)
+    entries[0]["checked_at"] = ""
+    _save_partners(project, entries)
+    gate = _gate(project)
+    assert gate.returncode == 1
+    lines = _lines_with(gate, ": схема:")
+    assert any("ozon" in line and "checked_at" in line for line in lines), gate.stdout
+
+
+def test_schema_empty_site_gate_fails(tmp_path: Path, monkeypatch, capsys) -> None:
+    project = _linked_built(tmp_path, monkeypatch, capsys)
+    entries = _partners(project)
+    entries[0]["site"] = ""
+    _save_partners(project, entries)
+    gate = _gate(project)
+    assert gate.returncode == 1
+    lines = _lines_with(gate, ": схема:")
+    assert any("ozon" in line and "site" in line for line in lines), gate.stdout
+
+
+def test_schema_site_with_space_gate_fails(tmp_path: Path, monkeypatch, capsys) -> None:
+    project = _linked_built(tmp_path, monkeypatch, capsys)
+    entries = _partners(project)
+    entries[0]["site"] = "https://example.ru/ a"
+    _save_partners(project, entries)
+    gate = _gate(project)
+    assert gate.returncode == 1
+    lines = _lines_with(gate, ": схема:")
+    assert any("site не http/https" in line for line in lines), gate.stdout
+
+
 def test_broken_json_gate_fails(tmp_path: Path, monkeypatch, capsys) -> None:
     project = _project(tmp_path, monkeypatch, capsys)
     (project / "data" / "partners.json").write_text("{не json", encoding="utf-8")
