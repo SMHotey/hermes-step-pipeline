@@ -220,7 +220,7 @@ def generate(project: Path | str, name: str, partners: list[str], url: str,
 
     index_lines = [
         "---",
-        f"title: {clean_name}",
+        f"title: {clean_name} — обзоры партнёрских программ",
         f"description: {description}",
         f"updated: {updated}",
         "---",
@@ -247,7 +247,7 @@ def generate(project: Path | str, name: str, partners: list[str], url: str,
         "content/index.md": index_text,
     }
     for entry in entries:
-        generated[f"content/programy/{entry['id']}.md"] = _program_page(page_template, {
+        page_text = _program_page(page_template, {
             "id": entry["id"],
             "name": entry["name"],
             "program": entry["program"],
@@ -257,6 +257,9 @@ def generate(project: Path | str, name: str, partners: list[str], url: str,
             "checked_at": entry["checked_at"],
             "disclosure": entry["disclosure"],
         })
+        page_text = page_text.replace(
+            "description: ", f"description: {entry['name']}: ", 1)
+        generated[f"content/programy/{entry['id']}.md"] = page_text
 
     context = {"name": clean_name, "url": url, "email": email, "owner": operator}
     template_paths = scaffold_mod.scaffold(

@@ -113,10 +113,10 @@ def test_ready_cli_generates_project_from_empty_dir(tmp_path: Path, monkeypatch,
     code = cli.run(_parse(["start", "--scaffold", str(target), *BASE]))
     captured = capsys.readouterr()
     assert code == 0, captured.err
-    assert "Каркас seo-affiliate: 23 файлов" in captured.out
+    assert "Каркас seo-affiliate: 27 файлов" in captured.out
     assert "Traceback" not in captured.err
     files = [item for item in target.rglob("*") if item.is_file()]
-    assert len(files) == 23
+    assert len(files) == 27
     site = json.loads((target / "site.json").read_text(encoding="utf-8"))
     assert site["name"] == "Гид"
     assert site["url"] == "https://example.ru"
@@ -456,7 +456,7 @@ def test_sitegen_errors(tmp_path: Path, monkeypatch, capsys) -> None:
     project = _generate(tmp_path, monkeypatch, capsys)
     index = project / "content" / "index.md"
     original = index.read_text(encoding="utf-8")
-    index.write_text(original.replace("title: Гид\n", ""), encoding="utf-8")
+    index.write_text(original.replace("title: Гид — обзоры партнёрских программ\n", ""), encoding="utf-8")
     result = _sub([sys.executable, "-m", "sitegen", "--out", "dist"], project)
     assert result.returncode == 1
     assert "index.md" in result.stderr

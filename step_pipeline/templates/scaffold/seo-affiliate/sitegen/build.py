@@ -2,13 +2,15 @@
 """Сборка статического сайта: front matter, маршруты, авто-страницы и чистый вывод.
 
 Читает `site.json`, `data/nav.json`, `data/partners.json`, `content/**/*.md` и `static/**`,
-рендерит HTML через шаблоны `sitegen/templates/` (`string.Template`, плейсхолдеры `$имя`)
-и копирует `static/` в `dist/static/`. Сеть не используется.
+рендерит HTML через шаблоны `sitegen/templates/` (`string.Template`, плейсхолдеры `$имя`),
+пишет SEO-файлы `sitemap.xml`, `robots.txt`, `feed.xml` и копирует `static/` в
+`dist/static/`. Сеть не используется.
 """
 from __future__ import annotations
 
 import html
 import json
+import re
 import shutil
 from pathlib import Path
 from string import Template
@@ -16,9 +18,11 @@ from typing import Any
 
 try:
     from . import partner_links
+    from . import seo
     from .markdown import render_markdown
 except ImportError:  # pragma: no cover - запуск файлом
     import partner_links  # type: ignore
+    import seo  # type: ignore
     from markdown import render_markdown  # type: ignore
 
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
@@ -114,14 +118,37 @@ def _link_list(items: list[tuple[str, str]], empty_text: str) -> str:
     return f"<ul>{rows}</ul>"
 
 
+def _site_url_problem(value: Any) -> str:
+    """Проверить `url` из `site.json`: http/https, есть домен, нет завершающего `/`."""
+    if not isinstance(value, str) or not value.strip():
+        return "url не задан"
+    if any(ch.isspace() for ch in value):
+        return "url содержит пробельные символы"
+    lowered = value.lower()
+    if lowered.startswith("https://"):
+        rest = value[8:]
+    elif lowered.startswith("http://"):
+        rest = value[7:]
+    else:
+        return "url должен начинаться с http:// или https://"
+    if value.endswith("/"):
+        return "url без завершающего /"
+    host = re.split(r"[/?#]", rest, maxsplit=1)[0]
+    if not host:
+        return "url без домена"
+    return ""
+
+
 def _render_base(templates: dict[str, str], *, lang: str, site_name: str, title: str,
-                 description: str, robots: str, nav_html: str, body: str) -> str:
+                 description: str, seo_html: str, metrika_html: str,
+                 nav_html: str, body: str) -> str:
     return _render(templates["base.html"], {
         "lang": html.escape(lang, quote=True),
         "site_name": html.escape(site_name),
         "title": html.escape(title),
         "description": html.escape(description, quote=True),
-        "robots": robots,
+        "seo": seo_html,
+        "metrika": metrika_html,
         "nav": nav_html,
         "body": body,
     })
@@ -148,9 +175,11 @@ def build(root: Path | str, out: Path | str) -> dict[str, int]:
     site = _json_file(site_path)
     if not isinstance(site, dict):
         raise BuildError(f"{site_path}: ожидается JSON-объект")
+    url_problem = _site_url_problem(site.get("url"))
+    if url_problem:
+        raise BuildError(f"{site_path}: url: {url_problem}")
     site_name = str(site.get("name") or "")
     lang = str(site.get("lang") or "ru")
-    site_description = str(site.get("description") or "")
 
     nav: list[dict] = []
     nav_path = root_path / "data" / "nav.json"
@@ -194,24 +223,36 @@ def build(root: Path | str, out: Path | str) -> dict[str, int]:
             })
 
     pages: dict[str, str] = {}
+    metrika_html = seo.metrika_html(site)
     for doc in docs:
         partial = {"page": "page.html", "article": "article.html",
                    "program": "program.html"}[doc["kind"]]
+        source = doc["source"].relative_to(root_path).as_posix()
         try:
             content_html = partner_links.apply(render_markdown(doc["body"]), partners)
         except partner_links.PartnerError as exc:
-            source = doc["source"].relative_to(root_path).as_posix()
             raise BuildError(f"{source}: {exc}") from exc
         inner = _render(templates[partial], {
             "title": html.escape(doc["title"]),
             "updated": html.escape(str(doc["updated"])),
             "content": content_html,
         })
+        try:
+            seo_html = seo.head_html(site, {
+                "route": doc["route"],
+                "title": doc["title"],
+                "description": doc["description"],
+                "updated": doc["updated"],
+                "noindex": doc["noindex"],
+                "faq": seo.faq_from_markdown(doc["body"]),
+                "items": [],
+            })
+        except seo.SeoError as exc:
+            raise BuildError(f"{source}: {exc}") from exc
         pages[doc["output"]] = _render_base(
             templates, lang=lang, site_name=site_name, title=doc["title"],
             description=str(doc["description"]),
-            robots='<meta name="robots" content="noindex">' if doc["noindex"] else "",
-            nav_html=nav_html, body=inner)
+            seo_html=seo_html, metrika_html=metrika_html, nav_html=nav_html, body=inner)
 
     program_docs = sorted((d for d in docs if d["kind"] == "program"),
                           key=lambda d: d["route"])
@@ -226,25 +267,66 @@ def build(root: Path | str, out: Path | str) -> dict[str, int]:
     article_links = [(d["route"], d["title"]) for d in article_docs]
 
     auto_pages = (
-        ("programy/index.html", "Партнёрские программы",
-         _link_list(program_links, "Программ пока нет.")),
-        ("stati/index.html", "Статьи",
-         _link_list(article_links, "Статей пока нет.")),
+        ("programy", program_links, "Программ пока нет."),
+        ("stati", article_links, "Статей пока нет."),
     )
-    for output, title, content in auto_pages:
+    sitemap_entries: list[dict[str, str]] = []
+    for doc in docs:
+        if not doc["noindex"]:
+            sitemap_entries.append({"loc": seo.canonical_url(site, doc["route"]),
+                                    "lastmod": doc["updated"]})
+    for kind, links, empty_text in auto_pages:
+        output = f"{kind}/index.html"
         if output in pages:
             continue
+        route = f"/{kind}/"
+        try:
+            defaults = seo.page_defaults(kind)
+        except seo.SeoError as exc:
+            raise BuildError(f"{site_path}: {exc}") from exc
+        title = defaults["title"]
+        description = defaults["description"]
+        items = [{"url": href, "name": link_title} for href, link_title in links]
+        content = _link_list(links, empty_text)
         inner = _render(templates["page.html"], {
             "title": html.escape(title), "updated": "", "content": content})
+        try:
+            seo_html = seo.head_html(site, {
+                "route": route, "title": title, "description": description,
+                "updated": "", "noindex": False, "faq": [], "items": items,
+            })
+        except seo.SeoError as exc:
+            raise BuildError(f"{site_path}: {exc}") from exc
         pages[output] = _render_base(
             templates, lang=lang, site_name=site_name, title=title,
-            description=site_description, robots="", nav_html=nav_html, body=inner)
+            description=description, seo_html=seo_html, metrika_html=metrika_html,
+            nav_html=nav_html, body=inner)
+        sitemap_entries.append({"loc": seo.canonical_url(site, route)})
 
-    not_found_inner = _render(templates["404.html"], {"title": "Страница не найдена"})
+    try:
+        not_found = seo.page_defaults("404")
+        not_found_seo = seo.head_html(site, {
+            "route": "/404.html", "title": not_found["title"],
+            "description": not_found["description"], "updated": "",
+            "noindex": True, "faq": [], "items": [],
+        })
+    except seo.SeoError as exc:
+        raise BuildError(f"{site_path}: {exc}") from exc
+    not_found_inner = _render(templates["404.html"], {"title": not_found["title"]})
     pages["404.html"] = _render_base(
-        templates, lang=lang, site_name=site_name, title="Страница не найдена",
-        description="", robots='<meta name="robots" content="noindex">',
-        nav_html=nav_html, body=not_found_inner)
+        templates, lang=lang, site_name=site_name, title=not_found["title"],
+        description=not_found["description"], seo_html=not_found_seo,
+        metrika_html=metrika_html, nav_html=nav_html, body=not_found_inner)
+
+    feed_articles = [
+        {"title": doc["title"], "url": seo.canonical_url(site, doc["route"]),
+         "updated": doc["updated"], "description": doc["description"]}
+        for doc in docs if doc["kind"] == "article" and not doc["noindex"]]
+    extra_files = {
+        "sitemap.xml": seo.sitemap_xml(site, sitemap_entries),
+        "robots.txt": seo.robots_txt(site),
+        "feed.xml": seo.feed_xml(site, feed_articles),
+    }
 
     if out_path.exists() and not out_path.is_dir():
         raise BuildError(f"каталог вывода — файл, а не каталог: {out_path}")
@@ -252,7 +334,7 @@ def build(root: Path | str, out: Path | str) -> dict[str, int]:
     if out_path.exists():
         shutil.rmtree(out_path)
     out_path.mkdir(parents=True, exist_ok=True)
-    for output, text in pages.items():
+    for output, text in {**pages, **extra_files}.items():
         target = out_path / output
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(text, encoding="utf-8", newline="\n")
