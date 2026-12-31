@@ -113,10 +113,10 @@ def test_ready_cli_generates_project_from_empty_dir(tmp_path: Path, monkeypatch,
     code = cli.run(_parse(["start", "--scaffold", str(target), *BASE]))
     captured = capsys.readouterr()
     assert code == 0, captured.err
-    assert "Каркас seo-affiliate: 27 файлов" in captured.out
+    assert "Каркас seo-affiliate: 41 файлов" in captured.out
     assert "Traceback" not in captured.err
     files = [item for item in target.rglob("*") if item.is_file()]
-    assert len(files) == 27
+    assert len(files) == 41
     site = json.loads((target / "site.json").read_text(encoding="utf-8"))
     assert site["name"] == "Гид"
     assert site["url"] == "https://example.ru"
@@ -508,7 +508,7 @@ def test_routes_and_clean_rebuild(tmp_path: Path, monkeypatch, capsys) -> None:
     project = _generate(tmp_path, monkeypatch, capsys)
     (project / "content" / "o-proekte.md").write_text(
         "---\ntitle: О проекте\nupdated: 2026-12-26\n---\n\nТекст.\n", encoding="utf-8")
-    (project / "content" / "stati").mkdir()
+    (project / "content" / "stati").mkdir(exist_ok=True)
     (project / "content" / "stati" / "kak.md").write_text(
         "---\ntitle: Как выбрать\nupdated: 2026-12-27\n---\n\nТекст.\n", encoding="utf-8")
     (project / "content" / "chernovik.md").write_text(

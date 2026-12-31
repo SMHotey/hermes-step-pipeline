@@ -163,13 +163,13 @@ def test_ready_project_passes_both_gates(tmp_path: Path, monkeypatch,
                                          capsys) -> None:
     project = _project(tmp_path, monkeypatch, capsys)
     result = _build(project)
-    assert "Собрано страниц: 6" in result.stdout
+    assert "Собрано страниц: 13" in result.stdout
 
     audit = _assert_ok(_audit(project))
-    assert audit == ("seo_audit: ok — страниц: 6, индексируемых: 5, "
-                     "карточек Article: 2, FAQPage: 0")
+    assert audit == ("seo_audit: ok — страниц: 13, индексируемых: 12, "
+                     "карточек Article: 3, FAQPage: 3")
     links = _assert_ok(_links(project))
-    assert links.startswith("check_links: ok — страниц: 6, ссылок: ")
+    assert links.startswith("check_links: ok — страниц: 13, ссылок: ")
     assert links.endswith(", сирот: 0")
     match = re.search(r"ссылок: (\d+)", links)
     assert match is not None, links
@@ -191,10 +191,17 @@ def test_ready_project_passes_both_gates(tmp_path: Path, monkeypatch,
     locs = re.findall(r"<loc>([^<]+)</loc>", sitemap)
     assert locs == [
         SITE_URL + "/",
+        SITE_URL + "/kak-my-proveryaem/",
+        SITE_URL + "/kontakty/",
+        SITE_URL + "/o-proekte/",
+        SITE_URL + "/politika-konfidencialnosti/",
         SITE_URL + "/programy/",
         SITE_URL + "/programy/aviasales/",
         SITE_URL + "/programy/ozon/",
+        SITE_URL + "/reklama-i-partnerskie-ssylki/",
+        SITE_URL + "/soglasie-na-obrabotku/",
         SITE_URL + "/stati/",
+        SITE_URL + "/stati/kak-vybrat-partnerskuyu-programmu/",
     ]
     assert "404.html" not in sitemap
     assert "<lastmod>2026-12-26</lastmod>" in sitemap
@@ -386,7 +393,7 @@ def test_page_missing_from_sitemap(tmp_path: Path, monkeypatch, capsys) -> None:
     sitemap_path = project / "dist" / "sitemap.xml"
     text = re.sub(r"\s*<url>\s*<loc>https://example\.ru/stati/kak-vybrat/</loc>.*?</url>",
                   "", sitemap_path.read_text(encoding="utf-8"), flags=re.S)
-    assert "kak-vybrat" not in text
+    assert "/stati/kak-vybrat/\x3c/loc\x3e" not in text
     sitemap_path.write_text(text, encoding="utf-8")
     rows = _findings(_audit(project))
     _assert_format(project, rows, AUDIT_RULES)
@@ -440,8 +447,8 @@ def test_article_with_faq_passes_both_gates(tmp_path: Path, monkeypatch,
                                             capsys) -> None:
     project = _stand(tmp_path, monkeypatch, capsys)
     audit = _assert_ok(_audit(project))
-    assert audit == ("seo_audit: ok — страниц: 7, индексируемых: 6, "
-                     "карточек Article: 3, FAQPage: 1")
+    assert audit == ("seo_audit: ok — страниц: 14, индексируемых: 13, "
+                     "карточек Article: 4, FAQPage: 4")
     _assert_ok(_links(project))
 
     page = (project / "dist" / "stati" / "kak-vybrat" / "index.html").read_text(
@@ -463,10 +470,15 @@ def test_article_with_faq_passes_both_gates(tmp_path: Path, monkeypatch,
     feed = (project / "dist" / "feed.xml").read_text(encoding="utf-8")
     root = ET.fromstring(feed)
     items = root.findall("channel/item")
-    assert len(items) == 1
-    assert items[0].findtext("guid") == "https://example.ru/stati/kak-vybrat/"
-    assert items[0].findtext("link") == "https://example.ru/stati/kak-vybrat/"
-    assert items[0].findtext("pubDate") == "Sun, 27 Dec 2026 00:00:00 +0000"
+    assert len(items) == 2
+    assert items[0].findtext("guid") == \
+        "https://example.ru/stati/kak-vybrat-partnerskuyu-programmu/"
+    assert items[0].findtext("link") == \
+        "https://example.ru/stati/kak-vybrat-partnerskuyu-programmu/"
+    assert items[0].findtext("pubDate") == "Wed, 30 Dec 2026 00:00:00 +0000"
+    assert items[1].findtext("guid") == "https://example.ru/stati/kak-vybrat/"
+    assert items[1].findtext("link") == "https://example.ru/stati/kak-vybrat/"
+    assert items[1].findtext("pubDate") == "Sun, 27 Dec 2026 00:00:00 +0000"
 
 
 def test_feed_order_newer_article_first(tmp_path: Path, monkeypatch,
@@ -479,6 +491,7 @@ def test_feed_order_newer_article_first(tmp_path: Path, monkeypatch,
     root = ET.fromstring((project / "dist" / "feed.xml").read_text(encoding="utf-8"))
     links = [item.findtext("link") for item in root.findall("channel/item")]
     assert links == [
+        "https://example.ru/stati/kak-vybrat-partnerskuyu-programmu/",
         "https://example.ru/stati/kak-vybrat/",
         "https://example.ru/stati/vtoraya/",
     ]

@@ -16,3 +16,10 @@ jobs:
         run: python -m unittest discover -s tests -v
       - name: Сборка сайта
         run: python -m sitegen --out dist
+      - name: Гейты
+        run: |
+          python scripts/seo_audit.py
+          python scripts/check_links.py
+          python scripts/check_partner.py
+          python scripts/check_content.py
+          python scripts/check_legal.py

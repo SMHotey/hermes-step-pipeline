@@ -2,9 +2,10 @@
 """Генератор SEO-проекта под партнёрские программы (план 28, шаг S2).
 
 Поверх шаблона каркаса `seo-affiliate` пишет файлы, зависящие от партнёров и
-контекста владельца: `site.json`, `data/partners.json`, `data/nav.json`,
-`content/index.md` и страницу каждой выбранной программы по шаблону
-`templates/affiliate/program-page.md`. Сеть не используется: записи каталога
+контекста владельца: `site.json`, `data/partners.json`, `data/nav.json` и страницу
+каждой выбранной программы по шаблону `templates/affiliate/program-page.md`.
+Главная страница приходит из контент-кита шаблона; её тексты получают значения
+контекста (`description`, `updated`, `programs_list`). Сеть не используется: записи каталога
 берутся из `step_pipeline/partners.json` и пользовательского каталога каталога S1.
 """
 from __future__ import annotations
@@ -218,25 +219,6 @@ def generate(project: Path | str, name: str, partners: list[str], url: str,
     for entry in entries:
         nav.append({"title": entry["name"], "url": f"/programy/{entry['id']}/"})
 
-    index_lines = [
-        "---",
-        f"title: {clean_name} — обзоры партнёрских программ",
-        f"description: {description}",
-        f"updated: {updated}",
-        "---",
-        "",
-        "## О проекте",
-        "",
-        (f"{clean_name} — обзоры партнёрских программ: условия, дата проверки и "
-         "раскрытие рекламы."),
-        "",
-        "## Программы",
-        "",
-    ]
-    for entry in entries:
-        index_lines.append(f"- [{entry['name']}](/programy/{entry['id']}/)")
-    index_text = "\n".join(index_lines) + "\n"
-
     page_template = (TEMPLATES_DIR / PROGRAM_PAGE_TEMPLATE).read_text(encoding="utf-8")
     page_template = page_template.replace("\r\n", "\n").replace("\r", "\n")
 
@@ -244,7 +226,6 @@ def generate(project: Path | str, name: str, partners: list[str], url: str,
         "site.json": _json_text(site_data),
         "data/partners.json": _json_text(entries),
         "data/nav.json": _json_text(nav),
-        "content/index.md": index_text,
     }
     for entry in entries:
         page_text = _program_page(page_template, {
@@ -261,7 +242,11 @@ def generate(project: Path | str, name: str, partners: list[str], url: str,
             "description: ", f"description: {entry['name']}: ", 1)
         generated[f"content/programy/{entry['id']}.md"] = page_text
 
-    context = {"name": clean_name, "url": url, "email": email, "owner": operator}
+    programs_list = "\n".join(
+        f"- [{entry['name']}](/programy/{entry['id']}/)" for entry in entries)
+    context = {"name": clean_name, "url": url, "email": email, "owner": operator,
+               "description": description, "updated": updated,
+               "programs_list": programs_list}
     template_paths = scaffold_mod.scaffold(
         project, clean_name, stack=STACK, dry_run=dry_run, context=context)
     if not dry_run:
