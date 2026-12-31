@@ -85,9 +85,15 @@ step_pipeline/
   plan_mode.py       режим планировщика: состояние проекта
   prompt_section.py  секция системного промта + хук pre_tool_call
   tools.py           три инструмента агента
+  partners.py        каталог партнёрских программ: схема, загрузка встроенного и пользовательского файла
+  partners.json      встроенный каталог: четыре стартовые карточки
+  scaffold.py        каркас проекта: стеки `python-web` и `seo-affiliate`
+  affiliate.py       генератор SEO-проекта стека `seo-affiliate`
+  brief.py           бриф проекта и его разбор (стек `seo-affiliate` — тоже)
   engine/            движок, копируемый в проект
   roles/             скиллы ролей (копируются в .hermes/skills/)
-  templates/         образцы плана, постановки, pipeline.json
+  templates/         образцы плана, постановки, pipeline.json, BRIEF.md;
+                     scaffold/ — `python-web` и `seo-affiliate`; affiliate/ — program-page.md
 tests/               тесты плагина; tests/engine/ — движок отдельным слоем
 docs/                контекст, формат плана, планы, ревью, разведка, ADR
 ```

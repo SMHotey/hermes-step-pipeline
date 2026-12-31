@@ -137,3 +137,109 @@ def test_scaffold_template_has_no_caches_in_index():
     for path in template.rglob("*"):
         assert not (set(path.parts) & worktree_bad), f"кэш в рабочем дереве шаблона: {path}"
         assert not path.name.endswith(".pyc"), f"байткод в рабочем дереве шаблона: {path}"
+
+
+def test_readme_documents_affiliate_flow():
+    """README описывает путь владельца: каталог, проект `seo-affiliate`, сборка, пять гейтов."""
+    heading = "## Проекты под реферальные партнёрские программы"
+    lines = read(README).splitlines()
+    start = None
+    for index, line in enumerate(lines):
+        if line.strip() == heading:
+            start = index
+            break
+    assert start is not None, f"в README нет раздела «{heading}»"
+    end = len(lines)
+    for index in range(start + 1, len(lines)):
+        if lines[index].startswith("## "):
+            end = index
+            break
+    section = "\n".join(lines[start:end])
+    assert section.strip(), "раздел README пуст"
+    required = (
+        "hermes pipeline partners list",
+        "hermes pipeline partners add",
+        "hermes pipeline partners check",
+        "--stack seo-affiliate",
+        "python -m sitegen --out dist",
+        "scripts/seo_audit.py",
+        "scripts/check_links.py",
+        "scripts/check_partner.py",
+        "scripts/check_content.py",
+        "scripts/check_legal.py",
+        "docs/DEPLOY.md",
+        "### Ограничения",
+    )
+    for needle in required:
+        assert needle in section, f"в разделе README нет «{needle}»"
+    assert "step-pipeline" not in section, "в разделе README дефисное имя плагина"
+    assert "partners show" in section and "partners remove" in section
+    assert "--referral-link" in section and "--dry-run" in section and "--owner" in section
+    assert "docs/BRIEF.md" in section
+
+
+def test_affiliate_templates_have_no_caches():
+    """Д4: в индексе и дереве шаблонов `seo-affiliate` и `affiliate` нет кэшей и байткода.
+
+    `.ruff_cache` проверяется только по индексу git: его создаёт `ruff check .` в
+    каталоге шаблона со своим `pyproject.toml`, и в индекс он не попадает.
+    """
+    git = shutil.which("git")
+    if not git:
+        pytest.skip("git недоступен")
+    index_bad = {"__pycache__", ".ruff_cache", ".pytest_cache"}
+    worktree_bad = {"__pycache__", ".pytest_cache"}
+    for relative in ("step_pipeline/templates/scaffold/seo-affiliate",
+                     "step_pipeline/templates/affiliate"):
+        proc = subprocess.run(
+            [git, "-C", str(REPO), "ls-files", "--", relative],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        assert proc.returncode == 0, proc.stderr
+        tracked = [line for line in proc.stdout.splitlines() if line.strip()]
+        assert tracked, f"в индексе git нет файлов {relative}"
+        for path in tracked:
+            assert not (set(Path(path).parts) & index_bad), f"кэш в индексе шаблона: {path}"
+            assert not path.endswith(".pyc"), f"байткод в индексе шаблона: {path}"
+        for path in (REPO / relative).rglob("*"):
+            assert not (set(path.parts) & worktree_bad), f"кэш в дереве шаблона: {path}"
+            assert not path.name.endswith(".pyc"), f"байткод в дереве шаблона: {path}"
+
+
+def test_templates_use_only_known_placeholders():
+    """Д5: плейсхолдеры `{{…}}` шаблонов входят в известный словарь, голых скобок нет."""
+    pattern = re.compile(r"\{\{([^{}]*)\}\}")
+    page = read(PLUGIN / "templates" / "affiliate" / "program-page.md")
+    page_names = set(pattern.findall(page))
+    assert page_names == {"id", "name", "program", "category", "site", "status",
+                          "checked_at", "disclosure"}
+    allowed = {"name", "url", "email", "owner", "description", "updated", "programs_list"}
+    required = {"name", "description", "updated", "programs_list", "owner", "email"}
+    directory = PLUGIN / "templates" / "scaffold" / "seo-affiliate"
+    names: set[str] = set()
+    read_files = 0
+    for path in sorted(directory.rglob("*")):
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8")
+        read_files += 1
+        found = pattern.findall(text)
+        names.update(found)
+        assert text.count("{{") == len(found), f"голая скобка {{{{ в {path}"
+        assert text.count("}}") == len(found), f"голая скобка }}}} в {path}"
+    assert read_files > 0, "шаблоны seo-affiliate не прочитаны"
+    assert names <= allowed, f"неизвестные плейсхолдеры: {sorted(names - allowed)}"
+    assert required <= names, f"нет обязательных плейсхолдеров: {sorted(required - names)}"
+
+
+def test_docs_mention_affiliate_modules():
+    """Д6: документы называют модули и данные плана 28."""
+    architecture = read(REPO / "docs" / "ARCHITECTURE.md")
+    for needle in ("partners.py", "affiliate.py", "partners.json", "seo-affiliate"):
+        assert needle in architecture, f"в ARCHITECTURE.md нет «{needle}»"
+    context = read(REPO / "docs" / "CONTEXT.md")
+    for needle in ("seo-affiliate", "partners"):
+        assert needle in context, f"в CONTEXT.md нет «{needle}»"
+    changelog = read(REPO / "CHANGELOG.md")
+    assert any(line.startswith("## 0.70.0") for line in changelog.splitlines()), \
+        "в CHANGELOG.md нет раздела 0.70.0"

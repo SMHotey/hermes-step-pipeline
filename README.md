@@ -274,6 +274,84 @@ hermes pipeline setup --upgrade
 
 ---
 
+## Проекты под реферальные партнёрские программы
+
+Плагин умеет собрать сайт-каталог под реферальные программы партнёрок: каркас проекта,
+страницы программ, сборку статического сайта и пять машинных гейтов. Сеть при генерации,
+сборке и проверках не используется.
+
+### Каталог партнёрских программ
+
+Встроенный каталог — `step_pipeline/partners.json` (четыре стартовые карточки: `ozon`,
+`yandex-market`, `aviasales`, `ostrovok`, у всех статус `no_data`). Каталог правится
+командами, руками файл трогать не нужно:
+
+```bash
+hermes pipeline partners list                 # таблица записей
+hermes pipeline partners list --json          # то же машинно
+hermes pipeline partners show ozon            # одна запись
+hermes pipeline partners check                # схема каталога, код 1 при ошибке
+hermes pipeline partners add partner.json     # добавить запись из JSON-файла
+hermes pipeline partners remove ozon          # удалить запись
+```
+
+### Готовый проект одной командой
+
+```bash
+hermes pipeline start --scaffold ~/sites/gid \
+  --stack seo-affiliate \
+  --partner ozon,aviasales \
+  --url https://example.ru \
+  --email owner@example.ru \
+  --name "Гид по программам"
+```
+
+Ключ `--stack` выбирает стек каркаса: `python-web` (веб-приложение) или `seo-affiliate`
+(SEO-сайт под партнёрские программы). `--name` — имя проекта, `--owner` необязателен: при
+пустом оператор в юридических текстах равен имени проекта. Ключ
+`--referral-link ID=URL` (повторяемый) заводит активную партнёрскую ссылку; без него запись
+остаётся `no_data`. `--dry-run` печатает список файлов и ничего не пишет на диск.
+
+Проект получает `site.json`, `data/partners.json`, `content/` (страницы и статьи),
+`sitegen/` (генератор статики), `scripts/` (гейты), `docs/` (в том числе `docs/DEPLOY.md` и
+`docs/BRIEF.md` — бриф проекта), `tests/`. Бриф написан под штатный путь «бриф → план»:
+`hermes pipeline start --project ~/sites/gid` берёт готовый `docs/BRIEF.md` и составляет
+план работ по проекту.
+
+### Сборка и гейты
+
+Команды выполняются из корня созданного проекта:
+
+```bash
+python -m sitegen --out dist              # статический сайт в dist/
+python scripts/seo_audit.py               # SEO-вывод: canonical, robots, og, JSON-LD
+python scripts/check_links.py             # внутренние ссылки, сироты, битые href
+python scripts/check_partner.py           # партнёрские директивы, маркировка 38-ФЗ
+python scripts/check_content.py           # контент-кит: объём, FAQ, обязательные блоки
+python scripts/check_legal.py             # юридические страницы и маркеры раскрытия
+python -m unittest discover -s tests      # тесты самого проекта
+```
+
+Каждый гейт печатает итоговую строку вида `<имя>: ok — …` и выходит кодом 0; находки —
+код 1. Публикация — вручную по `docs/DEPLOY.md`.
+
+### Ограничения
+
+- Плагин не получает кабинеты партнёрок, реферальные ссылки и выплаты: ссылку владелец
+  берёт в кабинете программы и передаёт сам.
+- Без `--referral-link` проект зелёный: все записи каталога в статусе `no_data`.
+- С переданной ссылкой проект намеренно красный в `scripts/check_partner.py`, пока в
+  `data/partners.json` не вписаны `ad_marking.advertiser` и (при `erid_required`)
+  `ad_marking.erid`. После записи маркировки нужна пересборка
+  `python -m sitegen --out dist`: блок раскрытия `aside` запекается при сборке
+  (`sitegen/partner_links.py::_disclosure_text`), и только затем `scripts/check_partner.py`
+  зелёный. Маркировка 38-ФЗ не ослабляется ради зелёного теста.
+- Юридические тексты — шаблон, а не юридическая консультация.
+- Публикация — вручную по `docs/DEPLOY.md` (деплой, домен, HTTPS — на стороне владельца).
+- Сеть при генерации, сборке и проверках не используется.
+
+---
+
 ## Панель
 
 ```bash

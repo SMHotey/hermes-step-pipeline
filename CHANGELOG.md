@@ -3,6 +3,21 @@
 Формат: [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), версии — semver.
 Ломающее изменение поведения движка или формата `pipeline.json` — минимум минор.
 
+## 0.70.0 — не выпущено
+
+> Примечание: раздел описывает шаги S1–S7 плана 28 «Фабрика реферальных SEO-проектов»; выпуск 0.70.0 (версия в манифесте, тег, GitHub-релиз) и раскатка на проекты реестра — шаг S8.
+
+**Фабрика реферальных SEO-проектов: каталог партнёрских программ и CLI `partners`, второй стек каркаса `seo-affiliate` с генератором `affiliate.py` и сборкой `sitegen`, пять машинных гейтов проекта (`seo_audit`, `check_links`, `check_partner`, `check_content`, `check_legal`), контент-кит с юридическими шаблонами, бриф под `seo-affiliate`, демо-приёмка `tests/test_affiliate_e2e.py` и гигиена шаблонов.**
+
+- Каталог партнёрских программ: `step_pipeline/partners.py` (схема, загрузка встроенного и пользовательского файла, `CatalogError`), встроенный `step_pipeline/partners.json` (четыре стартовые карточки: `ozon`, `yandex-market`, `aviasales`, `ostrovok`, у всех статус `no_data`), команды `hermes pipeline partners list|show|check|add|remove` (`cli.py::cmd_partners`); сеть не используется.
+- Стек `seo-affiliate`: `scaffold.py` (второй стек каркаса, `STACKS`), `affiliate.py` (генератор проекта: `site.json`, `data/partners.json`, `data/nav.json`, страницы программ, `docs/BRIEF.md`), ключи CLI `--stack`, `--partner`, `--url`, `--email`, `--owner`, `--referral-link ID=URL`, `--dry-run`; шаблон `step_pipeline/templates/scaffold/seo-affiliate/` — `sitegen/`, `scripts/`, `content/`, `docs/`, `tests/`.
+- Партнёрские директивы и гейт `check_partner.py`: `rel="sponsored nofollow noopener"`, `target="_blank"`, видимый блок раскрытия `aside`, маркировка 38-ФЗ (`ad_marking.advertiser`, `ad_marking.erid`); активная ссылка без маркировки — код 1, после записи маркировки и пересборки `python -m sitegen --out dist` — зелёный; неактивная директива даёт `span` без `href`.
+- SEO-вывод и гейты `seo_audit.py` (canonical, robots, `og:*`, JSON-LD) и `check_links.py` (внутренние ссылки, сироты, битые `href`).
+- Контент-кит (страницы, статьи с FAQ, шаблон программы) и юридические страницы с гейтами `check_content.py` и `check_legal.py`.
+- Бриф под `seo-affiliate`: `brief.STACKS` включает `seo-affiliate`, `render_brief` печатает `Стек: seo-affiliate` и `Партнёрская программа: <id> — <name>`, генератор пишет `docs/BRIEF.md` (проходит `brief.validate_text`).
+- Демо-приёмка и гигиена (шаг S7): новый `tests/test_affiliate_e2e.py` (пять случаев, маркер `slow`: каталог, проект, сборка, пять гейтов, unittest проекта, бриф, `--dry-run`, красная и зелёная активная ссылка) и четыре новых теста `tests/test_manifest_hygiene.py` (раздел README, кэши/байткод шаблонов `seo-affiliate` и `affiliate`, допустимые плейсхолдеры `{{…}}`, упоминание модулей в документах).
+- Документация: `README.md` — раздел «Проекты под реферальные партнёрские программы»; `docs/CONTEXT.md` — §6, §7, §9; `docs/ARCHITECTURE.md` — дерево §2.1 (`partners.py`, `partners.json`, `affiliate.py`, `scaffold.py`, `brief.py`, `templates/`).
+
 ## 0.69.1 — 31.12.2026
 
 **Полная автономия: ключ `autonomy: true` в `pipeline.json` — страж сам принимает решения владельца и не останавливает конвейер: вопросы шага закрываются сразу, ручной допуск не держит, исчерпанные бюджеты кругов и owner-стопы заменяются решением по умолчанию («принять как есть» или ещё круг без потолка). Ручной `--stop` владельца и инцидентные стопы остаются; полная таблица решений — `docs/PLAN-FORMAT.md` §7b.**

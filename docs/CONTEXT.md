@@ -133,6 +133,17 @@ tests/               тесты плагина; tests/engine/ — тесты д�
 
 ## 6. Состояние на 2026-11-18
 
+- **План 28 «Фабрика реферальных SEO-проектов» (S1–S7), выпуск 0.70.0 — S8.** Каталог
+  партнёрских программ: `partners.py`, встроенный `partners.json` (четыре стартовые
+  карточки, у всех `no_data`) и CLI `hermes pipeline partners` (`list/show/check/add/remove`).
+  Второй стек каркаса `seo-affiliate` (`scaffold.py`) и генератор `affiliate.py`: пишет
+  `site.json`, `data/partners.json`, `data/nav.json`, страницы программ и `docs/BRIEF.md`.
+  Сборка статики `python -m sitegen --out dist`; пять гейтов проекта — `seo_audit`,
+  `check_links`, `check_partner`, `check_content`, `check_legal`; контент-кит и юридические
+  шаблоны; бриф под `seo-affiliate` (`brief.py`). Грабли: сеть не используется; по умолчанию
+  запись `no_data`; активная ссылка без `advertiser`/`erid` — красная в `check_partner.py`
+  (после записи маркировки — пересборка `sitegen`); проект без ссылок зелёный. Тесты —
+  `tests/test_partners.py`, `tests/test_scaffold_affiliate.py`, `tests/test_affiliate_e2e.py`.
 - Версия `0.69.1` (31.12.2026, решение владельца): полная автономия — ключ `autonomy: true`
   в `pipeline.json` позволяет стражу принимать решения владельца и не останавливать
   конвейер: вопросы шага и плана закрываются сразу (рекомендация → первый вариант →
@@ -380,6 +391,9 @@ hermes pipeline doctor  --project <путь>
 hermes pipeline setup --project ПУТЬ --telegram-token ТОКЕН --telegram-chat ЧАТ --yes --no-smoke   # включить канал уведомлений
 hermes kanban dispatch --max N   # предел доски (running + запуски тика), а не «сколько карточек запустить»; поверх предела: --max = текущее число живых плюс один
 python tools/panel_bench.py --root . --out docs/reports/2026-12-15_panel-baseline.json   # замер панели: «до» и «после» одной командой
+hermes pipeline partners list                     # каталог партнёрок: check, add, remove — там же
+hermes pipeline start --scaffold ПУТЬ --stack seo-affiliate --partner ozon --url https://example.ru --email owner@example.ru --name Гид
+python -m sitegen --out dist && python scripts/seo_audit.py && python scripts/check_links.py && python scripts/check_partner.py && python scripts/check_content.py && python scripts/check_legal.py   # из корня проекта seo-affiliate
 ```
 
 **Проверка адаптивности панели.** Сузьте окно до ≤ 600 px (400 px в инструментах разработчика): вкладки листаются по горизонтали и сворачиваются кнопкой «Разделы», таблицы показываются карточками с подписями столбцов (`data-label`), кнопки и поля не ниже 44 px, а при `prefers-reduced-motion: reduce` анимации отключены. В консоли ширина прокрутки документа (`document.documentElement.scrollWidth`) не должна превышать ширину окна (`window.innerWidth`). Отданная страница сверяется с git-блобом: `git show HEAD:step_pipeline/ui/index.html | sha256sum | cut -c1-12` равен `ui_sha` из `/api/health` (у установленной копии `$LOCALAPPDATA/hermes/plugins/step_pipeline/ui/index.html` тот же хеш). Файл рабочего дерева в CRLF-выкладке даёт другой хеш — панель отдаёт LF-копию, совпадающую с git-блобом.
@@ -1150,6 +1164,10 @@ python tools/panel_bench.py --root . --out docs/reports/2026-12-15_panel-baselin
 
 ## 9. Что осталось
 
+- **План 28 «Фабрика реферальных SEO-проектов» — S8.** Выпуск 0.70.0 (версия `plugin.yaml`,
+  тег, GitHub-релиз), раскатка движка на проекты реестра и полный прогон тестов — шаг S8.
+  Руками владельца: кабинеты партнёрок, реферальные ссылки, erid/ОРД, домен и хостинг,
+  Вебмастер/GSC, нишевые статьи (раздел плана «Что НЕ входит в план»).
 - **Полная автономия (`autonomy: true`, 0.69.1).** Ключ добавлен по решению владельца
   31.12.2026: страж сам принимает решения владельца и не останавливает конвейер (таблица
   решений по умолчанию — `docs/PLAN-FORMAT.md` §7b). Умолчание `false` — поведение прежнее.
