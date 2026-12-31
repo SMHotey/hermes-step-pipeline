@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
-"""Генератор SEO-проекта под партнёрские программы (план 28, шаг S2).
+"""Генератор SEO-проекта под партнёрские программы (план 28, шаг S2; бриф — шаг S6).
 
 Поверх шаблона каркаса `seo-affiliate` пишет файлы, зависящие от партнёров и
-контекста владельца: `site.json`, `data/partners.json`, `data/nav.json` и страницу
-каждой выбранной программы по шаблону `templates/affiliate/program-page.md`.
+контекста владельца: `site.json`, `data/partners.json`, `data/nav.json`, страницу
+каждой выбранной программы по шаблону `templates/affiliate/program-page.md` и
+предзаполненный `docs/BRIEF.md` на семь разделов (`brief.render_brief`).
 Главная страница приходит из контент-кита шаблона; её тексты получают значения
 контекста (`description`, `updated`, `programs_list`). Сеть не используется: записи каталога
 берутся из `step_pipeline/partners.json` и пользовательского каталога каталога S1.
@@ -16,9 +17,11 @@ from pathlib import Path
 from typing import Any
 
 try:
+    from . import brief as brief_mod
     from . import partners
     from . import scaffold as scaffold_mod
 except ImportError:  # pragma: no cover - отладка файлом
+    import brief as brief_mod  # type: ignore
     import partners  # type: ignore
     import scaffold as scaffold_mod  # type: ignore
 
@@ -244,6 +247,29 @@ def generate(project: Path | str, name: str, partners: list[str], url: str,
 
     programs_list = "\n".join(
         f"- [{entry['name']}](/programy/{entry['id']}/)" for entry in entries)
+    categories = ", ".join(dict.fromkeys(entry["category"] for entry in entries))
+    names = ", ".join(entry["name"] for entry in entries)
+    brief_answers = {
+        "idea": f"SEO-сайт о {categories} с партнёрскими программами {names}",
+        "users": f"люди, которые ищут информацию о {categories} и сравнивают программы",
+        "scenarios": [
+            "Выбрать программу в разделе «Программы» и прочитать условия с датой проверки",
+            "Перейти по партнёрской ссылке и увидеть раскрытие рекламы",
+            "Прочитать статью в разделе «Статьи» и вернуться к списку программ",
+        ],
+        "boundaries": ("без нишевых статей до подтверждения условий партнёрок; "
+                       "без обещаний дохода"),
+        "stack": STACK,
+        "partner": partner_ids[0],
+        "success": ("сборка sitegen, пять гейтов и unittest зелёные; активная ссылка — "
+                    "только после кабинета и реквизитов маркировки"),
+        "constraints": ("не выдумывать условия партнёрки; рекламные материалы маркировать; "
+                        "персональные данные — по 152-ФЗ"),
+        "deadline": "",
+        "quality": "",
+        "prohibitions": "",
+    }
+    generated["docs/BRIEF.md"] = brief_mod.render_brief(brief_answers)
     context = {"name": clean_name, "url": url, "email": email, "owner": operator,
                "description": description, "updated": updated,
                "programs_list": programs_list}

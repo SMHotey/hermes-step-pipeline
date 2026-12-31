@@ -53,15 +53,18 @@ def _run_cli(args: list[str]) -> subprocess.CompletedProcess:
 
 # --- вопросы и умолчания -------------------------------------------------------------
 
-def test_ten_questions_cover_the_seven_sections():
-    """Ровно десять вопросов, id уникальны, все разделы покрыты, стек по умолчанию."""
+def test_eleven_questions_cover_the_seven_sections():
+    """Ровно одиннадцать вопросов, id уникальны, разделы покрыты, стек и `partner` на месте."""
     ids = [question.id for question in brief.QUESTIONS]
-    assert len(ids) == 10
-    assert len(set(ids)) == 10
+    assert len(ids) == 11
+    assert len(set(ids)) == 11
     assert {question.section for question in brief.QUESTIONS} == set(brief.SECTIONS)
     stack = next(question for question in brief.QUESTIONS if question.id == "stack")
     assert stack.default == "python-web"
-    assert "python-web" in stack.choices
+    assert "python-web" in stack.choices and "seo-affiliate" in stack.choices
+    assert "только для python-web" not in stack.text
+    partner = next(question for question in brief.QUESTIONS if question.id == "partner")
+    assert partner.section == "Стек" and partner.default == ""
 
 
 def test_defaults_render_seven_sections_and_stack_line():
@@ -90,6 +93,94 @@ def test_validate_rejects_unsupported_stack_by_field_name():
     answers["stack"] = "ruby-on-rails"
     errors = brief.validate_brief(answers)
     assert errors and "Стек" in errors[0] and "stack" in errors[0]
+
+
+# --- партнёрская программа в разделе «Стек» (план 28, S6) ----------------------------
+
+def test_seo_affiliate_brief_with_valid_partner_renders_both_lines():
+    """`seo-affiliate` с id из каталога печатает обе строки и проходит обе проверки."""
+    answers = brief.defaults()
+    answers["stack"] = "seo-affiliate"
+    answers["partner"] = "ozon"
+    assert brief.validate_brief(answers) == []
+    text = brief.render_brief(answers)
+    assert "Стек: seo-affiliate" in text
+    assert "Партнёрская программа: ozon — Ozon" in text
+    assert brief.validate_text(text) == []
+    assert len(brief.parse_brief(text)) == 7
+
+
+def test_seo_affiliate_requires_known_partner():
+    """Пустой и неизвестный `partner` при `seo-affiliate` — ошибка с полем `partner`."""
+    answers = brief.defaults()
+    answers["stack"] = "seo-affiliate"
+    errors = brief.validate_brief(answers)
+    assert errors and any("partner" in item for item in errors)
+    answers["partner"] = "nope"
+    errors = brief.validate_brief(answers)
+    assert errors and any("partner" in item and "nope" in item for item in errors)
+
+
+def test_python_web_output_has_no_partner_line_and_ignores_partner():
+    """У `python-web` партнёрской строки нет, а заполненный `partner` — не ошибка."""
+    answers = brief.defaults()
+    answers["partner"] = "ozon"
+    assert brief.validate_brief(answers) == []
+    text = brief.render_brief(answers)
+    assert "Стек: python-web" in text
+    assert "Партнёрская программа" not in text
+
+
+def _brief_with_stack_lines(stack_line: str, partner_line: str | None = None) -> str:
+    body = "# Бриф проекта\n\n"
+    for name in brief.SECTIONS:
+        body += f"## {name}\n\n"
+        if name == "Стек":
+            body += stack_line + "\n"
+            if partner_line is not None:
+                body += partner_line + "\n"
+            body += "\n"
+        elif name in ("Замысел", "Пользователи", "Критерии успеха"):
+            body += "ответ\n\n"
+        else:
+            body += "текст\n\n"
+    return body
+
+
+def test_validate_text_understands_stack_and_partner_lines():
+    """`validate_text` разбирает `Стек:` и `Партнёрская программа:`, только если они есть."""
+    assert brief.validate_text(_brief_with_stack_lines("Стек: python-web")) == []
+    errors = brief.validate_text(_brief_with_stack_lines("Стек: seo-affiliate"))
+    assert errors and any("partner" in item for item in errors)
+    errors = brief.validate_text(_brief_with_stack_lines(
+        "Стек: seo-affiliate", "Партнёрская программа: nope — Нечто"))
+    assert errors and any("partner" in item for item in errors)
+    assert brief.validate_text(_brief_with_stack_lines(
+        "Стек: seo-affiliate", "Партнёрская программа: ozon — Ozon")) == []
+    errors = brief.validate_text(_brief_with_stack_lines("Стек: ruby-on-rails"))
+    assert errors and any("stack" in item for item in errors)
+
+
+def test_partner_choices_lists_builtin_catalog():
+    assert set(brief.partner_choices()) >= {"ozon", "yandex-market", "aviasales", "ostrovok"}
+
+
+def test_interview_prints_partner_variants():
+    """Интервью печатает варианты партнёрской программы из каталога."""
+    lines: list[str] = []
+    brief.interview(prompt_fn=lambda _prompt: "", echo=lines.append)
+    assert "одиннадцать вопросов" in lines[0]
+    assert any(line.strip().startswith("варианты:") and "ozon" in line for line in lines)
+
+
+def test_cli_refuses_existing_brief_before_interview(tmp_path, capsys):
+    brief.save_brief(tmp_path, brief.load_answers(FIXTURE))
+    capsys.readouterr()
+    code = cli.cmd_start(_namespace(tmp_path))
+    captured = capsys.readouterr()
+    assert code == 1
+    assert "уже есть" in captured.err and "--force" in captured.err
+    assert "Бриф проекта:" not in captured.out
 
 
 def test_fixture_answers_render_all_sections():
@@ -199,7 +290,7 @@ def test_interview_uses_defaults_on_empty_enter():
 
 
 def test_interview_keeps_typed_answers_over_defaults():
-    """Введённый ответ перекрывает умолчание, остальные десять остаются на месте."""
+    """Введённый ответ перекрывает умолчание, остальные одиннадцать остаются на месте."""
     calls: list[int] = []
 
     def answer(_prompt: str) -> str:
@@ -209,7 +300,7 @@ def test_interview_keeps_typed_answers_over_defaults():
     answers = brief.interview(prompt_fn=answer, echo=lambda _line: None)
     assert answers["idea"] == "Доска задач для семьи"
     assert answers["stack"] == "python-web"
-    assert len(answers) == 10
+    assert len(answers) == 11
     assert "Доска задач для семьи" in brief.render_brief(answers)
 
 

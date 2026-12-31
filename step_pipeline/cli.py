@@ -928,6 +928,9 @@ def cmd_start(args) -> int:
         if target.exists() and not args.force:
             print("файл уже есть: без --force команда откажет")
         return 0
+    if target.exists() and not getattr(args, "force", False):
+        _print_brief_errors([f"Бриф уже есть: {target}. Перезапись — только с --force"])
+        return 1
     try:
         if args.answers:
             answers = brief_mod.load_answers(args.answers)

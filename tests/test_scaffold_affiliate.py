@@ -113,10 +113,10 @@ def test_ready_cli_generates_project_from_empty_dir(tmp_path: Path, monkeypatch,
     code = cli.run(_parse(["start", "--scaffold", str(target), *BASE]))
     captured = capsys.readouterr()
     assert code == 0, captured.err
-    assert "Каркас seo-affiliate: 41 файлов" in captured.out
+    assert "Каркас seo-affiliate: 42 файлов" in captured.out
     assert "Traceback" not in captured.err
     files = [item for item in target.rglob("*") if item.is_file()]
-    assert len(files) == 41
+    assert len(files) == 42
     site = json.loads((target / "site.json").read_text(encoding="utf-8"))
     assert site["name"] == "Гид"
     assert site["url"] == "https://example.ru"

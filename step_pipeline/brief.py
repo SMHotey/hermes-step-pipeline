@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
-"""Бриф проекта: десять вопросов с умолчаниями и `docs/BRIEF.md` (план 21, шаг S1).
+"""Бриф проекта: одиннадцать вопросов с умолчаниями и `docs/BRIEF.md` (план 21, S1; план 28, S6).
 
 Бриф — вход для роли архитектора: человек без опыта отвечает на вопросы (Enter —
 умолчание) и получает семь разделов, из которых строится план без знания формата.
-Модуль детерминирован: ни модели, ни сети, ни установленного плагина.
+Модуль детерминирован: ни модели, ни сети, ни установленного плагина. Для стека
+`seo-affiliate` в разделе «Стек» добавляется строка партнёрской программы из каталога
+(`partners.load_catalog`); для прочих стеков её нет.
 
 Публичные функции:
     render_brief(answers) -> str          Markdown с семью разделами
@@ -13,6 +15,7 @@
     write_brief(project, text, force)     записать готовый текст (`--brief`)
     validate_text(text) -> list[str]      проверка готового файла брифа
     parse_brief(text) -> dict             разделы готового файла
+    partner_choices() -> tuple[str, ...]  sorted id каталога партнёрских программ
     interview() -> dict                   вопросы в терминале по одному
 """
 from __future__ import annotations
@@ -21,6 +24,11 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
+
+try:
+    from . import partners
+except ImportError:  # pragma: no cover - отладка файлом
+    import partners  # type: ignore
 
 #: Где бриф живёт в проекте (относительно корня).
 BRIEF_REL = Path("docs") / "BRIEF.md"
@@ -39,8 +47,8 @@ SECTIONS = (
 #: Поля, без которых бриф не годен (остальные закрываются умолчаниями).
 REQUIRED = ("idea", "users", "success")
 
-#: Стеки, для которых есть каркас (S2 плана 21). Остальное — отказ с названием поля.
-STACKS = ("python-web",)
+#: Стеки, для которых есть каркас (S2 плана 21, S2 плана 28). Остальное — отказ с названием поля.
+STACKS = ("python-web", "seo-affiliate")
 
 HEADER_NOTE = (
     "> Собран командой `hermes pipeline start`. Разделы — вход для роли архитектора\n"
@@ -102,10 +110,17 @@ QUESTIONS: tuple[Question, ...] = (
     ),
     Question(
         id="stack",
-        text="На чём строим? Сейчас каркас ставится только для python-web.",
+        text="На чём строим? Каркас ставится для python-web или seo-affiliate.",
         section="Стек",
         default="python-web",
         choices=STACKS,
+    ),
+    Question(
+        id="partner",
+        text="Какая партнёрская программа? Для seo-affiliate обязательна: "
+             "id из каталога (hermes pipeline partners list).",
+        section="Стек",
+        default="",
     ),
     Question(
         id="success",
@@ -174,11 +189,32 @@ def _items(value: Any) -> list[str]:
 
 
 def defaults() -> dict[str, Any]:
-    """Умолчания всех десяти вопросов (новый объект: списки можно менять не боясь)."""
+    """Умолчания всех одиннадцати вопросов (новый объект: списки можно менять не боясь)."""
     return {
         q.id: list(q.default) if isinstance(q.default, (list, tuple)) else q.default
         for q in QUESTIONS
     }
+
+
+def partner_choices() -> tuple[str, ...]:
+    """Отсортированные id каталога партнёрских программ; битый каталог — пустой кортеж.
+
+    Каталог читается в момент вызова, а не при импорте: модуль импортируют и там, где
+    пользовательский файл каталога может быть битым.
+    """
+    try:
+        return tuple(sorted(partners.load_catalog()))
+    except partners.CatalogError:
+        return ()
+
+
+def _partner_name(partner_id: str) -> str:
+    """Имя программы по id из каталога; нет записи или битый каталог — пустая строка."""
+    try:
+        record = partners.load_catalog().get(partner_id)
+    except partners.CatalogError:
+        return ""
+    return str((record or {}).get("name") or "")
 
 
 def brief_path(project: str | Path) -> Path:
@@ -209,6 +245,11 @@ def render_brief(answers: Mapping[str, Any] | None = None) -> str:
             lines.extend([f"- {item}" for item in items] or ["- "])
         elif section == "Стек":
             lines.append(f"Стек: {stack}")
+            partner = _text(data.get("partner"))
+            if stack == "seo-affiliate" and partner:
+                name = _partner_name(partner)
+                lines.append(f"Партнёрская программа: {partner} — {name}" if name
+                             else f"Партнёрская программа: {partner}")
             if stack not in STACKS:
                 lines.append("")
                 lines.append(f"> Готового каркаса для стека «{stack}» пока нет: "
@@ -241,7 +282,25 @@ def validate_brief(answers: Mapping[str, Any] | None) -> list[str]:
     if stack and stack not in STACKS:
         errors.append(
             f"Поле «Стек» (stack) = «{stack}»: поддерживается {', '.join(STACKS)}")
+    if stack == "seo-affiliate":
+        errors.extend(_partner_errors(_text(data.get("partner"))))
     return errors
+
+
+def _partner_errors(partner: str) -> list[str]:
+    """Проверка поля `partner` для стека `seo-affiliate`: заполнено и есть в каталоге."""
+    if not partner:
+        return ["Поле «Стек» (partner) не заполнено: для стека seo-affiliate укажите "
+                "id партнёрской программы из каталога"]
+    try:
+        catalog = partners.load_catalog()
+    except partners.CatalogError as exc:
+        return [f"Поле «Стек» (partner) = «{partner}»: каталог партнёрских программ "
+                f"не прочитан: {exc}"]
+    if partner not in catalog:
+        return [f"Поле «Стек» (partner) = «{partner}»: неизвестная партнёрская программа, "
+                f"доступны {', '.join(sorted(catalog))}"]
+    return []
 
 
 def parse_brief(text: str) -> dict[str, str]:
@@ -262,7 +321,12 @@ def parse_brief(text: str) -> dict[str, str]:
 
 
 def validate_text(text: str) -> list[str]:
-    """Ошибки готового файла брифа: все семь разделов на месте, три — не пустые."""
+    """Ошибки готового файла брифа: все семь разделов на месте, три — не пустые.
+
+    Строка `Стек:` в разделе «Стек» разбирается, если она есть (рукописные брифы без
+    неё остаются годными): значение из `STACKS`; для `seo-affiliate` нужна строка
+    `Партнёрская программа:` с id из каталога.
+    """
     sections = parse_brief(text)
     errors: list[str] = []
     for name in SECTIONS:
@@ -271,7 +335,44 @@ def validate_text(text: str) -> list[str]:
             errors.append(f"Раздел «{name}» отсутствует в файле брифа")
         elif name in ("Замысел", "Пользователи", "Критерии успеха") and not body.strip():
             errors.append(f"Раздел «{name}» пуст: бриф без него не годится")
-    return errors
+    return errors + _stack_errors(sections.get("Стек"))
+
+
+def _stack_errors(body: str | None) -> list[str]:
+    """Проверить строки `Стек:` и `Партнёрская программа:` раздела «Стек», если они есть."""
+    if body is None:
+        return []
+    stack_value: str | None = None
+    partner_value: str | None = None
+    for line in body.splitlines():
+        stripped = line.strip()
+        if stack_value is None and stripped.startswith("Стек:"):
+            stack_value = stripped[len("Стек:"):].strip()
+        elif partner_value is None and stripped.startswith("Партнёрская программа:"):
+            partner_value = stripped[len("Партнёрская программа:"):].strip()
+    if stack_value is None:
+        return []
+    if not stack_value or stack_value not in STACKS:
+        return [f"Поле «Стек» (stack) = «{stack_value}»: поддерживается "
+                f"{', '.join(STACKS)}"]
+    if stack_value != "seo-affiliate":
+        return []
+    if not partner_value:
+        return ["Поле «Стек» (partner) не заполнено: для стека seo-affiliate укажите "
+                "id партнёрской программы из каталога"]
+    partner_id = partner_value.split(" — ")[0].strip()
+    if not partner_id:
+        return ["Поле «Стек» (partner) не заполнено: для стека seo-affiliate укажите "
+                "id партнёрской программы из каталога"]
+    try:
+        catalog = partners.load_catalog()
+    except partners.CatalogError as exc:
+        return [f"Поле «Стек» (partner) = «{partner_value}»: каталог партнёрских "
+                f"программ не прочитан: {exc}"]
+    if partner_id not in catalog:
+        return [f"Поле «Стек» (partner) = «{partner_value}»: неизвестная партнёрская "
+                f"программа, доступны {', '.join(sorted(catalog))}"]
+    return []
 
 
 def load_answers(path: str | Path) -> dict[str, Any]:
@@ -318,19 +419,21 @@ def _default_text(question: Question) -> str:
 
 def interview(prompt_fn: Callable[[str], str] = input,
               echo: Callable[[str], None] = print) -> dict[str, Any]:
-    """Спросить десять вопросов по одному; пустой ввод — умолчание.
+    """Спросить одиннадцать вопросов по одному; пустой ввод — умолчание.
 
     Возвращаются полные ответы: умолчания уже подставлены, поэтому бриф после
     интервью проходит `validate_brief` только с теми ответами, что человек ввёл.
+    Для вопроса `partner` варианты — id каталога партнёрских программ (если он годен).
     """
     answers: dict[str, Any] = defaults()
-    echo("Бриф проекта: десять вопросов. Enter — умолчание из скобок.")
+    echo("Бриф проекта: одиннадцать вопросов. Enter — умолчание из скобок.")
     for number, question in enumerate(QUESTIONS, start=1):
         echo("")
         echo(f"{number}. [{question.section}] {question.text}")
-        if question.choices:
-            echo(f"   варианты: {', '.join(question.choices)}")
-        echo(f"   умолчание: {_default_text(question)}")
+        choices = partner_choices() if question.id == "partner" else question.choices
+        if choices:
+            echo(f"   варианты: {', '.join(choices)}")
+        echo(f"   умолчание: {_default_text(question) or '(пусто)'}")
         try:
             raw = prompt_fn("> ")
         except (EOFError, KeyboardInterrupt) as exc:
