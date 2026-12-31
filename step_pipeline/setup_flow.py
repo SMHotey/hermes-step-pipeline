@@ -612,19 +612,20 @@ def link_plugin_profile(profile: str, log: Log, package: Path | None = None) -> 
 
 
 def _enable_plugin(profile: str) -> subprocess.CompletedProcess:
-    """`hermes -p <профиль> plugins enable step_pipeline`."""
-    return subprocess.run([proj.hermes_bin(), "-p", profile, "plugins", "enable",
-                           "step_pipeline"],
-                          capture_output=True, text=True, encoding="utf-8", errors="replace",
-                          timeout=180)
+    """`hermes -p <профиль> plugins enable step_pipeline`.
+
+    Через `proj.run_hermes`, а не сырой `subprocess.run`: на Windows `plugins enable`
+    оставляет дочерний процесс с открытыми пайпами, и `capture_output` виснет на чтении
+    его вывода бесконечно (даже таймаут не спасает — второй `communicate` без предела).
+    `proj.run` ограничивает ожидание пайпов после kill, а стенды подменяют `run_hermes`.
+    """
+    return proj.run_hermes("-p", profile, "plugins", "enable", "step_pipeline", timeout=180)
 
 
 def _plugin_cli_answers(profile: str) -> bool:
     """Отвечает ли `hermes -p <профиль> pipeline --help` (то есть зарегистрировался CLI)."""
     try:
-        res = subprocess.run([proj.hermes_bin(), "-p", profile, "pipeline", "--help"],
-                             capture_output=True, text=True, encoding="utf-8", errors="replace",
-                             timeout=120)
+        res = proj.run_hermes("-p", profile, "pipeline", "--help", timeout=120)
     except (OSError, subprocess.SubprocessError):
         return False
     return res.returncode == 0

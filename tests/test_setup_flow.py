@@ -1340,14 +1340,15 @@ def test_ensure_plugin_enabled_reports_link_failure(monkeypatch):
 
 
 def test_plugin_cli_reads_output_as_utf8_with_replacement(monkeypatch):
-    """Оба вызова CLI читают вывод как UTF-8 с заменой повреждённых байтов, как движок."""
+    """Оба вызова CLI идут через `proj.run_hermes`; вывод читается как UTF-8 с заменой."""
     calls: list[tuple[list[str], dict]] = []
+    real_run = proj.run
 
     def fake_run(cmd, **kwargs):
         calls.append((cmd, kwargs))
         return subprocess.CompletedProcess([], 0, "", "")
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(proj, "run", fake_run)
 
     setup_flow._enable_plugin("second-demo")
     assert setup_flow._plugin_cli_answers("second-demo") is True
@@ -1357,10 +1358,24 @@ def test_plugin_cli_reads_output_as_utf8_with_replacement(monkeypatch):
     assert "plugins" in first_cmd and "enable" in first_cmd
     assert "pipeline" in second_cmd and "--help" in second_cmd
 
-    for num, (_cmd, kwargs) in enumerate(calls, start=1):
-        assert kwargs["text"] is True, f"вызов {num}: text=True не запрошен"
-        assert kwargs["encoding"] == "utf-8", f"вызов {num}: encoding != utf-8"
-        assert kwargs["errors"] == "replace", f"вызов {num}: errors != replace"
+    # Чтение вывода — один дефолт `project.run`, а не свой у каждого вызова.
+    seen: list[tuple[list[str], dict]] = []
+
+    class Proc:
+        returncode = 0
+
+        def communicate(self, timeout=None):
+            return "", ""
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(subprocess, "Popen",
+                        lambda cmd, **kw: seen.append((cmd, kw)) or Proc())
+    real_run(["hermes"], timeout=30)
+    assert seen[0][1]["text"] is True
+    assert seen[0][1]["encoding"] == "utf-8"
+    assert seen[0][1]["errors"] == "replace"
 
 
 def test_commands_script_takes_bot_from_its_own_profile(tmp_path: Path, monkeypatch):
