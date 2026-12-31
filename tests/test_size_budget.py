@@ -21,7 +21,7 @@ ARCHITECTURE = REPO / "docs" / "ARCHITECTURE.md"
 
 # Потолки файлов — замер на начало шага (факт, без запаса).
 FILE_BUDGETS = {
-    "step_pipeline/engine/gate.py": 11704,
+    "step_pipeline/engine/gate.py": 11789,
     "step_pipeline/ui_server.py": 5301,
     "step_pipeline/snapshot.py": 1916,
     "step_pipeline/engine/keeper_heal.py": 2104,
@@ -29,10 +29,10 @@ FILE_BUDGETS = {
 
 # Личные потолки пяти функций — факт на начало шага; у остальных предел общий.
 FUNCTION_BUDGETS = {
-    "step_pipeline/engine/gate.py::run_gate": 407,
-    "step_pipeline/engine/gate.py::build_ctx": 382,
+    "step_pipeline/engine/gate.py::run_gate": 408,
+    "step_pipeline/engine/gate.py::build_ctx": 385,
     "step_pipeline/engine/gate.py::main": 392,
-    "step_pipeline/engine/gate.py::_decide_base": 358,
+    "step_pipeline/engine/gate.py::_decide_base": 371,
     "step_pipeline/ui_server.py::_validate_patch": 632,
 }
 

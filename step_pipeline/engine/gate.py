@@ -406,6 +406,9 @@ QUESTION_NO_RECOMMEND_RE = re.compile(r"рекомендац\w*\s*(?:нет|от
 # Час: вопрос — решение владельца, а не дежурная мелочь; пяти минут не хватало (17.11.2026).
 ANSWER_TIMEOUT_DEFAULT = 3600
 AUTO_ANSWER_NOTE = "авто: рекомендация по таймауту"
+#: Пометка ответа в полной автономии (`autonomy: true`, PLAN-FORMAT §7b): вопрос закрыт
+#: сразу при регистрации, без ожидания таймаута и без владельца.
+AUTONOMY_ANSWER_NOTE = "авто: полная автономия"
 # Тревога «вопрос без рекомендации ждёт владельца»: не чаще раза в 6 ч на вопрос. Автовыбор
 # по таймауту такой вопрос не закрывает (нет буквы), поэтому единственный признак простоя —
 # тревога; без неё вопрос молчит до ответа человека (21.11.2026, план 34: 3 ч простоя и вся
@@ -3396,6 +3399,9 @@ def build_ctx(p: Paths) -> dict:
     # стопа пере-выводит причину здесь, до решения. Иначе `decide` снял бы инцидент на
     # следующем тике и карточка всё-таки заказалась бы — `enforce` не удержал бы ничего.
     ctx["trust_check"] = str(getattr(p.cfg, "trust_check", "warn") or "warn").strip().lower()
+    # Полная автономия (PLAN-FORMAT §7b): ключ конфигурации едет в ctx, чтобы `decide`
+    # оставалась чистой функцией — как `prompt_review`, `risk_gate` и остальные режимы.
+    ctx["autonomy"] = bool(getattr(p.cfg, "autonomy", False))
     ctx["trust_block"] = (trust_block_reason(p, state)
                           if ctx["trust_check"] == "enforce" else "")
     ctx["plan_id"] = p.plan_id
@@ -3937,9 +3943,11 @@ def runtime_guard_decision(ctx: dict) -> dict | None:
     attempts = [row for row in (ctx.get("attempts") or []) if isinstance(row, dict)]
     if not step_id or not attempts:
         return None
-    if step_id.upper() in {str(item).upper() for item in (ctx.get("hold") or [])}:
+    if (not ctx.get("autonomy")
+            and step_id.upper() in {str(item).upper() for item in (ctx.get("hold") or [])}):
         # Ручной допуск владельца сильнее правила: шаг остановлен его решением, и заказывать
-        # повтор поверх него значило бы спорить с владельцем.
+        # повтор поверх него значило бы спорить с владельцем. В полной автономии ручной
+        # допуск не держит (PLAN-FORMAT §7b): правило работает как без hold.
         return None
     last = attempts[-1]
     if str(last.get("killed_by") or "") != "runtime":
@@ -3972,7 +3980,7 @@ def runtime_guard_decision(ctx: dict) -> dict | None:
     diffs: list[str] = []
     if prev is not None:
         same, diffs = step_metrics.same_conditions(prev, last, factor)
-        if same and bool(last.get("escalated")):
+        if same and bool(last.get("escalated")) and not ctx.get("autonomy"):
             model = str(last.get("model") or "") or "—"
             return {"action": "stop", "step": step_id, "kind": "owner",
                     "reason": (f"дважды убит по лимиту, условия не менялись: шаг {step_id}, "
@@ -3985,7 +3993,7 @@ def runtime_guard_decision(ctx: dict) -> dict | None:
                         f"(`runtime_guard.escalations`);",
                         "что сделать: сменить модель или поднять лимит шага, разобрать метод "
                         "(названный залипший инструмент), снять стоп после решения"])}
-    if escalations >= cap:
+    if escalations >= cap and not ctx.get("autonomy"):
         changed = ", ".join(diffs) or "не названы"
         return {"action": "stop", "step": step_id, "kind": "owner",
                 "reason": (f"потолок подъёмов лимита исчерпан ({escalations} из {cap}): "
@@ -4235,7 +4243,7 @@ def queue_decision(ctx: dict, base: dict) -> dict | None:
         if str(entry.get("holder_card") or "") == holder["card"] else now
     age = max(0, now - since)
     limit = int(ctx.get("queue_wait_limit") or 0)
-    if limit and age > limit:
+    if limit and age > limit and not ctx.get("autonomy"):
         return {
             "action": "stop", "kind": "owner", "code": "queue_stuck", "step": waiting,
             "reason": (f"очередь не движется: шаг {waiting} ждёт закрытия {pair} плана "
@@ -4467,6 +4475,8 @@ def _risk_hold_pending(ctx: dict, step: dict) -> bool:
     """
     if str(step.get("risk") or "normal").lower() != "high":
         return False
+    if ctx.get("autonomy"):
+        return False                    # полная автономия: ручной допуск не ждёт владельца
     if str(ctx.get("risk_gate") or "spec").strip().lower() != "hold":
         return False
     sid = str(step.get("id") or "").upper()
@@ -4573,6 +4583,11 @@ def _step_registry_decision(ctx: dict, sid: str, step: dict, verdict: str,
         return None
     limit = step_fix_limit(ctx, step)
     if len(fixes) >= limit:
+        if ctx.get("autonomy"):
+            # Полная автономия (PLAN-FORMAT §7b): бюджет кругов исчерпан — принимаем шаг
+            # как есть; поток идёт к закрытию с замечаниями, строки реестра остаются
+            # открытыми, но шаг не держат.
+            return None
         if blocking:
             return None
         return _step_findings_stop(sid, rows, verdict, limit)
@@ -4627,7 +4642,7 @@ def runs_gate_decision(ctx: dict, step: dict, fixes: list[dict],
     fix_card = str(proof.get("fix_card") or "")
     if not fix_card:
         limit = step_fix_limit(ctx, step)
-        if len(fixes) >= limit:
+        if len(fixes) >= limit and not ctx.get("autonomy"):
             red_rows = [row for row in proof.get("runs") or []
                         if isinstance(row, dict) and row.get("outcome") != "green"]
             last = red_rows[-1] if red_rows else {}
@@ -4712,6 +4727,11 @@ def _code_findings_decision(ctx: dict, sid: str, step: dict, verdict: dict | Non
     named = ", ".join(codes)
     limit = step_fix_limit(ctx, step)
     if len(fixes) >= limit:
+        if ctx.get("autonomy"):
+            # Полная автономия (PLAN-FORMAT §7b): круги правок исчерпаны, находка с кодом
+            # ещё держит — решение владельца по умолчанию «принять как есть»: дальше
+            # закрытие идёт обычным путём без этой ветки.
+            return None
         classes = report_finding_classes_at(path) if path else {}
         found = int(classes.get("labeled") or 0) + int(classes.get("unlabeled") or 0)
         return {"action": "stop", "step": sid,
@@ -4924,10 +4944,14 @@ def _decide_base(ctx: dict) -> dict:
         if rereviews[-1]["status"] not in TERMINAL:
             return {"action": "idle", "card": rereviews[-1]["id"],
                     "reason": f"повторное ревью шага {prev} идёт: карточка {rereviews[-1]['id']}"}
-        return {"action": "stop", "step": sid,
-                "reason": f"повторное ревью шага {prev} снова REQUEST_CHANGES "
-                          f"({Path(prev_verdict['path']).name}) — нужно решение владельца"}
-    if sid.upper() in {str(h).upper() for h in (ctx.get("hold") or [])}:
+        if not ctx.get("autonomy"):
+            return {"action": "stop", "step": sid,
+                    "reason": f"повторное ревью шага {prev} снова REQUEST_CHANGES "
+                              f"({Path(prev_verdict['path']).name}) — нужно решение владельца"}
+        # Полная автономия (PLAN-FORMAT §7b): решение владельца по умолчанию «принять как
+        # есть» — повторный REQUEST_CHANGES не останавливает конвейер, идём дальше.
+    if (not ctx.get("autonomy")
+            and sid.upper() in {str(h).upper() for h in (ctx.get("hold") or [])}):
         return {"action": "idle", "reason": f"шаг {sid} в списке ручного допуска владельца"}
     # Открытый вопрос шага (8-S5): ожидание, а не стоп, и без записи в `hold_steps` —
     # повод живёт в файле вопросов и исчезает вместе с ответом. Стоит выше всех карточек,
@@ -4956,7 +4980,7 @@ def _decide_base(ctx: dict) -> dict:
         released = {str(r).upper() for r in (ctx.get("released") or [])}
         # ANCHOR:hold_risk_decision — стабильная ссылка для спеки и ревью
         if (risk == "high" and risk_gate == "hold" and sid.upper() not in held
-                and sid.upper() not in released):
+                and sid.upper() not in released and not ctx.get("autonomy")):
             where = ctx.get("plan_file") or f"план {ctx.get('plan_id') or '?'}"
             return {"action": "hold_risk", "step": sid, "data": step, "risk": risk,
                     "reason": (f"шаг {sid} помечен «Риск: high» — нужен допуск владельца; "
@@ -5149,6 +5173,15 @@ def _decide_base(ctx: dict) -> dict:
                 "unlabeled": classes["unlabeled"],
                 "journal_closed": ctx.get("journal_closed")}
     max_fix_rounds = step_fix_limit(ctx, step)
+    if len(fixes) >= max_fix_rounds and ctx.get("autonomy"):
+        # Полная автономия (PLAN-FORMAT §7b): круги правок шага исчерпаны при блокирующих
+        # находках — решение владельца по умолчанию «принять как есть»: шаг закрывается с
+        # замечаниями, а находки не теряются (строки реестра плана, `_register_remarks`).
+        total = (int(classes["blocking"] or 0) + int(classes["significant"] or 0)
+                 + int(classes["style"] or 0) + int(classes["unlabeled"] or 0))
+        return {"action": "close_step", "step": sid, "data": step, "verdict": verdict,
+                "remarks": max(total, 1), "unlabeled": classes["unlabeled"],
+                "journal_closed": ctx.get("journal_closed")}
     if len(fixes) < max_fix_rounds:
         # Круги правок не бесконечны, но и не один: после первого REQUEST_CHANGES исполнитель
         # получает ещё круг, и только исчерпание лимита останавливает конвейер (правило 4).
@@ -5246,6 +5279,11 @@ def _plan_decision(ctx: dict) -> dict | None:
                 "reason": f"план {plan_id} закрыт исходом kill (разведка): {note}"}
     if kind == "needs-clarification":
         opened = ctx.get("questions_open")
+        if ctx.get("autonomy") and opened is not None and not opened[0]:
+            # Полная автономия (PLAN-FORMAT §7b): все вопросы получили ответы
+            # (автономия заполняет их рекомендациями сама) — исход плана считаем `go`,
+            # не дожидаясь, пока владелец перепишет строку «Решение:» в плане.
+            return None
         if opened is None:
             detail = f"файла вопросов нет: {ctx.get('questions_rel')}"
         elif opened[0]:
@@ -5309,7 +5347,7 @@ def _scout_fix_decision(ctx: dict) -> dict | None:
             return {"action": "stop",
                     "reason": (f"правка плана {plan_id} по разведке упала: карточка "
                                f"{card.get('id')} в статусе {status}: {detail}")}
-        if len(cards) >= PLAN_REVIEW_MAX_ROUNDS:
+        if len(cards) >= PLAN_REVIEW_MAX_ROUNDS and not ctx.get("autonomy"):
             return {"action": "stop", "kind": "owner",
                     "reason": (f"правка плана по разведке не сошлась за {len(cards)} "
                                f"кругов: решает владелец"),
@@ -5657,9 +5695,11 @@ def _plan_growth_decision(ctx: dict) -> dict | None:
                                 percent, chars_per_finding, ordered)
     if not report["over"]:
         return None
-    if not limits["enforce"]:
+    if not limits["enforce"] or ctx.get("autonomy"):
         # Владелец понизил правило до замера (умолчание с 19.11.2026): план вырос сверх
         # допуска, но работу не останавливаем — цифры уходят в состояние плана, шаги идут.
+        # Полная автономия (PLAN-FORMAT §7b) решает так же: рост сверх лимита — замер,
+        # а не стоп; иначе каждый рост плана останавливал бы конвейер без владельца.
         percent_text = _percent_text(report["percent"])
         return {"action": "note_growth", "kind": "owner", "growth": report,
                 "reason": (f"правка расширила план на {percent_text}% "
@@ -5753,7 +5793,8 @@ def _plan_review_decision(ctx: dict) -> dict | None:
     # готовой командой; до этого ревью не заказывается — оно было бы ревью неутверждённого
     # плана. После `plan --accept N` запись совпадёт, и ветка снова откроется.
     approval = ctx.get("approval") or {}
-    if ctx.get("scout_fix_cards") and approval.get("block_kind") == "approval":
+    if (ctx.get("scout_fix_cards") and approval.get("block_kind") == "approval"
+            and approval.get("state") != "approved"):
         return {"action": "idle", "plan_review": True, "approval_blocked": True,
                 "reapprove": True,
                 "reason": (f"план {plan_id} изменён после утверждения — переутверди: "
@@ -5893,7 +5934,7 @@ def _plan_review_decision(ctx: dict) -> dict | None:
     # делят одну секунду (в тестах — всегда). Инвариант простой: сколько карточек ревью,
     # столько и ответных правок; ревью больше — на последний отказ правки ещё не было.
     if len(epoch_cards) > len(epoch_fixes):
-        if len(epoch_fixes) >= max_rounds:
+        if len(epoch_fixes) >= max_rounds and not ctx.get("autonomy"):
             report = Path(str(verdict["path"]))
             findings = (_blocking_findings(report, FINDINGS_LIMIT)
                         or _review_findings(report, FINDINGS_LIMIT))
@@ -6211,7 +6252,7 @@ def _prompt_review_decision(ctx: dict, step: dict) -> dict | None:
     spec = [str(item) for item in (ctx.get("prompt_spec") or []) if str(item)]
     if spec:
         limit = step_fix_limit(ctx, step)
-        if len(fixes) >= limit:
+        if len(fixes) >= limit and not ctx.get("autonomy"):
             return {"action": "stop", "step": sid, "kind": "owner",
                     "reason": (f"спека шага {sid} не готова, круги правок постановки "
                                f"исчерпаны ({len(fixes)} из {limit}) — решает владелец: "
@@ -6226,7 +6267,7 @@ def _prompt_review_decision(ctx: dict, step: dict) -> dict | None:
     def _stale(reason_code: str, changed: dict | None = None) -> dict:
         """Оба признака устаревания: пересборка, а после лимита — стоп владельцу."""
         limit = int(ctx.get("max_stale_rebuilds") or 0)
-        if len(stales) >= limit:
+        if len(stales) >= limit and not ctx.get("autonomy"):
             # `kind: owner`, а не инцидент: инцидентный стоп страж снимает сам, как только
             # причина ушла, — после исчерпания бюджета любая правка отметки вернула бы
             # конвейер в работу без решения владельца.
@@ -6279,7 +6320,7 @@ def _prompt_review_decision(ctx: dict, step: dict) -> dict | None:
         # решение владельца: ставим повтор ревью той же редакции — счёт повторов ограничен,
         # иначе конвейер стоял бы на этом месте вечно (шаг 17-S7, 05.12.2026).
         repeats = _prompt_review_repeat_cards(ctx, sid, round_no)
-        if len(repeats) >= PROMPT_REVIEW_REPEAT_LIMIT:
+        if len(repeats) >= PROMPT_REVIEW_REPEAT_LIMIT and not ctx.get("autonomy"):
             return {"action": "stop", "step": sid, "kind": "owner",
                     "reason": (f"ревью постановки {sid} закрыто без отчёта {report_rel} "
                                f"{len(repeats)} повтора из {PROMPT_REVIEW_REPEAT_LIMIT} — "
@@ -6348,6 +6389,11 @@ def _prompt_review_decision(ctx: dict, step: dict) -> dict | None:
         # закреплены тестом `test_prompt_fix_rounds_exhausted_stops`.
         max_rounds = step_fix_limit(ctx, step)
         if len(fixes) >= max_rounds:
+            if ctx.get("autonomy"):
+                # Полная автономия (PLAN-FORMAT §7b): круги автоматического переписывания
+                # исчерпаны — решение владельца по умолчанию «принять постановку как есть»:
+                # дальше шаг стартует (ветка вернула None).
+                return None
             high = str((step or {}).get("risk") or "").lower() == "high"
             tier = ", класс риска: high" if high else ""
             return {"action": "stop", "step": sid,
@@ -6358,6 +6404,10 @@ def _prompt_review_decision(ctx: dict, step: dict) -> dict | None:
         # закрывший 0 находок, нового круга не открывает, а уходит владельцу.
         zero = _prompt_zero_fix(ctx, sid, fixes)
         if zero is not None:
+            if ctx.get("autonomy"):
+                # Полная автономия: правка не закрыла находок — второй круг был бы
+                # переписыванием того же; принимаем постановку как есть, шаг стартует.
+                return None
             return zero
         return {"action": "create_prompt_fix", "step": sid, "data": step, "round": round_no,
                 "open_count": open_count, "report": report_verdict,
@@ -7899,9 +7949,25 @@ def ensure_approval(p: Paths, ctx: dict) -> dict | None:
     владелец (`hermes pipeline plan --accept N`), и наследование подделало бы его молча.
     """
     approval = ctx.get("approval") or {}
-    if approval.get("state") == "approved" or not approval.get("started"):
+    state = approval.get("state")
+    if state == "approved":
         return None
-    if ctx.get("scout_fix_cards"):
+    autonomy = bool(ctx.get("autonomy"))
+    if autonomy and state == "changed":
+        # Полная автономия (PLAN-FORMAT §7b): правка плана карточкой после утверждения —
+        # запись утверждения обновляется сама, как `--accept` владельца (повторное ревью
+        # план всё равно пройдёт: вердикт стал `stale`). План без записи (`missing`)
+        # по-прежнему ждёт владельца: принятие плана в ведение — его жест.
+        record = inherit_approval(p, approval)
+        approval.update(state="approved", ok=True, block_kind="", inherited=True,
+                        record=record, reason="")
+        ctx["approval"] = approval
+        print(f"план {p.plan_id}: запись утверждения обновлена автоматически "
+              f"(автономия, sha256 {str(record.get('sha256') or '')[:12]})")
+        return record
+    if not approval.get("started"):
+        return None
+    if ctx.get("scout_fix_cards") and not autonomy:
         return None
     record = inherit_approval(p, approval)
     approval.update(state="approved", inherited=True, record=record, reason="")
@@ -9845,6 +9911,23 @@ def _apply_stop(p, ctx, decision, result, say, touch, state, action):
 
 
 
+def autonomy_plan_questions(p: Paths, ctx: dict, say=None) -> list[dict]:
+    """Вопросы плана в полной автономии: заполнить ответы и обновить `ctx` (PLAN-FORMAT §7b).
+
+    Зовётся тиком до решения, как `sweep_questions` у вопросов шага: файл
+    `docs/research/N-questions.md` заполняется рекомендациями, а `ctx["questions_open"]`
+    пересчитывается, чтобы решение этого же тика увидело «открытых нет». Не автономия —
+    пусто и ни одного обращения к файлу.
+    """
+    if not ctx.get("autonomy"):
+        return []
+    filled = sweep_plan_questions(p.cfg, p, say)
+    if filled:
+        path = scout_research_dir(p.cfg) / f"{p.plan_id}-questions.md"
+        ctx["questions_open"] = analyze.open_questions(path)
+    return filled
+
+
 def run_gate(p: Paths, execute: bool = True, create_card=_create_card,
              notify_fn=None, commit_fn=commit_and_push, ctx: dict | None = None) -> dict:
     """Один тик конвейера. Возвращает {decision, applied, detail}."""
@@ -9860,6 +9943,7 @@ def run_gate(p: Paths, execute: bool = True, create_card=_create_card,
         # чтобы новый вопрос держал шаг уже на этом тике; затем автовыбор рекомендации.
         register_questions(p, ctx)
         closed = sweep_questions(p.cfg, p, ctx, ctx.get("state"), say_raw)
+        autonomy_plan_questions(p, ctx, say_raw)
     if execute:
         # Бюджет попытки (план 17, S5): живой счёт идущей попытки считается только на
         # исполняющем тике — `--status` и панель логи не читают (это стоит времени), а
@@ -11028,6 +11112,7 @@ def tick(cfg: config_mod.Config, execute: bool = True,
                 # `run_gate`, следующим тиком (требование плана, п. 5).
                 closed = sweep_questions(p.cfg, p, ctx, ctx.get("state"),
                                          lambda text: notify(cfg, text))
+                autonomy_plan_questions(p, ctx, lambda text: notify(cfg, text))
                 if closed:
                     entry = {"plan": spec.id, "action": "question_auto",
                              "step": _step_of({"step": closed[-1].get("step")}),
@@ -11690,8 +11775,8 @@ from questions import (  # noqa: E402, F401 - имена отдаются как
     question_notice_text, question_hold_reason, step_report_texts, register_questions,
     _question_truncated_prefix, _question_pair_key, answer_timeout_seconds, _open_questions_text,
     find_question_plan, answer_question, _question_alarm_due, question_idle_text,
-    sweep_questions, announce_questions, _card_deadline_stop, _run_deadline_stop,
-    _legit_idle_wait, _stall_stop, _ago,
+    sweep_questions, sweep_plan_questions, announce_questions, _card_deadline_stop,
+    _run_deadline_stop, _legit_idle_wait, _stall_stop, _ago,
 )
 
 from journal import (  # noqa: E402, F401 - имена отдаются как свои

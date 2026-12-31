@@ -99,6 +99,14 @@ DEFAULTS: dict = {
     "driven_plans": ["*"],
     # Шаг без промта-постановки не начинается: страж закажет постановку роли prompter.
     "require_prompt": True,
+    # Полная автономия (решение владельца): `true` — страж сам принимает решения владельца
+    # и не останавливает конвейер: вопросы шага закрываются сразу (рекомендация → первый
+    # вариант → «продолжать»), ручной допуск не держит, а стопы-решения владельца и
+    # исчерпанные лимиты автоматических кругов сменяются решением по умолчанию («принять
+    # как есть» либо ещё круг без потолка — таблица в PLAN-FORMAT §7b). Ручной `--stop`
+    # владельца и инцидентные стопы (дефект, среда, жёсткие бюджеты) остаются. Строгий
+    # bool: строка `"false"` от `false` неотличима, поэтому не-bool — `ConfigError`.
+    "autonomy": False,
     # Предзаказ постановки N+1, пока шаг N в работе, и гейт закрытия без неё (план 2, S6).
     "prefetch_prompt": True,
     # Одно дерево — один шаг (план 17, S8): пока в борде есть живая карточка шага другого
@@ -368,6 +376,18 @@ def _env_list(name: str) -> tuple[str, ...] | None:
         return None
     items = tuple(part.strip() for part in raw.split(",") if part.strip())
     return items or None
+
+
+def _autonomy_flag(value: object) -> bool:
+    """Полная автономия включена: строго JSON-`true`/`false`, остальное — `ConfigError`.
+
+    Строгость та же, что у `one_step_per_repo`: строку `"false"` от `false` не отличить,
+    и правило молча включилось бы там, где владелец его выключил. Отсутствующий ключ сюда
+    не доходит — умолчание из `DEFAULTS`, а явный `null` в `pipeline.json` — ошибка.
+    """
+    if not isinstance(value, bool):
+        raise ConfigError(f"autonomy должен быть true или false (JSON), получено: {value!r}")
+    return value
 
 
 def _fix_rounds(value: object) -> int:
@@ -1078,6 +1098,7 @@ class Config:
     driven: tuple[str, ...]
     require_prompt: bool
     prefetch_prompt: bool
+    autonomy: bool
     # Очередь дерева (план 17, S8): одно дерево — один шаг, и предел ожидания в секундах.
     one_step_per_repo: bool
     queue_wait_limit: int
@@ -1325,6 +1346,7 @@ def load(repo: Path | str | None = None) -> Config:
         driven=driven,
         require_prompt=bool(raw.get("require_prompt", True)),
         prefetch_prompt=bool(raw.get("prefetch_prompt", True)),
+        autonomy=_autonomy_flag(raw["autonomy"]),
         one_step_per_repo=_one_step_per_repo(raw["one_step_per_repo"]),
         queue_wait_limit=_queue_wait_limit(raw["queue_wait_limit"]),
         prompt_review=prompt_review,

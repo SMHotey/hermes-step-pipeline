@@ -34,6 +34,7 @@ if TYPE_CHECKING:  # только подписи: `from __future__` их не и
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import config as config_mod  # noqa: E402 - модуль движка рядом
+import scout_report  # noqa: E402 - таблица вопросов плана разбирается его хелперами
 
 
 def plan_questions_path(p: gate.Paths) -> Path:
@@ -590,13 +591,17 @@ def find_question_plan(cfg: config_mod.Config, qid: str) -> dict:
 
 
 def answer_question(cfg: config_mod.Config, plan_id, question_id, value, *,
-                    auto: bool = False) -> dict:
+                    auto: bool = False, note: str = "") -> dict:
     """Ответить на вопрос шага — единственный путь записи ответа (S5, п.4).
 
-    Панель, `/answer`, CLI и автовыбор по таймауту зовут эту функцию, поэтому файл вопросов
-    руками не правится: два пути к одному состоянию разошлись бы. Проверки — номер вопроса,
-    шаг вопроса (шага нет в плане — ответ не принимается) и статус «открыт». Отказ не
+    Панель, `/answer`, CLI и автовыбор зовут эту функцию, поэтому файл вопросов руками не
+    правится: два пути к одному состоянию разошлись бы. Проверки — номер вопроса, шаг
+    вопроса (шага нет в плане — ответ не принимается) и статус «открыт». Отказ не
     исключение: и чат, и панель показывают его владельцу строкой.
+
+    `note` (полная автономия, `autonomy: true`) — готовая пометка к автоответу вместо
+    «авто: рекомендация по таймауту N мин»: в автономии вопрос закрывается сразу, и
+    таймаут в пометке был бы ложью.
     """
     import gate  # проводка по Д3: подмены gate.* доезжают до перенесённой функции
     AUTO_ANSWER_NOTE = gate.AUTO_ANSWER_NOTE  # проводка: имя стоит в f-строке
@@ -641,8 +646,11 @@ def answer_question(cfg: config_mod.Config, plan_id, question_id, value, *,
         return {"ok": False,
                 "message": (f"вопрос {qid} относится к шагу {step or '—'}, которого нет в "
                             f"плане {p.plan_id}: открытые — {opened or '—'}")}
-    answer = value if not auto else (f"{value} — {AUTO_ANSWER_NOTE} "
-                                     f"{_question_minutes(answer_timeout_seconds(cfg))} мин")
+    if auto:
+        tail = note or f"{AUTO_ANSWER_NOTE} {_question_minutes(answer_timeout_seconds(cfg))} мин"
+        answer = f"{value} — {tail}"
+    else:
+        answer = value
     target["status"] = gate.QUESTION_CLOSED
     target["answer"] = answer
     write_questions(path, rows, p.plan_id)
@@ -694,10 +702,16 @@ def sweep_questions(cfg: config_mod.Config, p: gate.Paths, ctx: dict, state: dic
     рекомендации, у которого истёк срок, не молчит: он поднимает тревогу и пишет строку
     в stderr, чтобы тик перестал быть «silent» (21.11.2026, план 34: вопрос с решением
     «рекомендации нет» ждал ответа 3 ч, таймера у него не было).
+
+    Полная автономия (`autonomy: true`, PLAN-FORMAT §7b): вопрос закрывается сразу, не
+    дожидаясь таймаута: рекомендация автора, без неё — первый вариант (`A`), без
+    вариантов — ответ «продолжать». Пометка в ответе — `AUTONOMY_ANSWER_NOTE`, ноль
+    `answer_timeout` автономию не выключает.
     """
     import gate  # проводка по Д3: подмены gate.* доезжают до перенесённой функции
+    autonomy = bool(getattr(cfg, "autonomy", False))
     timeout = answer_timeout_seconds(cfg)
-    if timeout <= 0:
+    if timeout <= 0 and not autonomy:
         return []
     try:
         rows = load_questions(plan_questions_path(p))
@@ -717,6 +731,25 @@ def sweep_questions(cfg: config_mod.Config, p: gate.Paths, ctx: dict, state: dic
         entry = stamps.get(item["id"])
         entry = dict(entry) if isinstance(entry, dict) else {}
         asked = entry.get("asked_at")
+        if autonomy:
+            # Автономия не ждёт: рекомендация, иначе первый вариант, иначе «продолжать».
+            if recommend:
+                choice, why = recommend, "рекомендация"
+            else:
+                options = question_options(item.get("options"))
+                first = next((row["letter"] for row in options if row["letter"]), "")
+                choice = first or "продолжать"
+                why = "первый вариант" if first else "вариантов нет"
+            result = answer_question(cfg, p.plan_id, item["id"], choice, auto=True,
+                                     note=f"{gate.AUTONOMY_ANSWER_NOTE} ({why})")
+            if not result.get("ok"):
+                continue
+            stamps.pop(item["id"], None)
+            done.append(result)
+            (say or (lambda text: gate.notify(cfg, text)))(
+                f"⏱ {item['id']} принят автоматически: {choice} ({why}) — "
+                f"полная автономия")
+            continue
         if not recommend or not isinstance(asked, (int, float)):
             # Вопрос без рекомендации автовыбором не закрывается никогда: решение срабатывает
             # только по букве варианта. Раньше такой вопрос просто `continue` — и стоял молча
@@ -758,6 +791,75 @@ def sweep_questions(cfg: config_mod.Config, p: gate.Paths, ctx: dict, state: dic
             ctx["plan_questions"] = [item for item in ctx.get("plan_questions") or []
                                      if item["id"] not in closed]
     return done
+
+
+def sweep_plan_questions(cfg: config_mod.Config, p: gate.Paths, say=None) -> list[dict]:
+    """Ответить на вопросы плана `docs/research/<N>-questions.md` в полной автономии.
+
+    Таблица вопросов плана (`docs/research/TEMPLATE-questions.md`): `№ | Вопрос | Варианты |
+    Рекомендация | Ответ`. Пустой «Ответ» держит план с исходом `needs-clarification`.
+    В автономии (`autonomy: true`, PLAN-FORMAT §7b) ответ пустой строки заполняется
+    рекомендацией автора; нет рекомендации — первый вариант из колонки «Варианты»; нет и
+    вариантов — «продолжать». Файл правится только этим путём; возвращает список
+    заполненных строк (`id`, `answer`), ничего не заполнено — пустой список.
+    """
+    import gate  # проводка по Д3: подмены gate.* доезжают до перенесённой функции
+    if not bool(getattr(cfg, "autonomy", False)):
+        return []
+    path = gate.scout_research_dir(p.cfg) / f"{p.plan_id}-questions.md"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    lines = text.splitlines()
+    in_section = False
+    header_seen = False
+    done: list[dict] = []
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("## "):
+            in_section = "вопрос" in stripped[3:].lower()
+            header_seen = False
+            continue
+        if not in_section or not stripped.startswith("|"):
+            continue
+        cells = scout_report.cells(stripped)
+        if not header_seen:
+            header_seen = True
+            continue
+        if cells and all(cell and all(ch in "-:" for ch in cell) for cell in cells):
+            continue
+        if len(cells) < len(analyze_questions_columns()) or cells[-1] not in scout_report.EMPTY_CELLS:
+            continue
+        recommend = cells[3].strip()
+        if not recommend or recommend in scout_report.EMPTY_CELLS:
+            match = re.match(r"^\s*([A-Za-zА-Яа-яЁё0-9]+)", cells[2].strip())
+            recommend = match.group(1).strip() if match else ""
+        answer = recommend or "продолжать"
+        cells[-1] = answer
+        indent = line[:len(line) - len(line.lstrip())]
+        lines[idx] = indent + "| " + " | ".join(cells) + " |"
+        done.append({"id": cells[0] or str(len(done) + 1), "answer": answer})
+    if not done:
+        return []
+    try:
+        path.write_text("\n".join(lines) + ("\n" if text.endswith("\n") else ""),
+                        encoding="utf-8")
+    except OSError as exc:
+        print(f"вопросы плана {p.plan_id} не записаны: {path}: {exc}", file=sys.stderr)
+        return []
+    for item in done:
+        (say or (lambda text: gate.notify(cfg, text)))(
+            f"⏱ вопрос плана {item['id']} принят автоматически: {item['answer']} — "
+            f"полная автономия")
+    return done
+
+
+def analyze_questions_columns() -> tuple[str, ...]:
+    """Шапка таблицы вопросов плана — одна константа из `analyze` (второго списка нет)."""
+    import gate  # проводка по Д3: подмены gate.* доезжают до перенесённой функции
+    return tuple(getattr(gate.analyze, "QUESTIONS_COLUMNS", ("№", "Вопрос", "Варианты",
+                                                              "Рекомендация", "Ответ")))
 
 
 def announce_questions(cfg: config_mod.Config, p: gate.Paths, state: dict | None = None,

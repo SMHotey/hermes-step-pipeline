@@ -109,6 +109,7 @@
     "28"
   ],
   "require_prompt": true,
+  "autonomy": true,
   "runtimes": {
     "step": "12h",
     "review": "225m",
