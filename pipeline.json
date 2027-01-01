@@ -133,7 +133,7 @@
     "answer_timeout": 3600
   },
   "quiet_hours": {
-    "enabled": true,
+    "enabled": false,
     "windows": [
       {
         "from": "04:00",
