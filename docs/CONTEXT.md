@@ -75,9 +75,10 @@ step_pipeline/
   plugin.yaml        манифест (имя, версия, kind: backend, provides_tools)
   contract.json      машинный контракт плагин↔движок: словари и protocol (план 27 S6)
   __init__.py        регистрация CLI и инструментов агента
-  cli.py             hermes pipeline setup|status|run|ui|doctor|notify-test|config
+  cli.py             hermes pipeline setup|new|status|run|ui|doctor|notify-test|config
   project.py         поиск корня проекта, чтение pipeline.json, вызовы hermes, UTF-8 stdio
   setup_flow.py      мастер установки, копирование движка/ролей, upgrade, cron, .env
+  new_project.py     новый проект одной командой: каркас → git → setup → бриф → карточка плана
   snapshot.py        снимок состояния для UI и инструментов (только чтение)
   step_view.py       экран «Шаг» и его чтения: контракт, постановка, ревью, находки, коммит, `git show`
   stats.py           метрики цикла (разведка, правки, ревью плана) — только чтение файлов проекта
@@ -139,6 +140,14 @@ tests/               тесты плагина; tests/engine/ — тесты д�
 
 ## 6. Состояние на 2026-11-18
 
+- **План 30 S1 (02.01.2027):** `hermes pipeline new ПУТЬ --stack python-web|seo-affiliate` —
+  новый проект одной командой из пяти шагов: каркас → `git init -b main` и один коммит
+  «каркас СТЕК: ИМЯ» → setup мастером в процессе (`no_smoke=True`) → бриф из
+  `--answers`/`--brief` → `--plan` заказывает карточку автору плана. `--dry-run` печатает
+  пять шагов и ничего не пишет; `--no-git` пропускает git; seo-ключи на `python-web` — код 2;
+  повтор в непустом каталоге — отказ без единой записи. Стеки `python-web` и `seo-affiliate`
+  (S3/S4 добавят `python-cli` и `telegram-bot`). Тесты — `tests/test_new_project.py` (шесть
+  случаев). Версия 0.71.0 не выпущена, выпуск оформит S8.
 - **Версия `0.70.0` (01.01.2027, план 28 S8):** каталог
   партнёрских программ: `partners.py`, встроенный `partners.json` (четыре стартовые
   карточки, у всех `no_data`) и CLI `hermes pipeline partners` (`list/show/check/add/remove`).

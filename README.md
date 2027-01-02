@@ -274,6 +274,40 @@ hermes pipeline setup --upgrade
 
 ---
 
+## Новый проект одной командой
+
+```bash
+hermes pipeline new ПУТЬ --stack python-web|seo-affiliate
+```
+
+Пример для сайта под партнёрские программы:
+
+```bash
+hermes pipeline new my-site --stack seo-affiliate \
+  --partner ozon --url https://example.ru --email owner@example.ru --yes
+```
+
+Команда доводит пустой каталог до проекта с конвейером за пять шагов:
+
+1. **каркас** — файлы стека (`scaffold` для `python-web`, `affiliate` для
+   `seo-affiliate`; у `seo-affiliate` обязательны `--partner`, `--url`, `--email`);
+2. **git** — `git init -b main` и один коммит с сообщением `каркас СТЕК: ИМЯ`
+   (образец: `каркас seo-affiliate: my-site`);
+3. **setup** — установка конвейера мастером в процессе (без пробной карточки ролей);
+4. **бриф** — `--answers FILE` или `--brief FILE` записывают `docs/BRIEF.md`, без них
+   остаётся готовый бриф каркаса;
+5. **план** — с `--plan` заказывается карточка автору плана по готовому брифу.
+
+Флаги: `--dry-run` печатает пять шагов и ничего не пишет; `--no-git` пропускает git;
+`--answers`/`--brief` задают источник брифа; `--plan` заказывает карточку; `--yes`
+отвечает на вопросы установки значениями по умолчанию.
+
+Оговорка: у `python-web` заготовки `docs/BRIEF.md` пока нет, поэтому `--plan` без
+`--answers`/`--brief` у него откажет на шаге «план». Повтор в непустом каталоге —
+отказ без единой записи.
+
+---
+
 ## Проекты под реферальные партнёрские программы
 
 Плагин умеет собрать сайт-каталог под реферальные программы партнёрок: каркас проекта,
@@ -818,6 +852,7 @@ hermes pipeline doctor      # установка, движок, борда, ра
 step_pipeline/
   plugin.yaml        манифест: версия, инструменты, схема настроек
   cli.py             команды `hermes pipeline …`
+  new_project.py     новый проект одной командой: каркас → git → setup → бриф → карточка плана
   setup_flow.py      мастер установки и обновления проекта
   snapshot.py        снимок состояния для панели и инструментов агента
   ui_server.py       локальный HTTP-сервер панели
@@ -849,6 +884,7 @@ hermes plugins validate step_pipeline   # манифест, инструмент
 
 ```bash
 hermes pipeline setup [--upgrade]        # установка или обновление в проекте
+hermes pipeline new ПУТЬ --stack python-web|seo-affiliate   # новый проект одной командой
 hermes pipeline status [--json]          # состояние и решение стража
 hermes pipeline run                      # один тик вручную
 hermes pipeline keeper --scan [--heal]   # смотритель: симптомы простоя и починки белого списка

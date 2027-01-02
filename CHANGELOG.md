@@ -27,6 +27,14 @@
 - Тесты: `tests/engine/test_fix_card.py` — три новых случая (`test_fix_answer_accepts_labels_in_one_line`, `test_fix_answer_missing_number_in_one_line_returned`, `test_fix_answer_glued_line_passes_form`).
 - Пометка: шаг 29-S3, риск `low`; выпуск оформит S11.
 
+**Новый проект одной командой: `hermes pipeline new ПУТЬ --stack python-web|seo-affiliate` доводит пустой каталог до проекта с конвейером за пять шагов — каркас, git init и первый коммит, setup, бриф, при `--plan` карточка автору плана; `--dry-run` печатает шаги и ничего не пишет. Шаг 30-S1, риск `normal`; выпуск оформит S8.**
+
+- `step_pipeline/new_project.py`: новый модуль `run_new(project, *, stack, name, answers, brief, plan, no_git, dry_run, yes, partner, url, email, owner, referral_link)` — проверки до первой записи (два источника брифа, имя, стек, seo-ключи на не-seo стеке, `parse_partners`/`parse_referral_links`), пять шагов (`scaffold.scaffold`/`affiliate.generate` с `dry_run=True`, `git init -b main` + коммит «каркас СТЕК: ИМЯ» + `rev-parse --short HEAD`, `setup_flow.run_setup` в процессе с `no_smoke=True` и `yes`, бриф через `brief.write_brief` с `force=True`, `architect.order`), коды 0/1/2, `--dry-run` без записей.
+- `step_pipeline/cli.py`: подкоманда `new` в `build_parser` (позиционный `ПУТЬ`, `--project`, `--stack`, `--name`, `--answers`, `--brief`, `--plan`, `--no-git`, `--dry-run`, `--yes`, seo-ключи `--partner`, `--url`, `--email`, `--owner`, `--referral-link`), `cmd_new` (пустой путь и путь двумя разными записями — код 2), `new` в списке команд `run`.
+- Тесты: `tests/test_new_project.py` — шесть случаев (`test_dry_run_prints_steps_and_writes_nothing`, `test_full_path_seo_affiliate_creates_pipeline_commit_and_card`, `test_setup_is_called_with_no_smoke_and_yes`, `test_nonempty_directory_is_refused_without_writes`, `test_no_git_skips_git_step`, `test_seo_keys_on_python_web_are_usage_error`).
+- `README.md`: раздел «Новый проект одной командой», строка в «Основные команды», `new_project.py` в дереве «Для разработчика»; `docs/CONTEXT.md`: §4 (дерево) и §6 (запись о шаге).
+- Пометка: шаг 30-S1, риск `normal`; `scaffold.py` и `affiliate.py` не менялись; выпуск оформит S8.
+
 ## 0.70.0 — 01.01.2027
 
 > Примечание: раздел описывает шаги S1–S7 плана 28 «Фабрика реферальных SEO-проектов»; выпуск 0.70.0 (версия в манифесте, тег `v0.70.0`, GitHub-релиз) и раскатка движка на проекты реестра оформлены шагом S8 01.01.2027.

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""CLI плагина: `hermes pipeline setup|status|run|ui|doctor|notify-test|config|plan|plan-mode`."""
+"""CLI плагина: `hermes pipeline setup|new|status|run|ui|doctor|notify-test|config|plan|plan-mode`."""
 from __future__ import annotations
 
 import argparse
@@ -14,6 +14,7 @@ try:
     from . import architect
     from . import brief as brief_mod
     from . import doctor
+    from . import new_project
     from . import novice
     from . import partners as partners_mod
     from . import plan_accept
@@ -30,6 +31,7 @@ except ImportError:  # pragma: no cover - отладка файлом
     import architect  # type: ignore
     import brief as brief_mod  # type: ignore
     import doctor  # type: ignore
+    import new_project  # type: ignore
     import novice  # type: ignore
     import partners as partners_mod  # type: ignore
     import plan_accept  # type: ignore
@@ -72,6 +74,28 @@ def build_parser(sp: argparse.ArgumentParser) -> None:
     setup.add_argument("--upgrade", action="store_true",
                        help="обновить только движок в уже поставленном проекте")
     setup.set_defaults(handler=cmd_setup)
+
+    new = sub.add_parser("new", help="новый проект одной командой: каркас, git, setup, "
+                                     "бриф, карточка плана")
+    new.add_argument("path", nargs="?", default="", metavar="ПУТЬ", help="каталог проекта")
+    new.add_argument("--project", default="", help="каталог проекта (то же, что ПУТЬ)")
+    new.add_argument("--stack", default="", help="стек: python-web|seo-affiliate")
+    new.add_argument("--name", default=None, help="имя проекта (по умолчанию — имя каталога)")
+    new.add_argument("--answers", default="", help="JSON-файл ответов брифа")
+    new.add_argument("--brief", default="", help="готовый файл docs/BRIEF.md")
+    new.add_argument("--plan", action="store_true", help="заказать карточку автору плана")
+    new.add_argument("--no-git", action="store_true", help="не выполнять git init и коммит")
+    new.add_argument("--dry-run", action="store_true",
+                     help="показать пять шагов и ничего не записать")
+    new.add_argument("--yes", action="store_true", help="без вопросов установки")
+    new.add_argument("--partner", action="append", default=[], metavar="ID[,ID]",
+                     help="id партнёрской программы (seo-affiliate)")
+    new.add_argument("--url", default="", help="адрес сайта (seo-affiliate)")
+    new.add_argument("--email", default="", help="почта владельца (seo-affiliate)")
+    new.add_argument("--owner", default="", help="владелец в подвале (seo-affiliate)")
+    new.add_argument("--referral-link", action="append", default=[], metavar="ID=URL",
+                     help="реферальная ссылка партнёра (seo-affiliate)")
+    new.set_defaults(handler=cmd_new)
 
     status = sub.add_parser("status", help="состояние конвейера и решение стража")
     status.add_argument("--project", default="")
@@ -281,6 +305,35 @@ PARTNERS_USAGE = ("usage: hermes pipeline partners list [--json] | show ID [--js
 
 def cmd_setup(args) -> int:
     return setup_flow.run_setup(args)
+
+
+def cmd_new(args) -> int:
+    """`hermes pipeline new ПУТЬ`: новый проект одной командой (план 30, S1).
+
+    Путь берётся из позиционного `ПУТЬ` или `--project`; оба пусты или заданы
+    по-разному — ошибка использования (код 2). Остальное решает `new_project.run_new`.
+    """
+    raw = str(getattr(args, "path", "") or "")
+    other = str(getattr(args, "project", "") or "")
+    if not raw and not other:
+        print("ошибка: укажи путь проекта: hermes pipeline new ПУТЬ --stack "
+              "python-web|seo-affiliate", file=sys.stderr)
+        return 2
+    if raw and other and (Path(raw).expanduser().resolve()
+                          != Path(other).expanduser().resolve()):
+        print("ошибка: путь указан дважды и по-разному", file=sys.stderr)
+        return 2
+    target = raw or other
+    return new_project.run_new(
+        Path(target).expanduser(), stack=getattr(args, "stack", ""),
+        name=getattr(args, "name", None), answers=getattr(args, "answers", ""),
+        brief=getattr(args, "brief", ""), plan=bool(getattr(args, "plan", False)),
+        no_git=bool(getattr(args, "no_git", False)),
+        dry_run=bool(getattr(args, "dry_run", False)),
+        yes=bool(getattr(args, "yes", False)),
+        partner=list(getattr(args, "partner", []) or []), url=getattr(args, "url", ""),
+        email=getattr(args, "email", ""), owner=getattr(args, "owner", ""),
+        referral_link=list(getattr(args, "referral_link", []) or []))
 
 
 def cmd_status(args) -> int:
@@ -1189,7 +1242,7 @@ def run(args) -> int:
     proj.setup_stdio()
     handler = getattr(args, "handler", None)
     if handler is None:
-        print("команды: setup | start | adopt | status | run | ui | doctor | notify-test | "
+        print("команды: setup | new | start | adopt | status | run | ui | doctor | notify-test | "
               "config | plan | plan-mode | partners | audit | update")
         return 0
     try:
