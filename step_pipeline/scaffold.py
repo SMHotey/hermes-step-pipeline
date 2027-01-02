@@ -14,16 +14,24 @@
 """
 from __future__ import annotations
 
+import json
 import py_compile
 import re
 import tempfile
 from pathlib import Path
+
+try:
+    from . import update
+except ImportError:  # pragma: no cover - отладка файлом
+    import update  # type: ignore
 
 DEFAULT_STACK = "python-web"
 #: имя стека -> каталог шаблона внутри `step_pipeline/templates/scaffold`
 STACKS: dict[str, str] = {DEFAULT_STACK: "python-web", "seo-affiliate": "seo-affiliate"}
 
 PLACEHOLDER = "{{name}}"
+#: маркер каркаса в корне проекта: признак для чек-листа (страж на него не опирается)
+MARKER_NAME = ".pipeline-scaffold.json"
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates" / "scaffold"
 #: ключ контекста каркаса: строчная латиница/цифры/подчёркивание, с буквы
 CONTEXT_KEY_RE = re.compile(r"^[a-z][a-z0-9_]*$")
@@ -105,6 +113,12 @@ def _compile_written(project: Path, files: list[Path]) -> None:
                     f"{relative.as_posix()}: {exc.msg}") from exc
 
 
+def _marker_text(name: str, stack: str) -> str:
+    """Текст маркера каркаса: `name`, `stack`, `version` (версия плагина из `update.local_version`)."""
+    payload = {"name": name, "stack": stack, "version": update.local_version()}
+    return json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+
+
 def _render_template(text: str, clean_name: str, context: dict[str, str]) -> str:
     """Подставить имя проекта и ключи контекста; остаток `{{` — отказ."""
     result = text.replace(PLACEHOLDER, clean_name)
@@ -147,8 +161,9 @@ def scaffold(project: Path | str, name: str, stack: str = DEFAULT_STACK,
             raise ScaffoldError(
                 f"в файле {relative.as_posix()} остался плейсхолдер: {fragment}")
         rendered.append((relative, text))
+    rendered.append((Path(MARKER_NAME), _marker_text(clean_name, stack)))
     if dry_run:
-        return [relative.as_posix() for relative in files]
+        return sorted(relative.as_posix() for relative, _ in rendered)
 
     project.mkdir(parents=True, exist_ok=True)
     written: list[str] = []

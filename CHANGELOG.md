@@ -42,6 +42,16 @@
 - `docs/PLAN-FORMAT.md`: §5 — правило копии обрезанного текста; строка `П30` §11.2 — сверка по классу и префиксу; `docs/CONTEXT.md`: §8 — первый пункт о шаге.
 - Пометка: шаг 29-S4, риск `normal`; golden-вердикты не менялись; выпуск оформит S11.
 
+**Контракт каркаса един для обоих стеков: `python-web` получил заготовку `docs/BRIEF.md` (7 разделов, пометка «заполни: hermes pipeline start»), оба стека — один гейт `scripts/check.py` (`check: ok`, код 0/1) и маркер `.pipeline-scaffold.json`. Шаг 30-S2, риск `normal`; выпуск оформит S8.**
+
+- `step_pipeline/templates/scaffold/python-web/docs/BRIEF.md`: заготовка брифа `python-web` — шапка с именем, пометка «заполни: hermes pipeline start», семь разделов `brief.SECTIONS` с подсказками `# `, строка `Стек: python-web`; `parse_brief` читает семь разделов, `validate_text` ругается на пустые «Замысел», «Пользователи», «Критерии успеха».
+- `step_pipeline/templates/scaffold/python-web/scripts/check.py`: единый гейт каркаса `python-web` (stdlib, без сети и pip) — шаги `pytest` (пропуск без `fastapi` или `pytest`) и `ruff` (пропуск `ruff: нет`), вывод `шаг <имя>: ok|пропущен|находки`, итог `check: ok` (код 0) или `check: провал: <шаги>` (код 1).
+- `step_pipeline/templates/scaffold/seo-affiliate/scripts/check.py`: тот же каркас и формат вывода — семь шагов по порядку CI (`unittest`, `sitegen --out dist`, `seo_audit`, `check_links`, `check_partner`, `check_content`, `check_legal`).
+- `step_pipeline/scaffold.py`: `MARKER_NAME = ".pipeline-scaffold.json"` и `_marker_text(name, stack)` (`name`, `stack`, `version` из `update.local_version()`, отступ 2); `scaffold.scaffold` дописывает маркер к отрендеренным файлам, ветка `dry_run` возвращает те же пути, включая маркер, и ничего не пишет.
+- Тесты: `tests/test_scaffold.py` — числа (14 файлов шаблона, 15 путей, 6 `.py`) и новые случаи (`test_template_files_include_brief_and_check_script`, `test_brief_stub_has_seven_sections_and_hints`, `test_marker_lists_name_stack_and_plugin_version`, `test_check_script_is_green_on_generated_project`, `test_check_script_skips_missing_tools_under_dash_s`); `tests/test_scaffold_affiliate.py` — числа (15 путей `python-web`, 44 файла `seo-affiliate`) и новые случаи (`test_template_files_include_check_script`, `test_marker_and_dry_run_for_seo_affiliate`, `test_check_script_green_on_generated_affiliate_project`, `test_check_script_fails_with_step_name_on_broken_project`); `tests/test_manifest_hygiene.py` — число файлов шаблона `python-web` в индексе 12 → 14.
+- `docs/CONTEXT.md`: §4 (строка `scaffold.py`) и §6 (запись шага); `README.md`, `step_pipeline/affiliate.py` и `step_pipeline/brief.py` не правились.
+- Пометка: шаг 30-S2, риск `normal`; `scripts/check.py` заменяет ручной прогон гейтов, не отменяя пять `seo-affiliate`-скриптов; выпуск оформит S8.
+
 ## 0.70.0 — 01.01.2027
 
 > Примечание: раздел описывает шаги S1–S7 плана 28 «Фабрика реферальных SEO-проектов»; выпуск 0.70.0 (версия в манифесте, тег `v0.70.0`, GitHub-релиз) и раскатка движка на проекты реестра оформлены шагом S8 01.01.2027.

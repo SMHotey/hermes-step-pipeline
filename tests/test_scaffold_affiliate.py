@@ -3,7 +3,7 @@
 
 Проверяется обещанное постановкой: «Готово =» плана, один и два партнёра, отказы
 ключей (код 1 и имя ключа в stderr), непустой каталог, `--dry-run`, прежний
-`python-web` (12 файлов и код 2 на новые ключи), сборка проекта на stdlib и тесты
+`python-web` (14 файлов шаблона и маркер и код 2 на новые ключи), сборка проекта на stdlib и тесты
 проекта, рендер markdown, маршруты и чистая пересборка, ошибки `sitegen`, контекст
 `scaffold`, отсутствие сети.
 """
@@ -22,19 +22,22 @@ import pytest
 
 import helpers  # noqa: F401  (загружает плагин и алиасы)
 import cli
-from step_pipeline import affiliate, scaffold
+from step_pipeline import affiliate, scaffold, update
 
 EXPECTED_PYTHON_WEB = {
     ".gitignore",
     ".github/workflows/ci.yml",
+    ".pipeline-scaffold.json",
     "README.md",
     "app/__init__.py",
     "app/main.py",
     "app/static/app.js",
     "app/templates/index.html",
+    "docs/BRIEF.md",
     "pyproject.toml",
     "requirements.txt",
     "run.py",
+    "scripts/check.py",
     "tests/__init__.py",
     "tests/test_app.py",
 }
@@ -82,9 +85,9 @@ def _generate(tmp_path: Path, monkeypatch, capsys, extra: list[str] | None = Non
     return tmp_path / name
 
 
-def _sub(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess:
+def _sub(cmd: list[str], cwd: Path, timeout: int = 120) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True,
-                          encoding="utf-8", errors="replace", timeout=120)
+                          encoding="utf-8", errors="replace", timeout=timeout)
 
 
 def _catalog_record(entry_id: str, status: str = "no_data") -> dict:
@@ -113,10 +116,10 @@ def test_ready_cli_generates_project_from_empty_dir(tmp_path: Path, monkeypatch,
     code = cli.run(_parse(["start", "--scaffold", str(target), *BASE]))
     captured = capsys.readouterr()
     assert code == 0, captured.err
-    assert "Каркас seo-affiliate: 42 файлов" in captured.out
+    assert "Каркас seo-affiliate: 44 файлов" in captured.out
     assert "Traceback" not in captured.err
     files = [item for item in target.rglob("*") if item.is_file()]
-    assert len(files) == 42
+    assert len(files) == 44
     site = json.loads((target / "site.json").read_text(encoding="utf-8"))
     assert site["name"] == "Гид"
     assert site["url"] == "https://example.ru"
@@ -326,7 +329,7 @@ def test_scaffold_context_substitutes_and_name_wins(tmp_path: Path,
     project = tmp_path / "demo"
     paths = scaffold.scaffold(project, "Демо", context={"project_slug": "demo-1",
                                                        "name": "Чужое"})
-    assert paths == ["readme.txt"]
+    assert paths == [".pipeline-scaffold.json", "readme.txt"]
     text = (project / "readme.txt").read_text(encoding="utf-8")
     assert text == "Имя: Демо, слаг: demo-1, имя из контекста: Демо"
 
@@ -385,12 +388,12 @@ def test_dry_run_lists_files_and_creates_nothing(tmp_path: Path, monkeypatch,
 
 # --- python-web и неизвестный стек ----------------------------------------------------
 
-def test_python_web_still_generates_twelve_files(tmp_path: Path, monkeypatch,
-                                                 capsys) -> None:
+def test_python_web_still_generates_fifteen_files(tmp_path: Path, monkeypatch,
+                                                  capsys) -> None:
     code, out, err = _run_cli(tmp_path, monkeypatch, capsys, ["--name", "demo"],
                               name="demo")
     assert code == 0, err
-    assert "Каркас python-web: 12 файлов" in out
+    assert "Каркас python-web: 15 файлов" in out
     project = tmp_path / "demo"
     paths = {item.relative_to(project).as_posix() for item in project.rglob("*")
              if item.is_file()}
@@ -573,3 +576,52 @@ def test_parse_partners_and_links() -> None:
     with pytest.raises(affiliate.AffiliateError) as exc:
         affiliate.parse_referral_links(["ozon=ftp://example.ru/a"])
     assert "--referral-link" in str(exc.value) and "ozon" in str(exc.value)
+
+
+# --- контракт каркаса: check.py и маркер (план 30, S2) --------------------------------
+
+def test_template_files_include_check_script() -> None:
+    files = [item.as_posix() for item in scaffold.template_files("seo-affiliate")]
+    assert "scripts/check.py" in files
+
+
+def test_marker_and_dry_run_for_seo_affiliate(tmp_path: Path, monkeypatch,
+                                              capsys) -> None:
+    project = _generate(tmp_path, monkeypatch, capsys)
+    payload = json.loads((project / ".pipeline-scaffold.json").read_text(encoding="utf-8"))
+    assert list(payload) == ["name", "stack", "version"]
+    assert payload == {"name": "Гид", "stack": "seo-affiliate",
+                       "version": update.local_version()}
+
+    code, out, err = _run_cli(tmp_path, monkeypatch, capsys, BASE + ["--dry-run"],
+                              name="dry")
+    assert code == 0, err
+    assert ".pipeline-scaffold.json" in out
+    assert not (tmp_path / "dry").exists()
+
+
+def test_check_script_green_on_generated_affiliate_project(tmp_path: Path, monkeypatch,
+                                                            capsys) -> None:
+    project = _generate(tmp_path, monkeypatch, capsys, [
+        "--stack", "seo-affiliate", "--partner", "ozon",
+        "--url", "https://example.ru", "--email", "owner@example.ru"])
+    result = _sub([sys.executable, "scripts/check.py"], project, timeout=180)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert result.stdout.strip().splitlines()[-1] == "check: ok"
+    assert "шаг sitegen: ok" in result.stdout
+
+
+def test_check_script_fails_with_step_name_on_broken_project(tmp_path: Path, monkeypatch,
+                                                             capsys) -> None:
+    project = _generate(tmp_path, monkeypatch, capsys, [
+        "--stack", "seo-affiliate", "--partner", "ozon",
+        "--url", "https://example.ru", "--email", "owner@example.ru"])
+    (project / "content" / "kontakty.md").unlink()
+    result = _sub([sys.executable, "scripts/check.py"], project, timeout=180)
+    assert result.returncode == 1, (result.stdout, result.stderr)
+    assert "check: провал:" in result.stdout
+    failed = result.stdout.strip().splitlines()[-1]
+    assert failed.startswith("check: провал:")
+    assert any(name in failed for name in ("unittest", "sitegen", "seo_audit",
+                                           "check_links", "check_partner",
+                                           "check_content", "check_legal"))

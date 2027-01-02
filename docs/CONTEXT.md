@@ -86,7 +86,8 @@ step_pipeline/
   brief.py           бриф проекта: стек, рендер, валидация (docs/BRIEF.md)
   partners.py        каталог партнёрских программ: схема, загрузка, CLI `partners`
   partners.json      встроенный каталог: четыре карточки (ozon, yandex-market, aviasales, ostrovok), все no_data
-  scaffold.py        каркас проекта: стеки python-web и seo-affiliate
+  scaffold.py        каркас проекта: стеки python-web и seo-affiliate; контракт каркаса —
+                     `docs/BRIEF.md`, `scripts/check.py`, маркер `.pipeline-scaffold.json`
   telegram.py        Bot API: getMe, getChat, getUpdates, sendMessage
   tools.py           инструменты агента pipeline_status / pipeline_run / pipeline_control
   ui_server.py       HTTP-сервер панели (stdlib)
@@ -140,6 +141,19 @@ tests/               тесты плагина; tests/engine/ — тесты д�
 
 ## 6. Состояние на 2026-11-18
 
+- **План 30 S2 (02.01.2027):** контракт каркаса у обоих существующих стеков: `python-web`
+  получил заготовку `docs/BRIEF.md` (семь разделов `brief.SECTIONS`, пустые поля с
+  подсказками `# `, строка `Стек: python-web`, пометка «заполни: hermes pipeline start»;
+  `parse_brief` читает все семь, `validate_text` ругается на три обязательных раздела),
+  оба стека — один гейт `scripts/check.py` (stdlib, без сети и pip: `python-web` — `pytest`
+  и `ruff` с пропуском без установленных пакетов, `seo-affiliate` — `unittest`, `sitegen`
+  и пять гейтов; итог `check: ok` и код 0, любая находка — код 1 строкой
+  `check: провал: …`) и маркер `.pipeline-scaffold.json` (`name`, `stack`, `version` из
+  `update.local_version()`, пишется `scaffold.scaffold`, учитывается в `dry_run`).
+  Тесты — `tests/test_scaffold.py` (заготовка брифа, маркер, `check.py` с `-S`),
+  `tests/test_scaffold_affiliate.py` (маркер, `--dry-run`, зелёный и красный `check.py`),
+  число файлов шаблона в `tests/test_manifest_hygiene.py` (14). Версия 0.71.0 не выпущена,
+  выпуск оформит S8; оговорку README про отсутствие заготовки у `python-web` правят S5/S8.
 - **План 30 S1 (02.01.2027):** `hermes pipeline new ПУТЬ --stack python-web|seo-affiliate` —
   новый проект одной командой из пяти шагов: каркас → `git init -b main` и один коммит
   «каркас СТЕК: ИМЯ» → setup мастером в процессе (`no_smoke=True`) → бриф из
