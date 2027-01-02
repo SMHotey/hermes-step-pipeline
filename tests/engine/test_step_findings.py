@@ -320,6 +320,100 @@ def test_registry_created_once_from_report(tmp_path: Path, hermes_stub: Path, mo
     assert "planloop:1:S1:fix:1" in {c["key"] for c in seen}
 
 
+# Живая находка 28-S8 F1 и её копия, обрезанная по первой строке пункта отчёта (28-S8 F4):
+# разбор берёт только первую строку, поэтому копия расходится с оригиналом на середине,
+# но общий префикс нормы — 68 из 70 символов короткой строки (план 29, S4).
+LONG_FINDING = ("F07 `$LOCALAPPDATA/hermes/plugins/step_pipeline/plugin.yaml::version` — "
+                "корневая установленная копия плагина осталась 0.69.0 (ревизия ad61624…), "
+                "0.70.0 стоит только в profiles/pipeline/plugins/step_pipeline")
+
+REPORT_TRUNCATED_COPY = """## ВЕРДИКТ: REQUEST_CHANGES
+
+## Находки
+
+- [блокирующая] F07 `$LOCALAPPDATA/hermes/plugins/step_pipeline/plugin.yaml::version (и
+  profiles/pipeline/plugins/step_pipeline: 0.70.0)
+"""
+
+STRICT_PREFIX_LINE = ("- [блокирующая] F07 `$LOCALAPPDATA/hermes/plugins/step_pipeline/"
+                      "plugin.yaml::version — корневая установленная копия плагина")
+REPORT_STRICT_PREFIX = ("## ВЕРДИКТ: REQUEST_CHANGES\n\n## Находки\n\n"
+                        + STRICT_PREFIX_LINE + "\n")
+
+
+def _registry_with_long(project: Path, text: str) -> tuple[Any, Path]:
+    """Реестр шага из одной блокирующей строки `text` и путь к нему."""
+    p = gate.resolve_paths(config_mod.load(project), "1")
+    path = gate.step_findings_path(p, "S1")
+    gate.add_findings(path, [row("блокирующая", text)], gate.STEP_FINDINGS_HEADER,
+                      gate.STEP_FINDINGS_KEYS, "шага", "step-",
+                      kinds=gate.STEP_FINDING_KINDS)
+    return p, path
+
+
+def test_step_finding_copy_truncated_by_first_line_not_added(project: Path):
+    """Копия длинной находки, обрезанная по первой строке отчёта, в реестр не пишется."""
+    p, path = _registry_with_long(project, LONG_FINDING)
+    (project / REPORT_REL).write_text(REPORT_TRUNCATED_COPY, encoding="utf-8")
+
+    rows = gate.ensure_step_findings(p, STEP, REPORT_REL)
+    assert [r["id"] for r in rows] == ["F1"]
+    assert len(registry_rows(path)) == 1
+    assert len(gate.open_step_findings({"step_findings": rows})) == 1
+
+    # Строгая копия: короткая строка — точный префикс нормы длинной — тоже дубль.
+    (project / REPORT_REL).write_text(REPORT_STRICT_PREFIX, encoding="utf-8")
+    rows = gate.ensure_step_findings(p, STEP, REPORT_REL)
+    assert [r["id"] for r in rows] == ["F1"]
+    assert len(registry_rows(path)) == 1
+
+
+def test_step_finding_other_same_class_is_added(project: Path):
+    """Настоящая другая находка того же класса пишется второй строкой реестра."""
+    p, path = _registry_with_long(project, LONG_FINDING)
+    report = REPORT_TRUNCATED_COPY + (
+        "- [блокирующая] docs/CONTEXT.md::§8 — нет записи о дедупликации реестра находок\n")
+    (project / REPORT_REL).write_text(report, encoding="utf-8")
+
+    rows = gate.ensure_step_findings(p, STEP, REPORT_REL)
+    assert [r["id"] for r in rows] == ["F1", "F2"]
+    assert rows[1]["kind"] == "блокирующая"
+    assert "нет записи" in rows[1]["text"]
+    assert rows[1]["status"] == "не блокирует"
+    assert len(registry_rows(path)) == 2
+    assert len(gate.open_step_findings({"step_findings": rows})) == 1
+
+
+def test_step_finding_same_text_other_class_is_added(project: Path):
+    """Тот же текст другого класса — новая строка, а не копия (§S4, C4)."""
+    p, path = _registry_with_long(project, F1_TEXT)
+    report = ("## ВЕРДИКТ: REQUEST_CHANGES\n\n## Находки\n\n"
+              "- [значимая] F04 step_pipeline/engine/gate.py — реестр шага не заводится "
+              "на первом круге\n")
+    (project / REPORT_REL).write_text(report, encoding="utf-8")
+
+    rows = gate.ensure_step_findings(p, STEP, REPORT_REL)
+    assert [r["id"] for r in rows] == ["F1", "F2"]
+    assert rows[1]["kind"] == "значимая"
+    assert rows[1]["status"] == "не блокирует"
+    assert len(registry_rows(path)) == 2
+    assert len(gate.open_step_findings({"step_findings": rows})) == 1
+
+
+def test_step_finding_short_prefix_is_not_a_copy(project: Path):
+    """Обрезанный текст короче 20 символов копией не считается — граница C5."""
+    p, path = _registry_with_long(
+        project, "docs/CONTEXT.md — нет записи о дедупликации реестра находок в §8")
+    report = "## ВЕРДИКТ: REQUEST_CHANGES\n\n## Находки\n\n- [блокирующая] docs/CONTEXT.md\n"
+    (project / REPORT_REL).write_text(report, encoding="utf-8")
+
+    rows = gate.ensure_step_findings(p, STEP, REPORT_REL)
+    assert [r["id"] for r in rows] == ["F1", "F2"]
+    assert rows[1]["text"] == "docs/CONTEXT.md"
+    assert rows[1]["status"] == "не блокирует"
+    assert len(registry_rows(path)) == 2
+
+
 def test_second_round_sees_only_open_findings(tmp_path: Path, hermes_stub: Path,
                                               monkeypatch):
     """Круг 2 видит только открытые строки: F1 на месте, закрытая F2 — нет."""

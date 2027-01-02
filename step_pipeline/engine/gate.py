@@ -2582,6 +2582,11 @@ def add_findings(path, items: list[dict], header: tuple = FINDINGS_HEADER,
     return result
 
 
+#: Минимальная длина общего префикса нормированных текстов (символов), при которой
+#: строка отчёта считается копией уже записанной находки того же класса (план 29, S4).
+STEP_FINDING_COPY_MIN = 20
+
+
 def _finding_norm(text, limit: int = 120) -> str:
     """Нормализованный текст находки — ключ сверки строк между кругами (13-S2, §4.4).
 
@@ -2590,6 +2595,30 @@ def _finding_norm(text, limit: int = 120) -> str:
     """
     raw = str(text or "").replace("`", "").replace("*", "").replace("__", "")
     return " ".join(raw.split()).lower()[:limit]
+
+
+def _step_finding_copy(old: dict, new: dict) -> bool:
+    """`new` — копия уже записанной строки `old` реестра находок шага (план 29, S4).
+
+    Копией считается тот же класс находки и либо точное равенство нормализованных
+    текстов, либо общий префикс не короче `STEP_FINDING_COPY_MIN` символов и не меньше
+    4/5 длины короткой строки. Разбор отчёта берёт только первую строку пункта
+    (`step_finding_rows`), поэтому копия длинной находки обрывается на середине и
+    равенством норм не ловится. Тот же текст другого класса — не копия, а новая строка.
+    """
+    if str(old.get("kind") or "") != str(new.get("kind") or ""):
+        return False
+    a, b = _finding_norm(old.get("text")), _finding_norm(new.get("text"))
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    n = 0
+    for x, y in zip(a, b):
+        if x != y:
+            break
+        n += 1
+    return n >= STEP_FINDING_COPY_MIN and n * 5 >= min(len(a), len(b)) * 4
 
 
 def step_finding_rows(text) -> list[dict]:
@@ -2636,6 +2665,11 @@ def ensure_step_findings(p: Paths, step: dict, report_rel: str) -> list[dict]:
       раздела «Находки» читался бы как «находок нет» и стирал бы память круга;
     - строка, текст которой уже есть в реестре, не добавляется: цитата прошлого круга —
       не новая находка;
+    - строка, чей нормализованный текст совпал с уже записанной строкой того же класса
+      или почти покрыл её начало (общий префикс не короче 20 символов и не меньше 4/5
+      короткой строки), — копия пункта отчёта, обрезанного по первой строке, и не
+      пишется; тот же текст другого класса — новая строка; копия среди строк одного
+      отчёта тоже отсекается (сравнение идёт и по уже принятым `fresh`);
     - статусы существующих строк страж не переписывает: их ставит ревьюер фактом.
 
     Ошибки чтения и разбора реестра наружу не глотаются (`GateError`, `OSError`,
@@ -2650,12 +2684,11 @@ def ensure_step_findings(p: Paths, step: dict, report_rel: str) -> list[dict]:
     except OSError:
         return current
     fresh: list[dict] = []
-    known = {_finding_norm(item.get("text")) for item in current}
+    known = list(current)
     for row in step_finding_rows(text):
-        key = _finding_norm(row["text"])
-        if key in known:
+        if any(_step_finding_copy(item, row) for item in known):
             continue
-        known.add(key)
+        known.append(row)
         fresh.append(row)
     if not fresh:
         return current

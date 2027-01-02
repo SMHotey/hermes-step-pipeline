@@ -21,7 +21,7 @@ ARCHITECTURE = REPO / "docs" / "ARCHITECTURE.md"
 
 # Потолки файлов — замер на начало шага (факт, без запаса).
 FILE_BUDGETS = {
-    "step_pipeline/engine/gate.py": 11824,
+    "step_pipeline/engine/gate.py": 11857,
     "step_pipeline/ui_server.py": 5301,
     "step_pipeline/snapshot.py": 1916,
     "step_pipeline/engine/keeper_heal.py": 2104,
