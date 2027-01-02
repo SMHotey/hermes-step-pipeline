@@ -21,6 +21,12 @@
 - Тесты: `tests/engine/test_prompt_findings.py` — шесть новых случаев (`test_owner_only_finding_stops_owner`, `test_owner_with_zamysel_goes_prompt_fix`, `test_closed_owner_finding_is_ordinary_move`, `test_owner_class_in_prompt_kinds_and_unknown_class_still_error`, `test_cards_print_owner_class`, `test_owner_finding_autonomy_accepts_prompt`) и две обновлённые проверки формата строки открытой находки (`F1 (гейт-исполнение): …`); `tests/test_size_budget.py` — потолки по факту (`gate.py` 11824, `build_ctx` 386).
 - Пометка: шаг 29-S2, риск `normal`; golden-вердикты не менялись; выпуск оформит S11.
 
+**Форма ответа правок принимает метки в одной строке: ответ карточки правок, где метки `F1:` / `F4:` стоят в одной строке (так приходит `kanban_complete`), признаётся полным; возвратов „без формы“ из-за склейки строк больше нет. Шаг 29-S3, риск `low`; выпуск оформит S11.**
+
+- `step_pipeline/engine/card_texts.py`: помощник `_answer_chunks` режет строку ответа по началу метки формы (lookahead на `F<номер>:` + одна из `gate.FIX_ANSWER_FORMS`, маркер списка снимается с каждого куска, пустые куски отбрасываются); `fix_answer_problems` проверяет каждый кусок; `_answer_line_ok` и правила доказательства (командный токен, реестр плана) не менялись.
+- Тесты: `tests/engine/test_fix_card.py` — три новых случая (`test_fix_answer_accepts_labels_in_one_line`, `test_fix_answer_missing_number_in_one_line_returned`, `test_fix_answer_glued_line_passes_form`).
+- Пометка: шаг 29-S3, риск `low`; выпуск оформит S11.
+
 ## 0.70.0 — 01.01.2027
 
 > Примечание: раздел описывает шаги S1–S7 плана 28 «Фабрика реферальных SEO-проектов»; выпуск 0.70.0 (версия в манифесте, тег `v0.70.0`, GitHub-релиз) и раскатка движка на проекты реестра оформлены шагом S8 01.01.2027.

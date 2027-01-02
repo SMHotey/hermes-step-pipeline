@@ -1551,17 +1551,39 @@ def fix_answer_text(card: dict) -> str:
     return "\n".join(str(card.get(key) or "") for key in ("result", "summary")).strip()
 
 
+def _answer_chunks(line: str) -> list[str]:
+    """Куски строки ответа: строка режется по началу метки формы (29-S3).
+
+    `kanban_complete` склеивает ответ в одну строку (`F1: …; F4: …`), поэтому метка
+    ищется lookahead'ом в любом месте строки: словесная граница, буква `F`, номер,
+    двоеточие и дословно одна из форм `gate.FIX_ANSWER_FORMS`. Упоминание номера без
+    формы (`в реестр плана F4`) меткой не считается и строку не режет. С куска снимается
+    маркер списка, пустые куски отбрасываются.
+    """
+    import gate  # проводка по Д3: подмены gate.* доезжают до перенесённой функции
+    forms = "|".join(re.escape(form) for form in gate.FIX_ANSWER_FORMS)
+    label = re.compile(rf"(?=\bF\d+\s*:\s*(?:{forms})\b)")
+    chunks: list[str] = []
+    for piece in re.split(label, line):
+        piece = gate._ANSWER_BULLET_RE.sub("", piece.strip()).strip()
+        if piece:
+            chunks.append(piece)
+    return chunks
+
+
 def fix_answer_problems(open_ids: list[str], text: str) -> list[str]:
     """ID строк реестра шага, по которым ответа формы нет; порядок — как в `open_ids`.
 
     Чистая функция, как `step_key`: без путей, состояния и subprocess. Один номер может
     быть отвечен несколькими строками — годится любая, где правила формы выполнены;
-    повтор номера не ошибка. Пустой список — ответ по форме есть у каждого номера.
+    повтор номера не ошибка. Строка режется и по метке в её середине (`_answer_chunks`):
+    `kanban_complete` склеивает ответ в одну строку, и вторая метка иначе не видна.
+    Пустой список — ответ по форме есть у каждого номера.
     """
-    import gate  # проводка по Д3: подмены gate.* доезжают до перенесённой функции
-    lines = [gate._ANSWER_BULLET_RE.sub("", raw) for raw in str(text or "").splitlines()]
+    chunks = [chunk for raw in str(text or "").splitlines()
+              for chunk in _answer_chunks(raw)]
     return [fid for fid in open_ids
-            if fid and not any(_answer_line_ok(fid, line) for line in lines)]
+            if fid and not any(_answer_line_ok(fid, chunk) for chunk in chunks)]
 
 
 def fix_return_cards(cards: list[dict], round_no: int) -> list[dict]:

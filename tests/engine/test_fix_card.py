@@ -282,3 +282,57 @@ def test_answer_in_run_summary_counts(tmp_path: Path, hermes_stub: Path, monkeyp
     assert res["decision"]["action"] == "create_review", res["decision"]
     assert not [key for key in {card["key"] for card in cards(hermes_stub)}
                 if key.endswith(":return")], "возврат заказан по ответу из summary"
+
+
+# ─────────── склейка ответа в одну строку (29-S3) ───────────
+
+def test_fix_answer_accepts_labels_in_one_line():
+    """Метки `F1:` / `F4:` в одной строке — полный ответ; начало абзаца не ломается."""
+    glued = ("F1: исправлено — step_pipeline/engine/card_texts.py — "
+             "pytest tests/engine/test_fix_card.py → 10 passed; "
+             "F4: исправлено — docs/CONTEXT.md — grep -c fix_answer → 3")
+    assert gate.fix_answer_problems(["F1", "F4"], glued) == [], glued
+
+    three = ("F1: исправлено — gate.py — pytest -q; "
+             "F2: не находка — класса нет в коде — grep -n 'def decide' gate.py; "
+             "F3: вне объёма шага — в реестр плана F7")
+    assert gate.fix_answer_problems(["F1", "F2", "F3"], three) == [], three
+
+    bullets = ("- F1: исправлено — gate.py — pytest -q; "
+               "- F4: вне объёма шага — в реестр плана F7")
+    assert gate.fix_answer_problems(["F1", "F4"], bullets) == [], bullets
+
+    # Метка в начале абзаца и многострочный ответ — как раньше.
+    assert gate.fix_answer_problems(["F1"], FORMAL) == [], FORMAL
+    multi = (FORMAL + "\nF4: не находка — класса нет — grep -n 'def decide' gate.py")
+    assert gate.fix_answer_problems(["F1", "F4"], multi) == [], multi
+
+
+def test_fix_answer_missing_number_in_one_line_returned():
+    """Неполный ответ и ответ без доказательства по-прежнему возвращаются формой."""
+    only_f1 = ("F1: исправлено — step_pipeline/engine/card_texts.py — pytest -q")
+    assert gate.fix_answer_problems(["F1", "F4"], only_f1) == ["F4"], only_f1
+
+    no_proof = ("F1: исправлено — gate.py — всё хорошо; "
+                "F4: исправлено — gate.py — всё хорошо")
+    assert gate.fix_answer_problems(["F1", "F4"], no_proof) == ["F1", "F4"], no_proof
+
+    no_colon = ("F1: исправлено — gate.py — pytest -q; "
+                "F4 — исправлено — gate.py — pytest -q")
+    assert gate.fix_answer_problems(["F1", "F4"], no_colon) == ["F4"], no_colon
+
+
+def test_fix_answer_glued_line_passes_form(tmp_path: Path, hermes_stub: Path,
+                                           monkeypatch):
+    """Склеенная одна строка ответа проходит форму: возврата карточки нет, идёт ревью."""
+    _root, p, spy, _seen = stand_e2e(tmp_path, hermes_stub, monkeypatch)
+    res = gate.run_gate(p, notify_fn=quiet, create_card=spy)
+    assert res["decision"]["action"] == "create_fix", res["decision"]
+    glued = ("F1: исправлено — step_pipeline/engine/gate.py — "
+             "pytest tests/engine/test_fix_card.py → 10 passed; "
+             "F4: исправлено — docs/CONTEXT.md — grep -c fix_answer → 3")
+    complete(hermes_stub, ":fix:1", result=glued)
+
+    res = gate.run_gate(p, notify_fn=quiet, create_card=spy)
+    assert res["decision"]["action"] == "create_review", res["decision"]
+    assert "planloop:1:S1:fix:1:return" not in {card["key"] for card in cards(hermes_stub)}
