@@ -322,7 +322,13 @@ PROMPT_FINDINGS_KEYS = ("id", "kind", "text", "action", "status")
 # правки, а не степень важности.
 PROMPT_FINDING_STATUS = {"замысел": "открыто", "двусмысленность": "открыто",
                          "гейт-исполнение": "открыто", "формат-стража": "не блокирует",
-                         "стиль": "не блокирует"}
+                         "стиль": "не блокирует", "владелец": "открыто"}
+# Классы находки постановки (план 29, S2) — отдельный словарь, а не общий `FINDING_KINDS`:
+# `владелец` — класс-маршрут постановки («нужен коммит или решение владельца»), реестру
+# плана он не положен, а точный состав `FINDING_KINDS` держит чужой тест. Шапка реестра
+# постановки — псевдоним шапки реестра шага, поэтому словарь передаётся явным `kinds=`.
+PROMPT_FINDING_KINDS = ("замысел", "двусмысленность", "формат-стража", "гейт-исполнение",
+                        "стиль", "владелец")
 # Классы находок в отчёте ревью шага (план 13, S1): метка в квадратных скобках в пункте
 # раздела «Находки». Сверка вердикта с классами решает, откроется ли круг правок, поэтому
 # разбор один: `report_finding_classes` считает, `_decide_base` решает.
@@ -3600,7 +3606,8 @@ def build_ctx(p: Paths) -> dict:
             findings_text = read_findings_text(prompt_findings_file)
             ctx["prompt_findings"] = prompt_findings_status(
                 parse_findings(findings_text, prompt_findings_file,
-                               PROMPT_FINDINGS_HEADER, PROMPT_FINDINGS_KEYS))
+                               PROMPT_FINDINGS_HEADER, PROMPT_FINDINGS_KEYS,
+                               kinds=PROMPT_FINDING_KINDS))
             ctx["prompt_findings_exists"] = bool(findings_text.strip())
         except (GateError, OSError, ValueError) as exc:
             ctx["prompt_findings"] = []
@@ -5493,7 +5500,7 @@ def open_prompt_findings_lines(ctx: dict) -> list[str]:
     Колонки «Шаг» у реестра постановки нет — постановка принадлежит одному шагу, и
     повторять его в каждой строке незачем.
     """
-    return [f"{item.get('id')}: {item.get('text')} — {item.get('action')}"
+    return [f"{item.get('id')} ({item.get('kind')}): {item.get('text')} — {item.get('action')}"
             for item in (ctx.get("prompt_findings") or [])
             if str(item.get("status") or "") == "открыто"]
 
@@ -6085,6 +6092,28 @@ def _prompt_zero_fix(ctx: dict, sid: str, fixes: list[dict]) -> dict | None:
                        f"(круг {round_no}: {', '.join(open_ids)} — открыты)")}
 
 
+def _prompt_owner_fix(ctx: dict, sid: str) -> dict | None:
+    """Находка класса `владелец` — стоп владельцу с её текстом вместо круга правок.
+
+    Класс `владелец` значит «нужен коммит или решение владельца» (правка вне репозитория,
+    push, миграция, прод-операция, ответ человека): переписыванием постановки это не
+    закрывается, и круг `:promptfix` тратился впустую. Стоп ставится, только когда ВСЕ
+    открытые находки шага этого класса: смешанный реестр идёт прежним кругом правок.
+
+    `kind: owner` — стоп снимает только владелец через `--resume`; если находка всё ещё
+    открыта, следующий тик снова даёт тот же стоп, и это правильно.
+    """
+    open_rows = [item for item in (ctx.get("prompt_findings") or [])
+                 if str(item.get("status") or "") == "открыто"]
+    if not open_rows:
+        return None
+    if any(str(item.get("kind") or "") != "владелец" for item in open_rows):
+        return None
+    texts = [f"{item.get('id')}: {item.get('text')}" for item in open_rows]
+    return {"action": "stop", "step": sid, "kind": "owner",
+            "reason": f"шаг ждёт владельца: {'; '.join(texts)}"}
+
+
 def _prompt_latest_card(fixes: list[dict], stales: list[dict]) -> tuple[dict, str, str] | None:
     """Самая свежая карточка двух серий, её глагол и существительное для причины.
 
@@ -6384,6 +6413,12 @@ def _prompt_review_decision(ctx: dict, step: dict) -> dict | None:
     open_count = len(active_view.get("open") or [])
     report_verdict = str(active_view.get("report") or "")
     if active != "APPROVE":
+        # Находка класса `владелец` (план 29, S2) — первым действием: стоп владельцу с
+        # текстом находки, а не круг правок и не общие «круги исчерпаны». В автономии
+        # постановка принимается как есть, шаг стартует (`PLAN-FORMAT.md` §7b).
+        owner = _prompt_owner_fix(ctx, sid)
+        if owner is not None:
+            return None if ctx.get("autonomy") else owner
         # Бюджет считает действующий вердикт: отчёт APPROVE при открытой находке круги
         # расходует так же, как REQUEST_CHANGES. Текст и число стопа прежние — они
         # закреплены тестом `test_prompt_fix_rounds_exhausted_stops`.

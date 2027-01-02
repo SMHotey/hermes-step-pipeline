@@ -392,7 +392,7 @@ def test_conflict_falls_through_to_registry(stand, monkeypatch):
     assert gate.load_stop(p) is None
 
     title, body = [item for item in seen if "переписать постановку" in item[0]][-1]
-    assert "F1: тест 3 не изолирует профиль" in body, body
+    assert "F1 (гейт-исполнение): тест 3 не изолирует профиль" in body, body
     assert "(круг 1 из 2)" in body, "предел кругов из конфигурации не попал в карточку"
 
 
@@ -655,7 +655,7 @@ def test_fix_card_speaks_registry_verdict(stand, monkeypatch):
     title, body = [item for item in seen if "переписать постановку" in item[0]][-1]
     assert "вернуло REQUEST_CHANGES" not in body, body
     assert "1 открытых находок (отчёт: APPROVE)" in body, body
-    assert "F1: тест 3 не изолирует профиль" in body, body
+    assert "F1 (гейт-исполнение): тест 3 не изолирует профиль" in body, body
 
 
 # ─────────────────────── ветви правила «0 закрытых» и битого реестра ───────────────────────
@@ -713,3 +713,150 @@ def test_broken_registry_blocks_review_card(stand):
     board = Path(db)                                  # борда ещё не создана: карточек не было
     assert not board.exists() or not any(":promptreview" in key for key in keys_of(board))
     assert gate.load_stop(p) is not None
+
+
+# ───────────────────────────── класс находки `владелец` (29-S2) ─────────────────────────────
+
+def owner_row(num: int = 1, text: str = "нужен коммит владельца: правка вне репозитория") -> tuple:
+    """Строка реестра класса `владелец` со статусом `открыто`."""
+    return (f"F{num}", "владелец", text, "решение владельца", "открыто")
+
+
+def test_owner_only_finding_stops_owner(stand):
+    """Единственная открытая находка класса `владелец` — стоп владельцу с её текстом."""
+    root, p, db = stand
+    write_plan(root, plan_body(3))
+    write_prompt(root, "S1", recon="1111111")
+    write_findings(root, [owner_row(1)])
+    res = gate.run_gate(p, execute=True, notify_fn=quiet)
+    assert res["decision"]["action"] == "create_prompt_review", res["decision"]
+    complete(db, ":promptreview")
+    write_report(root, "REQUEST_CHANGES")
+
+    res = gate.run_gate(p, execute=True, notify_fn=quiet)
+    decision = res["decision"]
+    assert decision["action"] == "stop", decision
+    assert decision["kind"] == "owner", decision
+    assert decision["reason"].startswith("шаг ждёт владельца: "), decision["reason"]
+    assert "F1" in decision["reason"], decision["reason"]
+    assert "нужен коммит владельца: правка вне репозитория" in decision["reason"], decision
+    assert "planloop:1:S1:promptfix:1" not in keys_of(db), "круг правок заказывать нельзя"
+    stop = gate.load_stop(p)
+    assert stop is not None and stop.get("kind") == "owner", stop
+    assert "нужен коммит владельца: правка вне репозитория" in (stop.get("reason") or ""), stop
+
+
+def test_owner_with_zamysel_goes_prompt_fix(stand):
+    """Смешанный реестр (`владелец` + `замысел`) идёт прежним кругом правок."""
+    root, p, db = stand
+    write_plan(root, plan_body(3))
+    write_prompt(root, "S1", recon="1111111")
+    write_findings(root, [owner_row(1), ("F2", "замысел", "шаг без входа", "добавить вход",
+                                          "открыто")])
+    res = gate.run_gate(p, execute=True, notify_fn=quiet)
+    assert res["decision"]["action"] == "create_prompt_review", res["decision"]
+    complete(db, ":promptreview")
+    write_report(root, "REQUEST_CHANGES")
+
+    res = gate.run_gate(p, execute=True, notify_fn=quiet)
+    decision = res["decision"]
+    assert decision["action"] == "create_prompt_fix", decision
+    assert decision["action"] != "stop"
+    assert "2 открытых находок" in decision["reason"], decision["reason"]
+    assert "planloop:1:S1:promptfix:1" in keys_of(db)
+    assert gate.load_stop(p) is None
+
+
+def test_closed_owner_finding_is_ordinary_move(stand):
+    """Закрытая находка класса `владелец` — обычный ход: шаг стартует, стопа нет."""
+    root, p, db = stand
+    write_plan(root, plan_body(3))
+    write_prompt(root, "S1", recon="1111111")
+    write_findings(root, [("F1", "владелец", "нужен коммит владельца", "решение владельца",
+                           "закрыто")])
+    res = gate.run_gate(p, execute=True, notify_fn=quiet)
+    assert res["decision"]["action"] == "create_prompt_review", res["decision"]
+    complete(db, ":promptreview")
+    write_report(root, "REQUEST_CHANGES")
+
+    res = gate.run_gate(p, execute=True, notify_fn=quiet)
+    assert res["decision"]["action"] == "create_step", res["decision"]
+    assert "planloop:1:S1:step" in keys_of(db)
+    assert not any(":promptfix:" in key for key in keys_of(db))
+    assert gate.load_stop(p) is None
+
+
+def test_owner_class_in_prompt_kinds_and_unknown_class_still_error(project):
+    """Класс `владелец` — в словаре постановки, но не в общем `FINDING_KINDS`."""
+    assert "владелец" in gate.PROMPT_FINDING_KINDS
+    assert "владелец" not in gate.FINDING_KINDS
+    assert gate.FINDING_KINDS == ("замысел", "двусмысленность", "формат-стража",
+                                  "гейт-исполнение", "стиль")
+
+    write_findings(project, [owner_row(1)])
+    path = Path(project) / FINDINGS_REL
+    rows = gate.load_findings(path, gate.PROMPT_FINDINGS_HEADER, gate.PROMPT_FINDINGS_KEYS,
+                              kinds=gate.PROMPT_FINDING_KINDS)
+    assert rows[0]["kind"] == "владелец", rows
+
+    # Статус из класса: подпись «не блокирует» переписывается, `закрыто` остаётся.
+    status = gate.prompt_findings_status([
+        {"id": "F1", "kind": "владелец", "status": "не блокирует"},
+        {"id": "F2", "kind": "владелец", "status": "закрыто"}])
+    assert [row["status"] for row in status] == ["открыто", "закрыто"], status
+
+    write_findings(project, [("F1", "хотелка", "т", "д", "открыто")])
+    with pytest.raises(gate.GateError) as exc:
+        gate.load_findings(path, gate.PROMPT_FINDINGS_HEADER, gate.PROMPT_FINDINGS_KEYS,
+                           kinds=gate.PROMPT_FINDING_KINDS)
+    assert "класс" in str(exc.value), str(exc.value)
+
+
+def test_cards_print_owner_class(stand, monkeypatch):
+    """Карточка ревью и карточка промптера печатают класс `владелец`, не маскируя его."""
+    root, p, db = stand
+    write_prompt(root, "S1", recon="1111111")
+    write_findings(root, [owner_row(1), ("F2", "замысел", "шаг без входа",
+                                          "добавить вход", "открыто")])
+    report_rel = gate.prompt_review_rel(p, "S1")
+    prompt = gate.prompt_rel(p, "S1")
+    body = gate.prompt_review_card_body(p, STEP, report_rel, prompt)
+    assert "не читается" not in body, body
+    assert "F1" in body and "владелец" in body, body
+    assert "шаг ждёт владельца" in body, body
+
+    lines = gate.open_prompt_findings_lines(ctx_with("REQUEST_CHANGES", [
+        {"id": "F1", "kind": "владелец", "text": "т", "action": "д", "status": "открыто"}]))
+    assert lines == ["F1 (владелец): т — д"], lines
+
+    seen, spy = spy_cards(monkeypatch)
+    write_plan(root, plan_body(3))
+    res = gate.run_gate(p, execute=True, notify_fn=quiet, create_card=spy)
+    assert res["decision"]["action"] == "create_prompt_review", res["decision"]
+    complete(db, ":promptreview")
+    write_report(root, "REQUEST_CHANGES")
+    res = gate.run_gate(p, execute=True, notify_fn=quiet, create_card=spy)
+    assert res["decision"]["action"] == "create_prompt_fix", res["decision"]
+    title, fix_body = [item for item in seen if "переписать постановку" in item[0]][-1]
+    assert "F1 (владелец):" in fix_body, fix_body
+    assert "F2 (замысел):" in fix_body, fix_body
+
+
+def test_owner_finding_autonomy_accepts_prompt(stand):
+    """В полной автономии находка `владелец` не держит: постановка принята, шаг стартует."""
+    root, p, db = stand
+    set_config(root, autonomy=True)
+    p = paths(root)
+    write_plan(root, plan_body(3))
+    write_prompt(root, "S1", recon="1111111")
+    write_findings(root, [owner_row(1)])
+    res = gate.run_gate(p, execute=True, notify_fn=quiet)
+    assert res["decision"]["action"] == "create_prompt_review", res["decision"]
+    complete(db, ":promptreview")
+    write_report(root, "REQUEST_CHANGES")
+
+    res = gate.run_gate(p, execute=True, notify_fn=quiet)
+    assert res["decision"]["action"] == "create_step", res["decision"]
+    assert "planloop:1:S1:step" in keys_of(db)
+    assert not any(":promptfix:" in key for key in keys_of(db))
+    assert gate.load_stop(p) is None
