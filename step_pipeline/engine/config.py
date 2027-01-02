@@ -213,7 +213,7 @@ DEFAULTS: dict = {
     # Выключено — поведение проектов не меняется. Интервалов не больше двух: владелец
     # просил два (ночь и обед), а длинный список настраивать руками никто не будет.
     # Окно может идти через полночь (`23:00`–`07:00`); конец окна — не включается.
-    "quiet_hours": {"enabled": False, "windows": []},
+    "quiet_hours": {"enabled": False, "windows": [], "scope": "pause"},
     "kanban": {"tenant": "plan"},
     "git": {"commit": True, "push": True},
     # Уведомления владельцу. Выключено — сообщения идут в stdout (видит `hermes cron runs`).
@@ -357,6 +357,18 @@ PAUSE_TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 # Предел интервалов паузы: два. Больше окон — это уже расписание смен, а не «поставить
 # паузу на ночь и на обед»; предел держится и в панели, и в движке одним числом.
 PAUSE_WINDOWS_MAX = 2
+
+# Режим тихих часов (план 29, S5): `pause` — окна глушат тик (как было), `notify` — окна
+# глушат только уведомления, тик идёт. Значения вне списка — ошибка конфигурации.
+QUIET_SCOPES = ("pause", "notify")
+QUIET_SCOPE_DEFAULT = "pause"
+#: Строка режима окон для витрины: одна и та же в health, панели и CLI.
+QUIET_SCOPE_LINES = {"pause": "окна: пауза", "notify": "окна: только уведомления"}
+
+
+def quiet_scope_line(scope: object) -> str:
+    """Строка режима окон; неизвестное значение — строка умолчания, не исключение."""
+    return QUIET_SCOPE_LINES.get(str(scope), QUIET_SCOPE_LINES[QUIET_SCOPE_DEFAULT])
 
 
 def _deep_merge(base: dict, override: dict) -> dict:
@@ -979,22 +991,29 @@ def _pause_time(value: object, where: str) -> int:
 
 
 def _quiet_hours(value: object) -> dict:
-    """Окна паузы по расписанию: `enabled` и до двух интервалов `ЧЧ:ММ`–`ЧЧ:ММ`.
+    """Окна тихих часов: `enabled`, до двух интервалов `ЧЧ:ММ`–`ЧЧ:ММ` и `scope`.
 
-    Пустой список окон законен и при `enabled: true`: пауза включена, но расписания нет —
-    тики идут круглосуточно (так настройка, начатая в панели, не выключает конвейер, пока
+    `scope`: `pause` (умолчание — окна глушат тик) или `notify` (окна глушат только
+    уведомления, тик идёт); иное значение — ошибка с именем поля. Пустой список окон
+    законен и при `enabled: true`: пауза включена, но расписания нет — тики идут
+    круглосуточно (так настройка, начатая в панели, не выключает конвейер, пока
     интервалы не заданы). Пересечение окон не ошибка: два окна — это «когда не работать»,
     и лишнее покрытие ни на что не влияет.
     """
     default = DEFAULTS["quiet_hours"]
     if value is None:
-        return {"enabled": bool(default["enabled"]), "windows": []}
+        return {"enabled": bool(default["enabled"]), "windows": [],
+                "scope": QUIET_SCOPE_DEFAULT}
     if not isinstance(value, dict):
         raise ConfigError(f"quiet_hours должен быть объектом JSON, получено: {value!r}")
     enabled = value.get("enabled", default["enabled"])
     if not isinstance(enabled, bool):
         raise ConfigError(f"quiet_hours.enabled должен быть true или false, "
                           f"получено: {enabled!r}")
+    scope = value.get("scope", default["scope"])
+    if not isinstance(scope, str) or scope not in QUIET_SCOPES:
+        raise ConfigError(f"quiet_hours.scope: ожидается pause или notify, "
+                          f"получено: {scope!r}")
     raw_windows = value.get("windows")
     if raw_windows is None:
         raw_windows = []
@@ -1019,7 +1038,7 @@ def _quiet_hours(value: object) -> dict:
             raise ConfigError(f"quiet_hours.windows[{index}]: интервал "
                               f"{window['from']}–{window['to']} уже задан")
         windows.append(window)
-    return {"enabled": enabled, "windows": windows}
+    return {"enabled": enabled, "windows": windows, "scope": scope}
 
 
 def _hhmm(minutes: int) -> str:
@@ -1035,20 +1054,27 @@ def _in_window(minute: int, start: int, end: int) -> bool:
 
 
 def pause_state(cfg: Config, now: float | None = None) -> dict:
-    """Пауза по расписанию на момент *now* (epoch; локальное время ОС, как у сводки).
+    """Тихие часы на момент *now* (epoch; локальное время ОС, как у сводки).
 
-    Одна форма ответа и для панели, и для CLI, и для тика: `enabled`, `windows`, `paused`,
-    `window` (активное окно или None), `until` (конец окна) и `reason` — готовая строка,
-    которую можно показать владельцу. Часы читаются ровно здесь: решение о паузе —
-    функция состояния и времени, без модели и без истории.
+    Одна форма ответа и для панели, и для CLI, и для тика: `enabled`, `windows`,
+    `scope` и `scope_line` (режим окон и его готовая строка), `in_window` (окно
+    действует сейчас, при любом режиме), `paused` (тик на паузе: окно действует и
+    `scope == "pause"`), `window` (активное окно или None), `until` (конец окна) и
+    `reason` — готовая строка для владельца. Часы читаются ровно здесь: решение о
+    тихих часах — функция состояния и времени, без модели и без истории.
     """
     data = cfg.quiet_hours if isinstance(cfg.quiet_hours, dict) else {}
     windows = list(data.get("windows") or [])
     enabled = bool(data.get("enabled"))
+    scope = data.get("scope")
+    if not isinstance(scope, str) or scope not in QUIET_SCOPES:
+        scope = QUIET_SCOPE_DEFAULT
     moment = time.time() if now is None else float(now)
     local = time.localtime(moment)
     minute = local.tm_hour * 60 + local.tm_min
-    state = {"enabled": enabled, "windows": windows, "paused": False, "window": None,
+    state = {"enabled": enabled, "windows": windows, "scope": scope,
+             "scope_line": quiet_scope_line(scope), "in_window": False,
+             "paused": False, "window": None,
              "until": "", "at": time.strftime("%H:%M", local), "reason": ""}
     if not enabled:
         state["reason"] = "пауза по расписанию выключена"
@@ -1060,16 +1086,32 @@ def pause_state(cfg: Config, now: float | None = None) -> dict:
         start = _pause_time(window.get("from"), "quiet_hours.windows.from")
         end = _pause_time(window.get("to"), "quiet_hours.windows.to")
         if _in_window(minute, start, end):
-            state.update({
-                "paused": True, "window": window, "until": window["to"],
-                "reason": (f"пауза по расписанию: окно {window['from']}–{window['to']} "
-                           f"действует (сейчас {state['at']}), тики до {window['to']}"),
-            })
+            state.update({"in_window": True, "window": window, "until": window["to"]})
+            if scope == "notify":
+                state["reason"] = (
+                    f"тихие часы: окно {window['from']}–{window['to']} действует "
+                    f"(сейчас {state['at']}), тики идут, уведомления до {window['to']} "
+                    f"не отправляются")
+            else:
+                state.update({
+                    "paused": True,
+                    "reason": (f"пауза по расписанию: окно {window['from']}–{window['to']} "
+                               f"действует (сейчас {state['at']}), тики до {window['to']}"),
+                })
             return state
-    state["reason"] = ("пауза по расписанию: сейчас не окно ("
-                       + ", ".join(f"{w['from']}–{w['to']}" for w in windows)
-                       + "), тики идут")
+    span = ", ".join(f"{w['from']}–{w['to']}" for w in windows)
+    if scope == "notify":
+        state["reason"] = (f"тихие часы: сейчас не окно ({span}), "
+                           f"тики идут, уведомления уходят")
+    else:
+        state["reason"] = f"пауза по расписанию: сейчас не окно ({span}), тики идут"
     return state
+
+
+def quiet_notify(cfg: Config, now: float | None = None) -> bool:
+    """Окна глушат только уведомления (scope notify в окне), тик при этом идёт."""
+    state = pause_state(cfg, now)
+    return bool(state.get("in_window")) and state.get("scope") == "notify"
 
 
 @dataclass(frozen=True)

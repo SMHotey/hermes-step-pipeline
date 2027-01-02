@@ -18,6 +18,7 @@ import pytest
 
 import config as config_mod
 import gate
+import health
 from engine_kit import cards, make_project
 
 
@@ -61,7 +62,7 @@ def night_project(tmp_path: Path, hermes_stub: Path, monkeypatch):
 def test_defaults_have_pause_off(project: Path):
     """Умолчание — выключено: поведение проектов, не знающих о ключе, не меняется."""
     cfg = config_mod.load(project)
-    assert cfg.quiet_hours == {"enabled": False, "windows": []}
+    assert cfg.quiet_hours == {"enabled": False, "windows": [], "scope": "pause"}
     assert config_mod.pause_state(cfg, moment(23, 30))["paused"] is False
 
 
@@ -197,3 +198,160 @@ def test_owner_stop_ignores_pause(night_project: Path, monkeypatch):
     stop = json.loads((night_project / ".pipeline" / "state" / "plan_1_stop.json")
                       .read_text(encoding="utf-8"))
     assert stop["reason"] == "остановка владельца"
+
+
+# ───────────────────────────── режим тихих часов (29-S5) ─────────────────────────────
+
+@pytest.mark.parametrize("value", ["тишина", 1, True, None])
+def test_bad_scope_is_config_error(project: Path, value):
+    """Мусор в `quiet_hours.scope` — ошибка с именем поля, а не молчаливое умолчание."""
+    write_hours(project, {"enabled": True, "windows": [], "scope": value})
+    with pytest.raises(config_mod.ConfigError) as exc:
+        config_mod.load(project)
+    assert "quiet_hours.scope" in str(exc.value), str(exc.value)
+
+
+def test_scope_notify_state_fields(night_project: Path):
+    """`scope: notify` в окне — окно действует, но тик идёт; без ключа — прежняя пауза."""
+    write_hours(night_project, {"enabled": True, "scope": "notify",
+                                "windows": [{"from": "23:00", "to": "07:00"},
+                                            {"from": "13:00", "to": "14:00"}]})
+    cfg = config_mod.load(night_project)
+    state = config_mod.pause_state(cfg, moment(23, 30))
+    assert state["scope"] == "notify"
+    assert state["scope_line"] == "окна: только уведомления"
+    assert state["in_window"] is True
+    assert state["paused"] is False
+    assert state["window"] == {"from": "23:00", "to": "07:00"}
+    assert state["until"] == "07:00"
+    assert "тики идут" in state["reason"] and "не отправляются" in state["reason"]
+    day = config_mod.pause_state(cfg, moment(10, 0))
+    assert day["in_window"] is False and day["paused"] is False
+    assert "сейчас не окно" in day["reason"]
+
+    write_hours(night_project, {"enabled": True,
+                                "windows": [{"from": "23:00", "to": "07:00"}]})
+    cfg = config_mod.load(night_project)
+    old = config_mod.pause_state(cfg, moment(23, 30))
+    assert old["scope"] == "pause" and old["scope_line"] == "окна: пауза"
+    assert old["in_window"] is True and old["paused"] is True
+
+
+def test_scope_notify_lets_tick_run_in_window(night_project: Path, hermes_stub: Path,
+                                              tmp_path: Path, capsys, monkeypatch):
+    """В notify-окне тик идёт и заказывает карточку; без ключа — прежняя пауза тика."""
+    control = make_project(tmp_path / "quiet-control", require_prompt=False)
+    write_hours(control, {"enabled": True,
+                          "windows": [{"from": "23:00", "to": "07:00"}]})
+    monkeypatch.setenv("PIPELINE_REPO", str(control))
+    monkeypatch.setattr(gate, "_now", lambda: moment(23, 30))
+    assert gate.main(["--run"]) == 0
+    assert created_cards(hermes_stub) == []
+    capsys.readouterr()          # вывод паузы контроля не мешает JSON ниже
+
+    write_hours(night_project, {"enabled": True, "scope": "notify",
+                                "windows": [{"from": "23:00", "to": "07:00"}]})
+    monkeypatch.setenv("PIPELINE_REPO", str(night_project))
+    assert gate.main(["--plan", "1", "--run", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["decision"]["action"] != "paused"
+    assert [card["key"] for card in created_cards(hermes_stub)] == ["planloop:1:S1:step"]
+
+
+def test_scope_notify_silences_notify_in_window(night_project: Path, monkeypatch):
+    """В notify-окне уведомление не уходит и не пишется в журнал; вне окна — уходит."""
+    monkeypatch.delenv("PIPELINE_STATE_DIR", raising=False)
+    write_hours(night_project, {"enabled": True, "scope": "notify",
+                                "windows": [{"from": "23:00", "to": "07:00"}]})
+    path = night_project / "pipeline.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data.setdefault("notify", {})["enabled"] = True
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    cfg = config_mod.load(night_project)
+    monkeypatch.setenv(str(cfg.notify["token_env"]), "123:ABC")
+    monkeypatch.setenv(str(cfg.notify["chat_env"]), "42")
+    calls: list[object] = []
+
+    class FakeResponse:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self) -> bytes:
+            return b'{"ok":true}'
+
+    def opener(request, timeout=None, context=None):
+        calls.append(request)
+        return FakeResponse()
+
+    monkeypatch.setattr(gate.urllib.request, "urlopen", opener)
+    monkeypatch.setattr(gate.time, "sleep", lambda seconds: None)
+    journal = Path(cfg.state_dir) / health.NOTIFY_FILE
+
+    monkeypatch.setattr(gate, "_now", lambda: moment(23, 30))
+    assert gate.notify(cfg, "текст") is False
+    assert calls == []
+    assert not journal.exists() or journal.read_text(encoding="utf-8").strip() == ""
+
+    monkeypatch.setattr(gate, "_now", lambda: moment(10, 0))
+    assert gate.notify(cfg, "текст") is True
+    assert len(calls) == 1
+    rows = [json.loads(line) for line in journal.read_text(encoding="utf-8").splitlines() if line]
+    assert len(rows) == 1 and rows[0]["ok"] is True
+
+
+def test_scope_notify_digest_deferred_out_of_window(night_project: Path, monkeypatch):
+    """Сводка в notify-окне не отправляется и не сгорает на отметке дня."""
+    write_hours(night_project, {"enabled": True, "scope": "notify",
+                                "windows": [{"from": "09:00", "to": "13:00"}]})
+    cfg = config_mod.load(night_project)
+    marker = Path(cfg.state_dir) / gate.DIGEST_FILE
+    monkeypatch.setattr(gate, "_now", lambda: moment(10, 30))
+    assert gate.send_digest(cfg) is False
+    assert not marker.exists()
+    monkeypatch.setattr(gate, "_now", lambda: moment(14, 0))
+    assert gate.send_digest(cfg) is True
+    assert marker.exists()
+    assert gate.send_digest(cfg) is False
+
+
+def test_scope_notify_health_brief_prints_mode(night_project: Path, capsys, monkeypatch):
+    """Витрина печатает режим окон: «окна: только уведомления» и «окна: пауза» без ключа."""
+    write_hours(night_project, {"enabled": True, "scope": "notify",
+                                "windows": [{"from": "23:00", "to": "07:00"}]})
+    monkeypatch.setattr(gate, "_now", lambda: moment(23, 30))
+    assert gate.main(["--health", "--brief"]) == 0
+    out = capsys.readouterr().out
+    lines = [line for line in out.splitlines() if line.strip()]
+    assert len(lines) == 1 and "окна: только уведомления" in lines[0], out
+    cfg = config_mod.load(night_project)
+    data = health.collect(night_project, cfg, now=moment(23, 30))
+    assert data["quiet_hours"]["scope"] == "notify"
+    assert "окна: только уведомления" in health.render_text(data)
+
+    write_hours(night_project, {"enabled": True,
+                                "windows": [{"from": "23:00", "to": "07:00"}]})
+    assert gate.main(["--health", "--brief"]) == 0
+    assert "окна: пауза" in capsys.readouterr().out
+
+
+def test_scope_notify_snapshot_carries_scope(night_project: Path, hermes_stub: Path,
+                                             capsys, monkeypatch):
+    """Снимок панели несёт режим окон: scope, scope_line, in_window и paused."""
+    write_hours(night_project, {"enabled": True, "scope": "notify",
+                                "windows": [{"from": "23:00", "to": "07:00"}]})
+    monkeypatch.setattr(gate, "_now", lambda: moment(23, 30))
+    assert gate.main(["--snapshot", "--json"]) == 0
+    pause = json.loads(capsys.readouterr().out)["pause"]
+    assert pause["scope"] == "notify"
+    assert pause["scope_line"] == "окна: только уведомления"
+    assert pause["paused"] is False and pause["in_window"] is True
+
+    write_hours(night_project, {"enabled": True,
+                                "windows": [{"from": "23:00", "to": "07:00"}]})
+    assert gate.main(["--snapshot", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["pause"]["scope"] == "pause"

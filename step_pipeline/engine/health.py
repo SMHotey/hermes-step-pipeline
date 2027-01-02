@@ -721,7 +721,7 @@ def report(cfg: config_mod.Config, project: Path | str | None = None, *,
 
 def collect(project: Path | str | None, cfg: config_mod.Config,
             now: float | None = None) -> dict:
-    """Собрать витрину: планы, стопы, карточки, доставка, смотритель, тик.
+    """Собрать витрину: планы, стопы, карточки, доставка, смотритель, тик, тихие часы.
 
     `now` — epoch; `None` означает `time.time()`. Часы приходят параметром (Д3): тик
     передаёт `gate._now()`, тесты — своё число, и внутри модуля одна точка чтения часов.
@@ -742,6 +742,9 @@ def collect(project: Path | str | None, cfg: config_mod.Config,
         "notify": _notify(cfg),
         "keeper": _keeper(cfg, moment),
         "tick": _tick(cfg, moment),
+        # Тихие часы: тот же словарь, что у `--pause` (`scope`, `scope_line`, `paused`,
+        # `in_window`, окно, причина); панель показывает режим окон этими данными.
+        "quiet_hours": config_mod.pause_state(cfg, moment),
         # Остаток докладов: кого правило срока ещё не доложило (Д3). Витрина только
         # считает; отправка — `health.report` из тика и обхода (граница 1).
         "due": due_reports(stops, cfg, now=moment, marks=load_marks(cfg),
@@ -794,11 +797,13 @@ def render_brief(data: dict, stop_age_minutes: int = 30) -> str:
                        f" (план {oldest.get('plan')}, {oldest.get('code') or 'без кода'})")
     running = cards.get("running") or []
     running_text = ", ".join(str(card.get("id")) for card in running) or "никого"
+    scope_line = str((data.get("quiet_hours") or {}).get("scope_line") or "окна: пауза")
     return (f"планы: {len(plans)} (ведётся {len(driven)}); "
             f"стопов старше {limit} мин: {len(stale)}{oldest_text}; "
             f"в работе: {running_text}; "
             f"смотритель: {keeper.get('note') or 'нет данных'}; "
-            f"{notify.get('note') or 'доставка: нет данных'}")
+            f"{notify.get('note') or 'доставка: нет данных'}; "
+            f"{scope_line}")
 
 
 def render_text(data: dict) -> str:
@@ -877,6 +882,8 @@ def render_text(data: dict) -> str:
                  + f" план {tick.get('plan') or '—'} шаг {tick.get('step') or '—'}"
                  f" — {tick.get('action') or '—'}"
                  + (f"; {tick['note']}" if tick.get("note") else ""))
+    # Режим тихих часов — отдельной строкой рядом с тиком: пауза окон или только уведомления.
+    lines.append(str((data.get("quiet_hours") or {}).get("scope_line") or "окна: пауза"))
     # Строка «к докладу» здесь не печатается: её заказывает флаг `--escalate` (§5 п. 7),
     # иначе в тексте она стоит дважды — из витрины и из ветви `main`.
     return "\n".join(lines)

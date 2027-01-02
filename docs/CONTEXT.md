@@ -397,6 +397,15 @@ tests/               тесты плагина; tests/engine/ — тесты д�
   `tests/test_ui_server.py`
   (`test_save_config_writes_quiet_hours`, `test_pause_rules_match_engine`). Снимок отдаёт
   паузу ключом `quiet_hours`: ключ `pause` занят глобальной паузой панели.
+  С шага 29-S5 у `quiet_hours` есть необязательный `scope`: `pause` (умолчание — окна
+  глушат тик, поведение прежнее) и `notify` (окна не дают паузы тика — тик идёт, но
+  уведомления в окне не отправляются). В `pause_state` `paused` значит «тик на паузе»
+  (`in_window and scope == "pause"`), `in_window` — «окно действует» при любом режиме,
+  `scope_line` — строка режима («окна: пауза» / «окна: только уведомления»); единственный
+  предикат «окно глушит уведомления» — `config.quiet_notify`, его зовут `gate.notify` и
+  отметки `send_digest`, `approval_notice`, `watch_idle`, `attention` (подавлено —
+  отметка не ставится, уведомление уйдёт после окна). Тесты —
+  `tests/engine/test_quiet_hours.py`.
 - Установка: `<hermes_home>/plugins/step_pipeline` (мастер `install.sh`/`install.ps1`
   или `hermes plugins install <repo>/step_pipeline`).
 - Демо-проект для проверки — отдельный каталог без предметной логики, план
@@ -429,6 +438,15 @@ python -m sitegen --out dist && python scripts/seo_audit.py && python scripts/ch
 **Проверка адаптивности панели.** Сузьте окно до ≤ 600 px (400 px в инструментах разработчика): вкладки листаются по горизонтали и сворачиваются кнопкой «Разделы», таблицы показываются карточками с подписями столбцов (`data-label`), кнопки и поля не ниже 44 px, а при `prefers-reduced-motion: reduce` анимации отключены. В консоли ширина прокрутки документа (`document.documentElement.scrollWidth`) не должна превышать ширину окна (`window.innerWidth`). Отданная страница сверяется с git-блобом: `git show HEAD:step_pipeline/ui/index.html | sha256sum | cut -c1-12` равен `ui_sha` из `/api/health` (у установленной копии `$LOCALAPPDATA/hermes/plugins/step_pipeline/ui/index.html` тот же хеш). Файл рабочего дерева в CRLF-выкладке даёт другой хеш — панель отдаёт LF-копию, совпадающую с git-блобом.
 
 ## 8. Грабли, уже пойманные (не наступать снова)
+
+- **Тихие часы: `paused` — тик на паузе, окно действует — `in_window`, план 29 S5, 02.01.2027.**
+  В `quiet_hours.scope: notify` тик в окне идёт (карточки, коммиты), уведомления глушит
+  `config.quiet_notify` в `gate.notify`; отметки подавленного не ставятся (`send_digest`,
+  `approval_notice`, `watch_idle`, `attention`), иначе сводка и тревога сгорали бы на окне.
+  Для проектов без ключа `scope` — `pause`, поведение и тексты `reason` прежние.
+  `keeper_heal`/`observer`/`questions`/`ui_server`/UI — вне шага: форма настроек панели
+  пишет только `enabled` и `windows`, поэтому заданный руками `scope` после «Сохранить»
+  вернётся к `pause` (долг UI); `snapshot.py` режим уже несёт из `pause_state`.
 
 - **Копия находки реестра шага не задваивается: класс и префикс, план 29 S4, 02.01.2027.**
   `ensure_step_findings` сверяет не голый текст, а (класс, нормированный текст до 120 символов)
@@ -1657,6 +1675,7 @@ python -m step_pipeline.stats "$BENCH"      # шесть чисел стенда
 | `notify` | `<state>/notify.jsonl` — журнал доставки: `last_ok_at`, `last_error_at`, `unreachable_since` (начало серии отказов), `code` последней строки, `sent_24h`/`failed_24h`, `check` (только при `--notify`) |
 | `keeper` | `<state>/keeper_last_scan.json` — отметку пишет сам скан (шаг 24-S4): `ts`, `at`, `symptoms`, `healed`, `version`, `pid`; `keeper.jsonl` не читается (пишется только при починке) |
 | `tick` | последняя запись `<state>/history.jsonl`; `ok` — свежесть, порог `TICK_STALE_MINUTES` = 60 мин |
+| `quiet_hours` | `config.pause_state(cfg, now)` — окна и `scope`, `paused`/`in_window`, `scope_line` (строка режима для витрины) |
 
 Витрина не зовёт `gate.decide`/`plan_view`/`build_ctx` и не импортирует `gate` вовсе:
 иначе цикл модулей и второе мнение вместо факта. Цена выбора измерена — 0,33 с против

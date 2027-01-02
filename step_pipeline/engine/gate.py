@@ -7561,9 +7561,14 @@ def notify(cfg: config_mod.Config, text: str) -> bool:
 
     Исход каждой отправки пишется строкой в журнал доставки (Д1); сигнатура `-> bool`
     не меняется, вызывающих двенадцать и их правка дороже побочной записи.
+    В тихих часах (`quiet_hours.scope: notify`, окно действует) сообщение не уходит:
+    печатается в stderr и возвращается `False` — ни сети, ни строки журнала.
     """
     prefix = str(cfg.notify.get("prefix") or "")
     msg = f"{prefix}{text}" if prefix else text
+    if config_mod.quiet_notify(cfg, _now()):
+        print(f"[notify] тихие часы — сообщение не отправлено: {msg}", file=sys.stderr)
+        return False
     if not cfg.notify.get("enabled"):
         # stderr, не stdout: `--json` должен остаться чистым JSON для UI и инструментов.
         # Журнал не пишется (Д4): «ok: true» без отправки сделал бы его ложью.
@@ -7725,6 +7730,10 @@ def attention_ready(cfg: config_mod.Config, reason: str,
 def attention(cfg: config_mod.Config, text: str, reason: str, say=None,
               gap: float = ATTENTION_GAP) -> bool:
     """Отправить тревогу владельцу (с оглядкой на частоту). True — сообщение ушло."""
+    if config_mod.quiet_notify(cfg, _now()):
+        # Отметку не ставим: иначе тревога сгорит на ATTENTION_GAP и не уйдёт после окна.
+        print(f"[attention] тихие часы — тревога не отправлена: {reason}", file=sys.stderr)
+        return False
     if not attention_ready(cfg, reason, gap=gap):
         return False
     (say or (lambda value: notify(cfg, value)))(text)
@@ -7942,6 +7951,8 @@ def watch_idle(cfg: config_mod.Config, p: Paths, ctx: dict, decision: dict,
     gap_passed = (not isinstance(notice_at, (int, float))
                   or now - float(notice_at) >= WATCHDOG_NOTICE_GAP)
     notice = now - since >= hours * 3600 and (changed or gap_passed)
+    # В тихих часах напоминание подавлено и отметка не пишется: оно уйдёт после окна.
+    notice = notice and not config_mod.quiet_notify(cfg, now)
     if notice:
         if decision.get("stalled"):
             # Строка простоя уже несёт возраст, карточку и команду — второй раз их не
@@ -8057,6 +8068,9 @@ def approval_notice(p: Paths, ctx: dict, decision: dict, say=None) -> bool:
     state = ctx.get("state") or {}
     if state.get(APPROVAL_NOTICE_KEY):
         return False
+    if config_mod.quiet_notify(p.cfg, _now()):
+        # Отметка не тратится: одно уведомление на план уйдёт после окна тихих часов.
+        return False
     reason = str(decision.get("reason") or "план не утверждён")
     (say or (lambda text: notify(p.cfg, text)))(
         f"⛔ план {p.plan_id} не ведётся: {reason}")
@@ -8113,7 +8127,13 @@ def digest_text(cfg: config_mod.Config, rows: list[dict]) -> str:
 
 
 def send_digest(cfg: config_mod.Config, say=None) -> bool:
-    """Суточная сводка: одна на проект, после notify.digest_at, отметка в state_dir (D2, D7)."""
+    """Суточная сводка: одна на проект, после notify.digest_at, отметка в state_dir (D2, D7).
+
+    В тихих часах сводка не отправляется и отметка не ставится: она уйдёт первым тиком
+    после окна в те же сутки, а не сгорит на отметке дня.
+    """
+    if config_mod.quiet_notify(cfg, _now()):
+        return False
     marker = Path(cfg.state_dir) / DIGEST_FILE
     try:
         sent = json.loads(marker.read_text(encoding="utf-8"))
@@ -11403,7 +11423,7 @@ def report_health(cfg: config_mod.Config) -> dict:
     try:
         pause = config_mod.pause_state(cfg, _now())
         return health.report(cfg, Path(cfg.repo), now=_now(),
-                             paused=bool(pause.get("paused")),
+                             paused=bool(pause.get("in_window")),
                              send=lambda text: notify(cfg, text))
     except Exception as exc:  # noqa: BLE001 - доклад не повод останавливать конвейер
         print(f"[health] доклад не отправлен: {exc}", file=sys.stderr)

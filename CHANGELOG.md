@@ -52,6 +52,15 @@
 - `docs/CONTEXT.md`: §4 (строка `scaffold.py`) и §6 (запись шага); `README.md`, `step_pipeline/affiliate.py` и `step_pipeline/brief.py` не правились.
 - Пометка: шаг 30-S2, риск `normal`; `scripts/check.py` заменяет ручной прогон гейтов, не отменяя пять `seo-affiliate`-скриптов; выпуск оформит S8.
 
+**Тихие часы умеют быть «тихо для уведомлений» без паузы тика: у `quiet_hours` появился `scope` (`pause` — умолчание, окна глушат тик; `notify` — окна глушат только уведомления, тик идёт), панель и `health` показывают режим окон. Шаг 29-S5, риск `normal`; выпуск оформит S11.**
+
+- `step_pipeline/engine/config.py`: константы `QUIET_SCOPES = ("pause", "notify")`, `QUIET_SCOPE_DEFAULT = "pause"`, `QUIET_SCOPE_LINES` и `quiet_scope_line(scope)`; `DEFAULTS["quiet_hours"]["scope"] = "pause"`; `_quiet_hours` разбирает `scope` (иное — `ConfigError` с именем поля); `pause_state` отдаёт `scope`, `scope_line`, `in_window`, `paused = in_window and scope == "pause"`, тексты `reason` для `scope: notify` («тихие часы: окно … действует …, тики идут, уведомления до … не отправляются» / «сейчас не окно …, тики идут, уведомления уходят»); `quiet_notify(cfg, now)` — единственный предикат «окно глушит уведомления».
+- `step_pipeline/engine/gate.py`: `notify` в notify-окне печатает `[notify] тихие часы — сообщение не отправлено: …` в stderr и возвращает `False` без сети и строки `notify.jsonl`; отметки не ставятся в `send_digest` (сводка уйдёт после окна в те же сутки), `approval_notice`, `watch_idle` и `attention` (тревога не сгорает на `ATTENTION_GAP`); `report_health` передаёт `paused=bool(pause.get("in_window"))`.
+- `step_pipeline/engine/health.py`: `collect` отдаёт секцию `quiet_hours` из `config.pause_state`; `render_text` — отдельная строка `scope_line`; `render_brief` — `…; окна: пауза` / `…; окна: только уведомления`.
+- Тесты: `tests/engine/test_quiet_hours.py` — семь новых случаев (`test_bad_scope_is_config_error`, `test_scope_notify_state_fields`, `test_scope_notify_lets_tick_run_in_window`, `test_scope_notify_silences_notify_in_window`, `test_scope_notify_digest_deferred_out_of_window`, `test_scope_notify_health_brief_prints_mode`, `test_scope_notify_snapshot_carries_scope`), ожидание `test_defaults_have_pause_off` дополнено `"scope": "pause"`; `tests/test_size_budget.py` — потолок `gate.py` по факту (`11857` → `11877`).
+- `docs/CONTEXT.md`: §6 (абзац о `scope`), §12 (строка `quiet_hours` в таблице «Что читает»), §8 (первый пункт — `paused`/`in_window`, долг UI).
+- Пометка: шаг 29-S5, риск `normal`; `pipeline.json` проекта не менялся; выпуск оформит S11.
+
 ## 0.70.0 — 01.01.2027
 
 > Примечание: раздел описывает шаги S1–S7 плана 28 «Фабрика реферальных SEO-проектов»; выпуск 0.70.0 (версия в манифесте, тег `v0.70.0`, GitHub-релиз) и раскатка движка на проекты реестра оформлены шагом S8 01.01.2027.
