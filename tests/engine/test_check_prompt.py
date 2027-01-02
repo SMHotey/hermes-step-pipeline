@@ -177,11 +177,10 @@ def test_spec_missing_fails_c7_at_high_risk():
     level, msg = results["C7"]
     assert level == "FAIL", results
     assert "Спека" in msg
-    # Строк результата столько же, сколько было: C7 совмещает ревью и спеку (D1).
-    # `9` вместо `8` — отдельная строка W2 про артефакт шага (17-S6): она про постановку,
-    # а не про C7, и проверка «C7 не плодит строк» держится вторым утверждением.
+    # Строк результата десять: девять прежних и C8 про потолок объёма (29-S1). Счётчик —
+    # учёт новой проверки; «C7 не плодит строк» держится вторым утверждением.
     rows = ctk.check_prompt(GOOD, "reviewer", "", risk="high")
-    assert len(rows) == 9
+    assert len(rows) == 10
     assert [code for _level, code, _msg in rows].count("C7") == 1
 
 
@@ -218,3 +217,45 @@ def test_spec_checked_by_cli_flag(tmp_path, capsys):
     assert ctk.main([str(path), "--risk", "high"]) == 1
     out = capsys.readouterr().out
     assert "C7" in out and "Спека" in out
+
+
+# ───────────────── потолок объёма постановки: C8 (29-S1) ─────────────────
+
+def pad_to(text: str, size: int, filler: str = "x") -> str:
+    """Дополнить текст наполнителем до точной длины `size` в символах."""
+    assert len(text) <= size, (len(text), size)
+    return text + filler * (size - len(text))
+
+
+def test_prompt_at_max_chars_passes_c8():
+    """Ровно 45 000 символов — годно: граница включительная."""
+    text = pad_to(GOOD, ctk.MAX_PROMPT_CHARS)
+    assert len(text) == 45000
+    assert codes(text)["C8"] == "PASS"
+    assert all(level != "FAIL" for level, _c, _m in ctk.check_prompt(text))
+
+
+def test_prompt_over_max_chars_fails_c8():
+    """45 001 символ — FAIL C8, в сообщении и длина, и предел."""
+    text = pad_to(GOOD, ctk.MAX_PROMPT_CHARS + 1)
+    assert len(text) == 45001
+    rows = {code: (level, msg) for level, code, msg in ctk.check_prompt(text)}
+    level, msg = rows["C8"]
+    assert level == "FAIL"
+    assert "45001" in msg and "45000" in msg
+
+
+def test_c8_counts_characters_not_bytes():
+    """Кириллица: 45 000 символов — это 90 000 байт UTF-8, и всё равно PASS."""
+    text = "я" * 45000
+    assert len(text) == 45000
+    assert len(text.encode("utf-8")) > 45000
+    assert codes(text)["C8"] == "PASS"
+
+
+def test_only_c8_fails_on_long_prompt():
+    """Длинная, но валидная по прочему постановка: единственный FAIL — C8."""
+    text = pad_to(GOOD, ctk.MAX_PROMPT_CHARS + 1)
+    failures = [(code, msg) for level, code, msg in ctk.check_prompt(text) if level == "FAIL"]
+    assert len(failures) == 1, failures
+    assert failures[0][0] == "C8"
